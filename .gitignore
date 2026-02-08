@@ -1,4 +1,6 @@
 /target
+/proptest-runs
+/runner.log
 /proptest-regressions
 results.txt
 glibc
