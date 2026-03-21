@@ -1497,6 +1497,7 @@ mod tests {
             f64::from_bits(0x7660_ee38_91ca_8622),
             f64::from_bits(0x4113_2ce9_0b32_173e),
             f64::from_bits(0xc0fe_2d0a_dd56_84a0),
+            f64::from_bits(0x7fec_071b_22fb_bafa),
             (1u64 << 53) as f64,
             (1u64 << 62) as f64,
         ];
@@ -2832,6 +2833,80 @@ mod tests {
             tan_expected.to_bits(),
             "{}",
             format_case("tan", tan_x, "trig-panic-report-nearest")
+        );
+    }
+
+    #[test]
+    fn downstream_j0_huge_input_trig_matches_verified_bits() {
+        let x = f64::from_bits(0x7fec_071b_22fb_bafa);
+        let sin_expected = f64::from_bits(0x3fe6_9ff0_8359_8c45);
+        let cos_expected = f64::from_bits(0xbfe6_a14c_446c_c932);
+        let (sin_actual, cos_actual) = fastmaths::sincos(x);
+        assert_eq!(
+            sin_actual.to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", x, "j0-downstream")
+        );
+        assert_eq!(
+            cos_actual.to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", x, "j0-downstream")
+        );
+        assert_eq!(
+            fastmaths::sin(x).to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", x, "j0-downstream")
+        );
+        assert_eq!(
+            fastmaths::cos(x).to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", x, "j0-downstream")
+        );
+    }
+
+    #[cfg(feature = "mpfr")]
+    #[test]
+    fn downstream_j0_huge_input_trig_matches_mpfr() {
+        let x = f64::from_bits(0x7fec_071b_22fb_bafa);
+        let sin_expected = f64::from_bits(0x3fe6_9ff0_8359_8c45);
+        let cos_expected = f64::from_bits(0xbfe6_a14c_446c_c932);
+
+        let mut vs = Float::with_val(1024, x);
+        vs.sin_mut();
+        let sin_mpfr = vs.to_f64();
+        assert_eq!(
+            sin_mpfr.to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", x, "j0-downstream")
+        );
+
+        let mut vc = Float::with_val(1024, x);
+        vc.cos_mut();
+        let cos_mpfr = vc.to_f64();
+        assert_eq!(
+            cos_mpfr.to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", x, "j0-downstream")
+        );
+
+        let (sin_actual, cos_actual) = fastmaths::sincos(x);
+        assert_eq!(
+            sin_actual.to_bits(),
+            sin_mpfr.to_bits(),
+            "{}",
+            format_case("sin", x, "j0-downstream")
+        );
+        assert_eq!(
+            cos_actual.to_bits(),
+            cos_mpfr.to_bits(),
+            "{}",
+            format_case("cos", x, "j0-downstream")
         );
     }
 

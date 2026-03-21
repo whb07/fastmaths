@@ -931,7 +931,7 @@ fn sin_generic(x: f64) -> f64 {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos_kernel(a, da, n);
+        return do_sincos(a, da, n);
     }
     x * 0.0
 }
@@ -953,7 +953,7 @@ unsafe fn sin_fma(x: f64) -> f64 {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos_kernel(a, da, n);
+        return unsafe { do_sincos_fma(a, da, n) };
     }
     x * 0.0
 }
@@ -986,7 +986,7 @@ fn cos_generic(x: f64) -> f64 {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos_kernel(a, da, n + 1);
+        return do_sincos(a, da, n + 1);
     }
     x * 0.0
 }
@@ -1009,7 +1009,7 @@ unsafe fn cos_fma(x: f64) -> f64 {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos_kernel(a, da, n + 1);
+        return unsafe { do_sincos_fma(a, da, n + 1) };
     }
     x * 0.0
 }
@@ -1048,7 +1048,7 @@ fn sincos_generic(x: f64) -> (f64, f64) {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return (do_sincos_kernel(a, da, n), do_sincos_kernel(a, da, n + 1));
+        return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
     }
     let nan = x * 0.0;
     (nan, nan)
@@ -1078,7 +1078,9 @@ unsafe fn sincos_fma(x: f64) -> (f64, f64) {
     }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return (do_sincos_kernel(a, da, n), do_sincos_kernel(a, da, n + 1));
+        return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
+            do_sincos_fma(a, da, n + 1)
+        });
     }
     let nan = x * 0.0;
     (nan, nan)
