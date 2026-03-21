@@ -1,11 +1,12 @@
 //! tan(x) implementation.
 //!
 //! Performs argument reduction to [-pi/4, pi/4] and evaluates an odd rational
-//! polynomial. Quadrant selection and reciprocal identities handle |x|>pi/4.
+//! polynomial. Quadrant selection and reciprocal identities handle |x|>pi/4,
+//! with huge arguments reduced through the shared trig `rem_pio2` path.
 //! Constants and tables follow fdlibm/glibc conventions.
 
 use super::lo_word;
-use super::trig::branred;
+use super::trig::rem_pio2;
 use super::utan_tables::*;
 
 const CN: f64 = 134217729.0; // 1 + 2^27
@@ -197,7 +198,7 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
         return tan_table::<USE_FMA>(ya, yya, sy, n);
     }
 
-    let (n_full, a_raw, da_raw) = branred(x);
+    let (n_full, a_raw, da_raw) = rem_pio2(x);
     let n = n_full & 0x0000_0001;
     let (a, da) = eadd(a_raw, da_raw);
 

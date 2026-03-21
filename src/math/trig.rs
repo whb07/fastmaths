@@ -2,7 +2,9 @@
 //!
 //! Implements rem_pio2 with fast paths for small/medium inputs and Payne–Hanek
 //! reduction for huge arguments using 2/pi tables. Kernel sin/cos polynomials
-//! (odd/even) are evaluated on |x|≤pi/4; FMA is used where available.
+//! (odd/even) are evaluated on |x|≤pi/4; FMA is used where available. The
+//! public huge-argument `sin`/`cos`/`sincos` paths route through `rem_pio2`;
+//! `branred` is kept only as a legacy IBM-style reducer/reference.
 
 #![allow(
     clippy::collapsible_if,
@@ -446,7 +448,7 @@ fn kernel_rem_pio2(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) 
 
 // ---- __ieee754_rem_pio2 wrapper ----
 #[inline(always)]
-fn rem_pio2(x: f64) -> (i32, f64, f64) {
+pub(super) fn rem_pio2(x: f64) -> (i32, f64, f64) {
     let hx = hi_word(x) as i32;
     let ix = (hx & 0x7fff_ffff) as u32;
 
@@ -765,6 +767,9 @@ fn adjust_gor(gor: f64, k: i32) -> f64 {
     f64::from_bits(((hi as u64) << 32) | (lo as u64))
 }
 
+/// Legacy IBM-style large-argument reducer retained for reference.
+///
+/// The active public trig entry points use `rem_pio2` for huge arguments.
 #[inline(always)]
 pub(super) fn branred(x: f64) -> (i32, f64, f64) {
     let mut r = [0.0f64; 6];
@@ -887,7 +892,7 @@ fn sin_generic(x: f64) -> f64 {
         return do_sincos(a, da, n);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return do_sincos(a, da, n);
     }
     x * 0.0
@@ -913,7 +918,7 @@ unsafe fn sin_fma(x: f64) -> f64 {
         return unsafe { do_sincos_fma(a, da, n) };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return unsafe { do_sincos_fma(a, da, n) };
     }
     x * 0.0
@@ -950,7 +955,7 @@ fn cos_generic(x: f64) -> f64 {
         return do_sincos(a, da, n + 1);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return do_sincos(a, da, n + 1);
     }
     x * 0.0
@@ -977,7 +982,7 @@ unsafe fn cos_fma(x: f64) -> f64 {
         return unsafe { do_sincos_fma(a, da, n + 1) };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return unsafe { do_sincos_fma(a, da, n + 1) };
     }
     x * 0.0
@@ -1020,7 +1025,7 @@ fn sincos_generic(x: f64) -> (f64, f64) {
         return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
     }
     let nan = x * 0.0;
@@ -1056,7 +1061,7 @@ unsafe fn sincos_fma(x: f64) -> (f64, f64) {
         });
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = rem_pio2(x);
         return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
             do_sincos_fma(a, da, n + 1)
         });

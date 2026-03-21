@@ -1454,6 +1454,10 @@ mod tests {
             -1e100,
             1e300,
             -1e300,
+            f64::from_bits(0x5dce_24ef_c842_0203),
+            f64::from_bits(0x550a_8e76_3949_1c7d),
+            f64::from_bits(0xc3cb_6953_516f_f6b6),
+            f64::from_bits(0x7660_ee38_91ca_8622),
             (1u64 << 53) as f64,
             (1u64 << 62) as f64,
         ];
@@ -1557,6 +1561,9 @@ mod tests {
             2.0 * PI,
             10.0,
             -10.0,
+            f64::from_bits(0x550a_8e76_3949_1c7d),
+            f64::from_bits(0xc3cb_6953_516f_f6b6),
+            f64::from_bits(0x7660_ee38_91ca_8622),
         ];
         for &x in &specials {
             push_unique(&mut inputs, x);
@@ -2718,6 +2725,119 @@ mod tests {
             let expected = tan_reference(x);
             assert_ulp_eq(actual, expected, DERIVED_ULP_TOL, &format!("tan({x})"));
         }
+    }
+
+    #[test]
+    fn large_argument_trig_regressions_match_report() {
+        let cos_x = f64::from_bits(0x5dce_24ef_c842_0203);
+        let cos_expected = f64::from_bits(0xbfc1_edf4_1cc6_461c);
+        let cos_actual = fastmaths::cos(cos_x);
+        assert_eq!(
+            cos_actual.to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "mpfr-report")
+        );
+
+        for &(x, expected_bits) in &[
+            (0x550a_8e76_3949_1c7du64, 0x4005_1e37_0d75_bf1eu64),
+            (0xc3cb_6953_516f_f6b6u64, 0xc01f_23fa_3e2f_082au64),
+            (0x7660_ee38_91ca_8622u64, 0x3fe8_23b5_18a4_fb85u64),
+        ] {
+            let x = f64::from_bits(x);
+            let actual = fastmaths::tan(x);
+            assert_eq!(
+                actual.to_bits(),
+                expected_bits,
+                "{}",
+                format_case("tan", x, "mpfr-report")
+            );
+        }
+
+        let sin_x = 1e100_f64;
+        let sin_expected = f64::from_bits(0xbfd8_5c5e_5b92_9359);
+        let sin_actual = fastmaths::sin(sin_x);
+        assert_eq!(
+            sin_actual.to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "mpfr-report-sanity")
+        );
+    }
+
+    #[cfg(feature = "mpfr")]
+    #[test]
+    fn large_argument_trig_report_vectors_match_mpfr() {
+        fn mpfr_sin_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.sin_mut();
+            v.to_f64()
+        }
+
+        fn mpfr_cos_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.cos_mut();
+            v.to_f64()
+        }
+
+        fn mpfr_tan_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.tan_mut();
+            v.to_f64()
+        }
+
+        let cos_x = f64::from_bits(0x5dce_24ef_c842_0203);
+        let cos_expected = f64::from_bits(0xbfc1_edf4_1cc6_461c);
+        let cos_mpfr = mpfr_cos_f64_1024(cos_x);
+        assert_eq!(
+            cos_mpfr.to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "mpfr-report")
+        );
+        assert_eq!(
+            fastmaths::cos(cos_x).to_bits(),
+            cos_mpfr.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "mpfr-report")
+        );
+
+        for &(x_bits, expected_bits) in &[
+            (0x550a_8e76_3949_1c7du64, 0x4005_1e37_0d75_bf1eu64),
+            (0xc3cb_6953_516f_f6b6u64, 0xc01f_23fa_3e2f_082au64),
+            (0x7660_ee38_91ca_8622u64, 0x3fe8_23b5_18a4_fb85u64),
+        ] {
+            let x = f64::from_bits(x_bits);
+            let tan_mpfr = mpfr_tan_f64_1024(x);
+            assert_eq!(
+                tan_mpfr.to_bits(),
+                expected_bits,
+                "{}",
+                format_case("tan", x, "mpfr-report")
+            );
+            assert_eq!(
+                fastmaths::tan(x).to_bits(),
+                tan_mpfr.to_bits(),
+                "{}",
+                format_case("tan", x, "mpfr-report")
+            );
+        }
+
+        let sin_x = 1e100_f64;
+        let sin_expected = f64::from_bits(0xbfd8_5c5e_5b92_9359);
+        let sin_mpfr = mpfr_sin_f64_1024(sin_x);
+        assert_eq!(
+            sin_mpfr.to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "mpfr-report-sanity")
+        );
+        assert_eq!(
+            fastmaths::sin(sin_x).to_bits(),
+            sin_mpfr.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "mpfr-report-sanity")
+        );
     }
 
     #[test]
