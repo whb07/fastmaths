@@ -2,11 +2,12 @@
 //!
 //! Performs argument reduction to [-pi/4, pi/4] and evaluates an odd rational
 //! polynomial. Quadrant selection and reciprocal identities handle |x|>pi/4,
-//! with huge arguments reduced through the shared trig `rem_pio2` path.
-//! Constants and tables follow fdlibm/glibc conventions.
+//! with arguments beyond the direct small/table region reduced through the
+//! shared trig `rem_pio2` path. Constants and tables follow fdlibm/glibc
+//! conventions.
 
-use super::lo_word;
-use super::trig::rem_pio2;
+use super::floor_f64;
+use super::trig::{kernel_cos, kernel_sin, rem_pio2};
 use super::utan_tables::*;
 
 const CN: f64 = 134217729.0; // 1 + 2^27
@@ -41,6 +42,22 @@ fn eadd(x: f64, y: f64) -> (f64, f64) {
         (y - z) + x
     };
     (z, zz)
+}
+
+#[inline(always)]
+fn round_ties_even_nonnegative(x: f64) -> i32 {
+    let xf = floor_f64(x);
+    let mut n = xf as i32;
+    let frac = x - xf;
+    if frac > 0.5 || (frac == 0.5 && (n & 1) != 0) {
+        n += 1;
+    }
+    n
+}
+
+#[inline(always)]
+fn tan_table_index(ya: f64) -> usize {
+    (round_ties_even_nonnegative(ya * 256.0) - 16) as usize
 }
 
 #[inline(always)]
@@ -92,8 +109,12 @@ fn tan_poly<const USE_FMA: bool>(a: f64, da: f64, n: i32) -> f64 {
 
 #[inline(always)]
 fn tan_table<const USE_FMA: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
-    let i = (UTAN_MFFTNHF + 256.0 * ya) as i32;
-    let idx = i as usize;
+    let idx = tan_table_index(ya);
+    if idx >= UTAN_XFG.len() {
+        let tan_y = kernel_sin(ya, yya, 1) / kernel_cos(ya, yya);
+        return if n != 0 { -sy / tan_y } else { sy * tan_y };
+    }
+
     let z0 = ya - UTAN_XFG[idx][0];
     let z = z0 + yya;
     let z2 = z * z;
@@ -137,8 +158,12 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
     }
 
     if w <= UTAN_G3 {
-        let i = (UTAN_MFFTNHF + 256.0 * w) as i32;
-        let idx = i as usize;
+        let idx = tan_table_index(w);
+        if idx >= UTAN_XFG.len() {
+            let y = kernel_sin(w, 0.0, 1) / kernel_cos(w, 0.0);
+            return if sign { -y } else { y };
+        }
+
         let z = w - UTAN_XFG[idx][0];
         let z2 = z * z;
         let poly = fma_opt::<USE_FMA>(z2, UTAN_E1, UTAN_E0);
@@ -148,54 +173,6 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
         let t2 = pz * (gi + fi) / (gi - pz);
         let y = fi + t2;
         return if sign { -y } else { y };
-    }
-
-    if w <= UTAN_G4 {
-        let t = x * UTAN_HPINV + UTAN_TOINT;
-        let xn = t - UTAN_TOINT;
-        let n = (lo_word(t) & 0x0000_0001) as i32;
-        let t1 = (x - xn * UTAN_MP1) - xn * UTAN_MP2;
-        let mut da = xn * UTAN_MP3;
-        let a = t1 - da;
-        da = (t1 - a) - da;
-
-        let (ya, yya, sy) = if a < 0.0 {
-            (-a, -da, -1.0)
-        } else {
-            (a, da, 1.0)
-        };
-
-        if ya <= UTAN_GY2 {
-            return tan_poly::<USE_FMA>(a, da, n);
-        }
-
-        return tan_table::<USE_FMA>(ya, yya, sy, n);
-    }
-
-    if w <= UTAN_G5 {
-        let t = x * UTAN_HPINV + UTAN_TOINT;
-        let xn = t - UTAN_TOINT;
-        let n = (lo_word(t) & 0x0000_0001) as i32;
-        let t1 = (x - xn * UTAN_MP1) - xn * UTAN_MP2;
-        let mut da = xn * UTAN_PP3;
-        let t = t1 - da;
-        da = (t1 - t) - da;
-        let t1 = xn * UTAN_PP4;
-        let a = t - t1;
-        let da = ((t - a) - t1) + da;
-        let (a, da) = eadd(a, da);
-
-        let (ya, yya, sy) = if a < 0.0 {
-            (-a, -da, -1.0)
-        } else {
-            (a, da, 1.0)
-        };
-
-        if ya <= UTAN_GY2 {
-            return tan_poly::<USE_FMA>(a, da, n);
-        }
-
-        return tan_table::<USE_FMA>(ya, yya, sy, n);
     }
 
     let (n_full, a_raw, da_raw) = rem_pio2(x);

@@ -10,3 +10,4 @@ glibc_values.txt
 bench_latest.txt
 
 bench_summary.txt
+MPFR_FAIL_REPORT.md

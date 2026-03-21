@@ -10,20 +10,10 @@ pub(super) const UTAN_D9: f64 = f64::from_bits(0x3f9664ed49cfc666);
 pub(super) const UTAN_D11: f64 = f64::from_bits(0x3f82385a3cf2e4ea);
 pub(super) const UTAN_E0: f64 = f64::from_bits(0x3fd5555555554dbd);
 pub(super) const UTAN_E1: f64 = f64::from_bits(0x3fc11112e0a6b45f);
-pub(super) const UTAN_MFFTNHF: f64 = f64::from_bits(0xc02f000000000000);
 pub(super) const UTAN_G1: f64 = f64::from_bits(0x3e4b096c00000000);
 pub(super) const UTAN_G2: f64 = f64::from_bits(0x3faf212d00000000);
 pub(super) const UTAN_G3: f64 = f64::from_bits(0x3fe92f1a00000000);
-pub(super) const UTAN_G4: f64 = f64::from_bits(0x4039000000000000);
-pub(super) const UTAN_G5: f64 = f64::from_bits(0x4197d78400000000);
 pub(super) const UTAN_GY2: f64 = f64::from_bits(0x3faf212d00000000);
-pub(super) const UTAN_MP1: f64 = f64::from_bits(0x3ff921fb58000000);
-pub(super) const UTAN_MP2: f64 = f64::from_bits(0xbe4dde973c000000);
-pub(super) const UTAN_MP3: f64 = f64::from_bits(0xbc8cb3b399d747f2);
-pub(super) const UTAN_PP3: f64 = f64::from_bits(0xbc8cb3b398000000);
-pub(super) const UTAN_PP4: f64 = f64::from_bits(0xbacd747f23e32ed7);
-pub(super) const UTAN_HPINV: f64 = f64::from_bits(0x3fe45f306dc9c883);
-pub(super) const UTAN_TOINT: f64 = f64::from_bits(0x4338000000000000);
 
 pub(super) const UTAN_XFG: [[f64; 3]; 186] = [
     [

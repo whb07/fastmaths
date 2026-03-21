@@ -3,8 +3,9 @@
 //! Implements rem_pio2 with fast paths for small/medium inputs and Payne–Hanek
 //! reduction for huge arguments using 2/pi tables. Kernel sin/cos polynomials
 //! (odd/even) are evaluated on |x|≤pi/4; FMA is used where available. The
-//! public huge-argument `sin`/`cos`/`sincos` paths route through `rem_pio2`;
-//! `branred` is kept only as a legacy IBM-style reducer/reference.
+//! public medium/large `sin`/`cos`/`sincos` paths route through `rem_pio2`;
+//! `reduce_sincos` and `branred` are kept only as legacy IBM-style reducers /
+//! reference code.
 
 #![allow(
     clippy::collapsible_if,
@@ -575,33 +576,55 @@ fn taylor_sin(xx: f64, x: f64, dx: f64) -> f64 {
 }
 
 #[inline(always)]
-fn sincos_table_lookup(u: f64) -> (f64, f64, f64, f64) {
-    let idx = (lo_word(u) as usize) << 2;
-    let sn = SINCOS_TAB[idx];
-    let ssn = SINCOS_TAB[idx + 1];
-    let cs = SINCOS_TAB[idx + 2];
-    let ccs = SINCOS_TAB[idx + 3];
+fn round_ties_even_nonnegative(x: f64) -> i32 {
+    let xf = floor_f64(x);
+    let mut n = xf as i32;
+    let frac = x - xf;
+    if frac > 0.5 || (frac == 0.5 && (n & 1) != 0) {
+        n += 1;
+    }
+    n
+}
+
+#[inline(always)]
+fn sincos_table_index_and_tail(absx: f64) -> (usize, f64) {
+    let k = round_ties_even_nonnegative(absx * 128.0);
+    let center = scalbn_internal(k as f64, -7);
+    (k as usize, absx - center)
+}
+
+#[inline(always)]
+fn sincos_table_lookup(idx: usize) -> (f64, f64, f64, f64) {
+    let base = idx << 2;
+    let sn = SINCOS_TAB[base];
+    let ssn = SINCOS_TAB[base + 1];
+    let cs = SINCOS_TAB[base + 2];
+    let ccs = SINCOS_TAB[base + 3];
     (sn, ssn, cs, ccs)
 }
 
 #[inline(always)]
-fn do_cos(mut x: f64, mut dx: f64) -> f64 {
+fn do_cos(x: f64, mut dx: f64) -> f64 {
     if x < 0.0 {
         dx = -dx;
     }
-    let u = IBM_BIG + x.abs();
-    x = x.abs() - (u - IBM_BIG) + dx;
+    let absx = x.abs();
+    let (tab_idx, tail) = sincos_table_index_and_tail(absx);
+    if tab_idx >= (SINCOS_TAB.len() >> 2) {
+        return kernel_cos(absx, dx);
+    }
+    let x = tail + dx;
 
     let xx = x * x;
     let s = x + x * xx * (IBM_SN3 + xx * IBM_SN5);
     let c = xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(u);
+    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
     let cor = (ccs - s * ssn - cs * c) - sn * s;
     cs + cor
 }
 
 #[inline(always)]
-fn do_sin(mut x: f64, mut dx: f64) -> f64 {
+fn do_sin(x: f64, mut dx: f64) -> f64 {
     let sign = x.to_bits() & SIGN_BIT;
     let absx = x.abs();
     if absx < 0.126 {
@@ -614,13 +637,16 @@ fn do_sin(mut x: f64, mut dx: f64) -> f64 {
     if sign != 0 {
         dx = -dx;
     }
-    let u = IBM_BIG + absx;
-    x = absx - (u - IBM_BIG);
+    let (tab_idx, x) = sincos_table_index_and_tail(absx);
+    if tab_idx >= (SINCOS_TAB.len() >> 2) {
+        let res = kernel_sin(absx, dx, 1);
+        return f64::from_bits(res.to_bits() ^ sign);
+    }
 
     let xx = x * x;
     let s = x + (dx + x * xx * (IBM_SN3 + xx * IBM_SN5));
     let c = x * dx + xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(u);
+    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
     let cor = (ssn + s * ccs - sn * c) + cs * s;
     let res = sn + cor;
     f64::from_bits(res.to_bits() ^ sign)
@@ -637,13 +663,16 @@ unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn do_cos_fma(mut x: f64, mut dx: f64) -> f64 {
+unsafe fn do_cos_fma(x: f64, mut dx: f64) -> f64 {
     if x < 0.0 {
         dx = -dx;
     }
     let absx = x.abs();
-    let u = IBM_BIG + absx;
-    x = absx - (u - IBM_BIG) + dx;
+    let (tab_idx, tail) = sincos_table_index_and_tail(absx);
+    if tab_idx >= (SINCOS_TAB.len() >> 2) {
+        return kernel_cos(absx, dx);
+    }
+    let x = tail + dx;
 
     let xx = x * x;
     let t = unsafe { fma_f64(xx, IBM_SN5, IBM_SN3) };
@@ -652,14 +681,14 @@ unsafe fn do_cos_fma(mut x: f64, mut dx: f64) -> f64 {
     let t = unsafe { fma_f64(xx, t, IBM_CS2) };
     let c = xx * t;
 
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(u);
+    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
     let cor = unsafe { fma_f64(-sn, s, fma_f64(-cs, c, fma_f64(-s, ssn, ccs))) };
     cs + cor
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn do_sin_fma(mut x: f64, mut dx: f64) -> f64 {
+unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
     let sign = x.to_bits() & SIGN_BIT;
     let absx = x.abs();
     if absx < 0.126 {
@@ -681,8 +710,11 @@ unsafe fn do_sin_fma(mut x: f64, mut dx: f64) -> f64 {
     if sign != 0 {
         dx = -dx;
     }
-    let u = IBM_BIG + absx;
-    x = absx - (u - IBM_BIG);
+    let (tab_idx, x) = sincos_table_index_and_tail(absx);
+    if tab_idx >= (SINCOS_TAB.len() >> 2) {
+        let res = kernel_sin(absx, dx, 1);
+        return f64::from_bits(res.to_bits() ^ sign);
+    }
 
     let xx = x * x;
     let t = unsafe { fma_f64(xx, IBM_SN5, IBM_SN3) };
@@ -693,7 +725,7 @@ unsafe fn do_sin_fma(mut x: f64, mut dx: f64) -> f64 {
     let v = xx * t;
     let c = unsafe { fma_f64(x, dx, v) };
 
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(u);
+    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
     let cor = unsafe { fma_f64(cs, s, fma_f64(-sn, c, fma_f64(s, ccs, ssn))) };
     let res = sn + cor;
     f64::from_bits(res.to_bits() ^ sign)
@@ -724,6 +756,16 @@ fn do_sincos(a: f64, da: f64, n: i32) -> f64 {
         retval = -retval;
     }
     retval
+}
+
+#[inline(always)]
+fn do_sincos_kernel(a: f64, da: f64, n: i32) -> f64 {
+    match n & 3 {
+        0 => kernel_sin(a, da, 1),
+        1 => kernel_cos(a, da),
+        2 => -kernel_sin(a, da, 1),
+        _ => -kernel_cos(a, da),
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -887,13 +929,9 @@ fn sin_generic(x: f64) -> f64 {
         let v = do_cos(t, IBM_HP1);
         return if x.is_sign_negative() { -v } else { v };
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return do_sincos(a, da, n);
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos(a, da, n);
+        return do_sincos_kernel(a, da, n);
     }
     x * 0.0
 }
@@ -913,13 +951,9 @@ unsafe fn sin_fma(x: f64) -> f64 {
         let v = unsafe { do_cos_fma(t, IBM_HP1) };
         return if x.is_sign_negative() { -v } else { v };
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return unsafe { do_sincos_fma(a, da, n) };
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return unsafe { do_sincos_fma(a, da, n) };
+        return do_sincos_kernel(a, da, n);
     }
     x * 0.0
 }
@@ -950,13 +984,9 @@ fn cos_generic(x: f64) -> f64 {
         let da = (y - a) + IBM_HP1;
         return do_sin(a, da);
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return do_sincos(a, da, n + 1);
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return do_sincos(a, da, n + 1);
+        return do_sincos_kernel(a, da, n + 1);
     }
     x * 0.0
 }
@@ -977,13 +1007,9 @@ unsafe fn cos_fma(x: f64) -> f64 {
         let da = (y - a) + IBM_HP1;
         return unsafe { do_sin_fma(a, da) };
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return unsafe { do_sincos_fma(a, da, n + 1) };
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return unsafe { do_sincos_fma(a, da, n + 1) };
+        return do_sincos_kernel(a, da, n + 1);
     }
     x * 0.0
 }
@@ -1020,13 +1046,9 @@ fn sincos_generic(x: f64) -> (f64, f64) {
         let cos_v = do_sin(a, da);
         return (sin_v, cos_v);
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
+        return (do_sincos_kernel(a, da, n), do_sincos_kernel(a, da, n + 1));
     }
     let nan = x * 0.0;
     (nan, nan)
@@ -1054,17 +1076,9 @@ unsafe fn sincos_fma(x: f64) -> (f64, f64) {
         let cos_v = unsafe { do_sin_fma(a, da) };
         return (sin_v, cos_v);
     }
-    if k < 0x4199_21fb {
-        let (n, a, da) = reduce_sincos(x);
-        return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
-            do_sincos_fma(a, da, n + 1)
-        });
-    }
     if k < 0x7ff0_0000 {
         let (n, a, da) = rem_pio2(x);
-        return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
-            do_sincos_fma(a, da, n + 1)
-        });
+        return (do_sincos_kernel(a, da, n), do_sincos_kernel(a, da, n + 1));
     }
     let nan = x * 0.0;
     (nan, nan)

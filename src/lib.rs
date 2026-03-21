@@ -40,6 +40,43 @@ mod tests {
     const MPFR_TRIG_LIMIT: f64 = 1.0e6;
     const ROUNDTRIP_EXP_MIN_ABS: f64 = 0.5;
 
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    unsafe extern "C" {
+        fn fegetround() -> i32;
+        fn fesetround(round: i32) -> i32;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    const FE_TONEAREST: i32 = 0x0000;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    const FE_UPWARD: i32 = 0x0800;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    const FE_TOWARDZERO: i32 = 0x0c00;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    struct RoundingModeGuard(i32);
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    impl Drop for RoundingModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = fesetround(self.0);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn with_rounding_mode<T>(mode: i32, f: impl FnOnce() -> T) -> T {
+        unsafe {
+            let old = fegetround();
+            assert_eq!(fesetround(mode), 0, "failed to set rounding mode {mode:#x}");
+            let _guard = RoundingModeGuard(old);
+            let out = f();
+            assert_eq!(fegetround(), mode, "rounding mode changed during test");
+            out
+        }
+    }
+
     fn ulp_size(x: f64) -> f64 {
         if x == 0.0 {
             return f64::from_bits(1);
@@ -1458,6 +1495,8 @@ mod tests {
             f64::from_bits(0x550a_8e76_3949_1c7d),
             f64::from_bits(0xc3cb_6953_516f_f6b6),
             f64::from_bits(0x7660_ee38_91ca_8622),
+            f64::from_bits(0x4113_2ce9_0b32_173e),
+            f64::from_bits(0xc0fe_2d0a_dd56_84a0),
             (1u64 << 53) as f64,
             (1u64 << 62) as f64,
         ];
@@ -1564,6 +1603,7 @@ mod tests {
             f64::from_bits(0x550a_8e76_3949_1c7d),
             f64::from_bits(0xc3cb_6953_516f_f6b6),
             f64::from_bits(0x7660_ee38_91ca_8622),
+            f64::from_bits(0x3fec_8afe_2727_5484),
         ];
         for &x in &specials {
             push_unique(&mut inputs, x);
@@ -2762,6 +2802,144 @@ mod tests {
             sin_expected.to_bits(),
             "{}",
             format_case("sin", sin_x, "mpfr-report-sanity")
+        );
+    }
+
+    #[test]
+    fn trig_panic_report_vectors_match_verified_nearest_results() {
+        let sin_x = f64::from_bits(0x4113_2ce9_0b32_173e);
+        let sin_expected = f64::from_bits(0xbff0_0000_0000_0000);
+        assert_eq!(
+            fastmaths::sin(sin_x).to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "trig-panic-report-nearest")
+        );
+
+        let cos_x = f64::from_bits(0xc0fe_2d0a_dd56_84a0);
+        let cos_expected = f64::from_bits(0xbfe1_4f34_8fed_47b7);
+        assert_eq!(
+            fastmaths::cos(cos_x).to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "trig-panic-report-nearest")
+        );
+
+        let tan_x = f64::from_bits(0x3fec_8afe_2727_5484);
+        let tan_expected = f64::from_bits(0x3ff3_d54e_1e32_c6dc);
+        assert_eq!(
+            fastmaths::tan(tan_x).to_bits(),
+            tan_expected.to_bits(),
+            "{}",
+            format_case("tan", tan_x, "trig-panic-report-nearest")
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn trig_rounding_mode_regressions_match_report() {
+        with_rounding_mode(FE_UPWARD, || {
+            let x = f64::from_bits(0x4113_2ce9_0b32_173e);
+            let y = fastmaths::sin(x);
+            assert!(
+                y.is_finite(),
+                "{}",
+                format_case("sin", x, "round-up-no-panic")
+            );
+        });
+
+        with_rounding_mode(FE_UPWARD, || {
+            let x = f64::from_bits(0xc0fe_2d0a_dd56_84a0);
+            let y = fastmaths::cos(x);
+            assert!(
+                y.is_finite(),
+                "{}",
+                format_case("cos", x, "round-up-no-panic")
+            );
+        });
+
+        with_rounding_mode(FE_TOWARDZERO, || {
+            let x = f64::from_bits(0x3fec_8afe_2727_5484);
+            let y = fastmaths::tan(x);
+            assert!(
+                y.is_finite(),
+                "{}",
+                format_case("tan", x, "round-zero-no-panic")
+            );
+        });
+
+        unsafe {
+            assert_eq!(fegetround(), FE_TONEAREST, "rounding mode was not restored");
+        }
+    }
+
+    #[cfg(feature = "mpfr")]
+    #[test]
+    fn trig_panic_report_vectors_match_mpfr() {
+        fn mpfr_sin_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.sin_mut();
+            v.to_f64()
+        }
+
+        fn mpfr_cos_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.cos_mut();
+            v.to_f64()
+        }
+
+        fn mpfr_tan_f64_1024(x: f64) -> f64 {
+            let mut v = Float::with_val(1024, x);
+            v.tan_mut();
+            v.to_f64()
+        }
+
+        let sin_x = f64::from_bits(0x4113_2ce9_0b32_173e);
+        let sin_expected = f64::from_bits(0xbff0_0000_0000_0000);
+        let sin_mpfr = mpfr_sin_f64_1024(sin_x);
+        assert_eq!(
+            sin_mpfr.to_bits(),
+            sin_expected.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "trig-panic-report-nearest")
+        );
+        assert_eq!(
+            fastmaths::sin(sin_x).to_bits(),
+            sin_mpfr.to_bits(),
+            "{}",
+            format_case("sin", sin_x, "trig-panic-report-nearest")
+        );
+
+        let cos_x = f64::from_bits(0xc0fe_2d0a_dd56_84a0);
+        let cos_expected = f64::from_bits(0xbfe1_4f34_8fed_47b7);
+        let cos_mpfr = mpfr_cos_f64_1024(cos_x);
+        assert_eq!(
+            cos_mpfr.to_bits(),
+            cos_expected.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "trig-panic-report-nearest")
+        );
+        assert_eq!(
+            fastmaths::cos(cos_x).to_bits(),
+            cos_mpfr.to_bits(),
+            "{}",
+            format_case("cos", cos_x, "trig-panic-report-nearest")
+        );
+
+        let tan_x = f64::from_bits(0x3fec_8afe_2727_5484);
+        let tan_expected = f64::from_bits(0x3ff3_d54e_1e32_c6dc);
+        let tan_mpfr = mpfr_tan_f64_1024(tan_x);
+        assert_eq!(
+            tan_mpfr.to_bits(),
+            tan_expected.to_bits(),
+            "{}",
+            format_case("tan", tan_x, "trig-panic-report-nearest")
+        );
+        assert_eq!(
+            fastmaths::tan(tan_x).to_bits(),
+            tan_mpfr.to_bits(),
+            "{}",
+            format_case("tan", tan_x, "trig-panic-report-nearest")
         );
     }
 
