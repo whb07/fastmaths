@@ -4,7 +4,7 @@
 //! log10(x) = y*log10_2hi + (y*log10_2lo + ivln10*ln(mantissa)),
 //! using high/low splits for ≤1 ULP accuracy.
 
-use super::{TWO54, fma_internal, log::ln, log::ln_dd, two_sum};
+use super::{fma_internal, log::ln, log::ln_dd, two_sum};
 
 const IVLN10: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
 const IVLN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1800_0000);
@@ -39,8 +39,7 @@ pub fn log10(x: f64) -> f64 {
     let mut k: i32 = 0;
     if ax < 0x0010_0000_0000_0000 {
         k -= 54;
-        let y = x * TWO54;
-        ux = y.to_bits();
+        ux = super::subnormal_times_2p54_bits(ux);
     }
 
     let exp = ((ux >> 52) & 0x7ff) as i32;

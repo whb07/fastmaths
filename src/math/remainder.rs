@@ -22,11 +22,21 @@ pub fn remainder(x: f64, y: f64) -> f64 {
         return f64::NAN;
     }
 
-    let ax = x.abs();
-    let ay = y.abs();
-    if ax <= ay * 0.5 {
+    // |x| <= |y|/2: the remainder is x. Compare 2|x| with |y| on the bits:
+    // `ay * 0.5` is inexact for odd subnormal y (spurious UNDERFLOW and
+    // INEXACT). Doubling a subnormal shifts its bits left (carrying into the
+    // exponent correctly); doubling a normal adds 1 to the exponent, which
+    // for the largest exponent gives an inf/NaN pattern that still compares
+    // greater than any finite |y|.
+    let ax2_bits = if ax_bits < (1u64 << 52) {
+        ax_bits << 1
+    } else {
+        ax_bits + (1u64 << 52)
+    };
+    if ax2_bits <= ay_bits {
         return x;
     }
+    let ay = y.abs();
     let mut r = if ay_bits < MAX_HALF {
         let t = fmod(x, y + y).abs();
         if t + t > ay {
@@ -58,4 +68,24 @@ pub fn remainder(x: f64, y: f64) -> f64 {
         r = -r;
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remainder;
+
+    #[test]
+    fn remainder_small_x_returns_x() {
+        let sub = f64::from_bits(1);
+        assert_eq!(remainder(0.0, sub).to_bits(), 0.0f64.to_bits());
+        assert_eq!(remainder(-0.0, sub).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(remainder(sub, 3.0 * sub), sub);
+        assert_eq!(remainder(2.0 * sub, 3.0 * sub), -sub);
+        assert_eq!(remainder(1.0, 2.0), 1.0);
+        assert_eq!(remainder(1.0, 4.0), 1.0);
+        assert_eq!(remainder(3.0, 2.0), -1.0);
+        assert_eq!(remainder(f64::MAX, f64::MAX), 0.0);
+        assert_eq!(remainder(f64::MAX, -f64::MAX), 0.0);
+        assert_eq!(remainder(f64::MAX / 2.0, f64::MAX), f64::MAX / 2.0);
+    }
 }

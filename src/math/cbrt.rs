@@ -8,18 +8,19 @@ use super::scalbn_internal;
 const CBRT2: f64 = 1.259_921_049_894_873_164_8; // 2^(1/3)
 const SQR_CBRT2: f64 = 1.587_401_051_968_199_474_8; // 2^(2/3)
 const TWO_POW_1022: f64 = f64::from_bits(0x7fd0_0000_0000_0000);
+const TWO_POW_M1020: f64 = f64::from_bits(0x0030_0000_0000_0000);
+const TWO_POW_M18: f64 = f64::from_bits(0x3ed0_0000_0000_0000);
 const FACTOR: [f64; 5] = [1.0 / SQR_CBRT2, 1.0 / CBRT2, 1.0, CBRT2, SQR_CBRT2];
 
 #[inline]
-fn frexp(mut x: f64) -> (f64, i32) {
+fn frexp(x: f64) -> (f64, i32) {
     let mut ux = x.to_bits();
     let mut exp = ((ux >> 52) & 0x7ff) as i32;
     if exp == 0 {
         if x == 0.0 {
             return (x, 0);
         }
-        x *= f64::from_bits(0x4350_0000_0000_0000u64); // 2^54
-        ux = x.to_bits();
+        ux = super::subnormal_times_2p54_bits(ux);
         exp = ((ux >> 52) & 0x7ff) as i32 - 54;
     }
     let exp_out = exp - 1022;
@@ -73,6 +74,21 @@ pub fn cbrt(x: f64) -> f64 {
         let h2 = h * h;
         y += 2.0 * ((0.125 * x - h2 * h) / (3.0 * h2));
         return y;
+    }
+    if ax < TWO_POW_M1020 {
+        // y^3 ~ x would be (nearly) subnormal: rounding it loses precision
+        // and raises a spurious UNDERFLOW. Take the step on (x * 2^54,
+        // y * 2^18) instead; both rescalings are done on the bits, exactly.
+        let ux = x.to_bits();
+        let xs = if (ux >> 52) & 0x7ff == 0 {
+            f64::from_bits(super::subnormal_times_2p54_bits(ux))
+        } else {
+            f64::from_bits(ux + (54u64 << 52))
+        };
+        let ys = f64::from_bits(y.to_bits() + (18u64 << 52));
+        let ys2 = ys * ys;
+        let c = (xs - ys2 * ys) / (3.0 * ys2);
+        return y + c * TWO_POW_M18;
     }
     let y2 = y * y;
     if y2 != 0.0 && y2.is_finite() {

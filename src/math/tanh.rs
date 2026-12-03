@@ -3,7 +3,8 @@
 //! Uses expm1(2|x|) to compute tanh with reduced cancellation for |x|<1, and
 //! saturates to ±1 for large inputs.
 
-use super::{exp, expm1, fma_internal, two_sum};
+use super::exp::exp_nontiny as exp;
+use super::{expm1, fma_internal, two_sum};
 
 const TINY: f64 = 2.775_557_561_562_891_4e-17; // 2^-55
 const SERIES_BOUND: f64 = 0.3;

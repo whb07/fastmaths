@@ -4928,6 +4928,30 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
     (ph, pl)
 }
 
+/// `exp(h + l)` rounded to one double, without the spurious UNDERFLOW that
+/// `exp_dd_parts(h, l)` + sum raises for tiny normal results (its low-order
+/// product is ~2^-53 below the result and becomes subnormal). For results in
+/// [2^-1022, 2^-900) the product is formed scaled up by 2^200 (exact, on the
+/// bits); the final scaling back is exact because the result is normal.
+#[inline]
+fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
+    let eh = exp(h);
+    if !eh.is_finite() || l == 0.0 {
+        return eh;
+    }
+    if (f64::MIN_POSITIVE..TWO_POW_M900).contains(&eh) {
+        let em1 = expm1(l);
+        let ch = 1.0 + em1;
+        let cl = em1 - (ch - 1.0);
+        let scaled = f64::from_bits(eh.to_bits() + (200u64 << 52));
+        let mut pl = 0.0;
+        let ph = muldd2(scaled, 0.0, ch, cl, &mut pl);
+        return (ph + pl) * TWO_POW_M200;
+    }
+    let (ph, pl) = exp_dd_parts(h, l);
+    ph + pl
+}
+
 #[inline(always)]
 fn exp_dd(h: f64, l: f64) -> f64 {
     let (ph, pl) = exp_dd_parts(h, l);
@@ -5162,9 +5186,27 @@ const TGAMMA_EPS: f64 = f64::from_bits(0x3b92e3b40a0e9b4f);
 const TGAMMA_EPS_BIG: f64 = f64::from_bits(0x3ba2e3b40a0e9b4f);
 const TGAMMA_EPS_BIG2: f64 = f64::from_bits(0x3b66aad80c11872c);
 
+const TWO_POW_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
+const TWO_POW_M200: f64 = f64::from_bits(0x3370_0000_0000_0000);
+const TWO_POW_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+
 #[inline(always)]
 fn tgamma_fast(x: f64) -> Option<f64> {
     let ax = x.abs();
+    if ax < TWO_POW_M60 {
+        // Gamma(x) = 1/x - gamma_E + O(x); the O(x) term is below 2^-120
+        // relative to the result. Handling this separately keeps x * x (and
+        // the polynomial below) from raising a spurious UNDERFLOW.
+        let fh = 1.0 / x;
+        if fh.is_infinite() {
+            // |x| < ~5.6e-309: Gamma(x) overflows exactly when 1/x does.
+            return Some(fh);
+        }
+        // 1 - fh * x is exact, so fl recovers 1/x - fh to working precision.
+        let fl = fma_internal(fh, -x, 1.0) * fh;
+        return Some(fh + (fl - EULER_GAMMA));
+    }
     if ax < 0.25 {
         let x2 = x * x;
         let x4 = x2 * x2;
@@ -5179,13 +5221,6 @@ fn tgamma_fast(x: f64) -> Option<f64> {
         let mut cl = x * c0;
         let ch = polyddd(x, TGAMMA_SMALL_CC.len(), &TGAMMA_SMALL_CC, &mut cl);
         let mut fh = 1.0 / x;
-        if fh.is_infinite() {
-            // |x| < ~5.6e-309: Gamma(x) = 1/x - 0.577... + O(x), and the
-            // Euler-gamma term cannot affect rounding at this magnitude, so
-            // Gamma(x) overflows exactly when 1/x does. Continuing would
-            // compute inf - inf = NaN in the double-double steps below.
-            return Some(fh);
-        }
         let dh = fma_internal(fh, -x, 1.0);
         let mut fl = dh * fh;
         let mut fll = fma_internal(fl, -x, dh) * fh;
@@ -5245,12 +5280,24 @@ fn tgamma_fast(x: f64) -> Option<f64> {
     if x < -3.0 {
         let mut ll = 0.0;
         let lh = as_lgamma_asym(fasttwosum(-x, 1.0, &mut ll), &mut ll);
+        if lh > 709.0 {
+            // Gamma(1 - x) overflows (x < ~-170): exp would return inf and the
+            // products below inf - inf, raising spurious OVERFLOW/INVALID. The
+            // slow path computes these via lgamma(x) directly.
+            return None;
+        }
         let (yh, yl) = exp_dd_parts(lh, ll);
         let mut sl = 0.0;
         let sh = sinpi_parts(x, &mut sl);
         let mut pl = 0.0;
         let ph = muldd2(sh, sl, yh, yl, &mut pl);
         let rh = 1.0 / ph;
+        if rh.abs() < f64::from_bits(0x0490_0000_0000_0000) {
+            // |result| < 2^-950: the error bound below (~1e-20 * rh) and the
+            // low parts would underflow and raise a spurious UNDERFLOW even
+            // for normal results; let the slow path handle these.
+            return None;
+        }
         let rl = (fma_internal(rh, -ph, 1.0) - pl * rh) * rh;
         let eps =
             rh * (f64::from_bits(0x3bbeb2049057bc61) - x * f64::from_bits(0x3b661019f74442b7));
@@ -6033,20 +6080,29 @@ fn tgamma_slow(x: f64) -> f64 {
             let sh = sinpi_parts(x, &mut sl);
             let (yh, yl) = tgamma_pos_dd(1.0 - x);
             let mut pl = 0.0;
-            let ph = muldd2(sh, sl, yh, yl, &mut pl);
+            let mut ph = muldd2(sh, sl, yh, yl, &mut pl);
+            // For tiny normal results, r * e (~2^-53 * r) would underflow:
+            // run the Newton steps on ph * 2^-200 (exact) and scale back,
+            // which is exact again because the result is normal.
+            // Select scale factors rather than scaled results, so that no
+            // speculated multiply can underflow.
+            let r0 = 1.0 / ph;
+            let scaled = r0.abs() >= f64::MIN_POSITIVE && r0.abs() < TWO_POW_M900;
+            let scale = if scaled { TWO_POW_M200 } else { 1.0 };
+            ph *= scale;
+            pl *= scale;
             let mut r = 1.0 / ph;
             let mut e = fma_internal(ph, r, -1.0) + pl * r;
             r -= r * e;
             e = fma_internal(ph, r, -1.0) + pl * r;
             r -= r * e;
-            return r;
+            return r * scale;
         }
         let mut sl = 0.0;
         let sh = sinpi_parts(x, &mut sl);
         let sign = if sh.is_sign_negative() { -1.0 } else { 1.0 };
         let (lh, ll) = as_lgamma_accurate_dd(x);
-        let (yh, yl) = exp_dd_parts(lh, ll);
-        let y = yh + yl;
+        let y = exp_dd_sum_tiny_safe(lh, ll);
         return if sign < 0.0 { -y } else { y };
     }
     tgamma_pos(x)
@@ -6076,6 +6132,16 @@ pub fn tgamma(x: f64) -> f64 {
     }
     if x <= 0.0 && x == floor(x) {
         return f64::NAN;
+    }
+    if x <= -184.0 {
+        // Non-integer x <= -184: |Gamma(x)| < 1.6e-325 even next to a pole
+        // (184! ~ 10^338.3, and doubles there are at least 2^-45 from an
+        // integer), so the result rounds to a signed zero. Returning here also
+        // avoids the general path, which produced NaN for |x| above ~1e4.
+        // Gamma(x) is negative on (k, k + 1) for odd k = floor(x).
+        let k = floor(x);
+        let k_is_odd = (k * 0.5) != floor(k * 0.5);
+        return if k_is_odd { -0.0 } else { 0.0 };
     }
     if let Some(v) = tgamma_fast(x) {
         return v;

@@ -8,22 +8,45 @@ use super::{PIO2_HI, atan, fma_internal};
 const PI: f64 = core::f64::consts::PI;
 const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 const PIO4: f64 = core::f64::consts::FRAC_PI_4;
+const TWO_POW_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+/// Biased exponent of 2^-900.
+const TOP_M900: i32 = 0x07b;
+const TWO_POW_M500: f64 = f64::from_bits(0x20b0_0000_0000_0000);
+const TWO_POW_M600: f64 = f64::from_bits(0x1a70_0000_0000_0000);
 
+/// `n / d` as a double-double, guarded against spurious over/underflow for
+/// far-apart or tiny operands (the unusual path of `atan2`).
 #[inline(always)]
-fn div_hi_lo(n: f64, d: f64) -> (f64, f64) {
+fn div_hi_lo_careful(n: f64, d: f64) -> (f64, f64) {
     let r0 = n / d;
     if !r0.is_finite() {
         return (r0, 0.0);
     }
+    if r0.abs() < TWO_POW_M900 {
+        // The low part would underflow (spurious UNDERFLOW for a normal
+        // result). It cannot affect rounding here: atan(r) = r to far below
+        // half an ULP, and y / x is never exactly a rounding midpoint.
+        return (r0, 0.0);
+    }
     if n.is_subnormal() || d.is_subnormal() {
         return (r0, 0.0);
+    }
+    if n.abs() < TWO_POW_M900 {
+        // n - r0 * d is ~2^-53 * |n| and would underflow. Form it with n and
+        // r0 scaled up by 2^600 (exact exponent adjustments: both are normal,
+        // and r0 < 2^424 since |d| >= 2^-1022), then scale the quotient back;
+        // r_lo ~ 2^-53 * r0 >= 2^-953 stays normal.
+        let n_s = f64::from_bits(n.to_bits() + (600u64 << 52));
+        let r_s = f64::from_bits(r0.to_bits() + (600u64 << 52));
+        let err_s = fma_internal(-r_s, d, n_s);
+        return (r0, (err_s / d) * TWO_POW_M600);
     }
     let err = fma_internal(-r0, d, n);
     (r0, err / d)
 }
 
 #[inline(always)]
-fn atan_with_correction(r: f64, r_lo: f64) -> f64 {
+fn atan_with_correction_careful(r: f64, r_lo: f64) -> f64 {
     let z = atan(r);
     if !r.is_finite() {
         return z;
@@ -31,7 +54,12 @@ fn atan_with_correction(r: f64, r_lo: f64) -> f64 {
     if r_lo == 0.0 {
         return z;
     }
-    let denom = 1.0 + r * r;
+    // For |r| < 2^-500, r * r would underflow (spurious UNDERFLOW) while
+    // 1 + r^2 rounds to 1 anyway. Select the operand, not the result: LLVM
+    // may evaluate both arms of a select, so `if tiny { 1.0 } else { 1.0 +
+    // r * r }` still computed r * r.
+    let rr = if r.abs() < TWO_POW_M500 { 0.0 } else { r };
+    let denom = 1.0 + rr * rr;
     z + r_lo / denom
 }
 
@@ -89,13 +117,53 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return if y.is_sign_negative() { -PI } else { PI };
     }
 
-    if x.is_sign_positive() {
-        let (r, r_lo) = div_hi_lo(y, x);
-        return atan_with_correction(r, r_lo);
+    // Common case: exponents within 64 of each other and |y| >= 2^-900. Then
+    // 2^-65 < |y/x| < 2^65, so neither the quotient nor its correction terms
+    // can overflow or underflow, and the plain code below is safe.
+    let ey = ((y.to_bits() >> 52) & 0x7ff) as i32;
+    let ex = ((x.to_bits() >> 52) & 0x7ff) as i32;
+    if (ey - ex).unsigned_abs() > 64 || ey < TOP_M900 {
+        return atan2_unusual(y, x, ey, ex);
     }
 
-    let (r, r_lo) = div_hi_lo(y, x);
-    let z = atan_with_correction(r, r_lo);
+    let r = y / x;
+    let r_lo = fma_internal(-r, x, y) / x;
+    let z = atan(r) + r_lo / (1.0 + r * r);
+    if x.is_sign_positive() {
+        return z;
+    }
+    if y.is_sign_negative() {
+        (z - PI_LO) - PI
+    } else {
+        (z + PI_LO) + PI
+    }
+}
+
+/// atan2 for far-apart exponents or tiny y, avoiding intermediate overflow
+/// and underflow (which raised spurious flags) and returning the correctly
+/// rounded +-pi/2 or +-pi where the quotient's contribution vanishes.
+#[cold]
+#[inline(never)]
+fn atan2_unusual(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
+    // With |y/x| > 2^62 the result is +-pi/2, and with |y/x| < 2^-62 and
+    // x < 0 it is +-pi: the neglected terms (about |x/y| or |y/x|, plus the
+    // ~6e-17 / ~1.2e-16 tails of pi/2 and pi) stay below half an ULP.
+    if ey - ex > 64 {
+        return if y.is_sign_negative() {
+            -PIO2_HI
+        } else {
+            PIO2_HI
+        };
+    }
+    if ex - ey > 64 && x.is_sign_negative() {
+        return if y.is_sign_negative() { -PI } else { PI };
+    }
+
+    let (r, r_lo) = div_hi_lo_careful(y, x);
+    let z = atan_with_correction_careful(r, r_lo);
+    if x.is_sign_positive() {
+        return z;
+    }
     if y.is_sign_negative() {
         (z - PI_LO) - PI
     } else {

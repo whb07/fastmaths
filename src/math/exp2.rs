@@ -6,6 +6,10 @@
 
 use super::{exp::EXP_TAB_U64, f64_from_bits, f64_to_bits};
 
+/// Biased exponents of 2^-54 and 512, for the single range test.
+const TOP_TINY: u32 = 0x3c9;
+const TOP_512: u32 = 0x408;
+
 const EXP_TABLE_BITS: u32 = 7;
 const N: u64 = 1u64 << EXP_TABLE_BITS;
 const EXP2_SHIFT: f64 = f64::from_bits(0x42c8_0000_0000_0000); // 0x1.8p45
@@ -50,21 +54,30 @@ fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
 
 #[inline]
 fn exp2_generic(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x.is_sign_positive() {
-            f64::INFINITY
-        } else {
-            0.0
-        };
-    }
-    if x >= 1024.0 {
-        return f64::INFINITY;
-    }
-    if x <= -1075.0 {
-        return 0.0;
+    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
+    // inf or NaN. Tiny x returns early so the reduction cannot raise a
+    // spurious UNDERFLOW; 512 <= |x| in range falls through.
+    let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;
+    if abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
+        if abstop < TOP_TINY {
+            return 1.0 + x;
+        }
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return if x.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
+        if x >= 1024.0 {
+            return f64::INFINITY;
+        }
+        if x <= -1075.0 {
+            return 0.0;
+        }
     }
 
     let kd = x + EXP2_SHIFT;
@@ -83,7 +96,10 @@ fn exp2_generic(x: f64) -> f64 {
 
     let k = (kd * N as f64) as i64;
     let k_adj = k + (1023 * N as i64);
-    if k_adj < N as i64 || k_adj >= (2047 * N as i64) {
+    // Results below ~2^-895 also take the rescaling special case: the
+    // separately rounded scale * tmp below can be subnormal (a spurious
+    // UNDERFLOW) even when the sum is normal.
+    if k_adj < (128 * N) as i64 || k_adj >= (2047 * N as i64) {
         return specialcase(tmp, sbits, k);
     }
 
@@ -126,7 +142,10 @@ pub(crate) fn exp2_with_tail_generic(x: f64, xtail: f64) -> f64 {
 
     let k = (kd * N as f64) as i64;
     let k_adj = k + (1023 * N as i64);
-    if k_adj < N as i64 || k_adj >= (2047 * N as i64) {
+    // Results below ~2^-895 also take the rescaling special case: the
+    // separately rounded scale * tmp below can be subnormal (a spurious
+    // UNDERFLOW) even when the sum is normal.
+    if k_adj < (128 * N) as i64 || k_adj >= (2047 * N as i64) {
         return specialcase(tmp, sbits, k);
     }
 
@@ -136,21 +155,30 @@ pub(crate) fn exp2_with_tail_generic(x: f64, xtail: f64) -> f64 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 unsafe fn exp2_fma(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.is_infinite() {
-        return if x.is_sign_positive() {
-            f64::INFINITY
-        } else {
-            0.0
-        };
-    }
-    if x >= 1024.0 {
-        return f64::INFINITY;
-    }
-    if x <= -1075.0 {
-        return 0.0;
+    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
+    // inf or NaN. Tiny x returns early so the reduction cannot raise a
+    // spurious UNDERFLOW; 512 <= |x| in range falls through.
+    let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;
+    if abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
+        if abstop < TOP_TINY {
+            return 1.0 + x;
+        }
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x.is_infinite() {
+            return if x.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
+        if x >= 1024.0 {
+            return f64::INFINITY;
+        }
+        if x <= -1075.0 {
+            return 0.0;
+        }
     }
 
     let kd = x + EXP2_SHIFT;

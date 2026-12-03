@@ -544,10 +544,18 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn mpfr_ilogb_i32(x: f64) -> i32 {
+        // Special values follow glibc's target-specific FP_ILOGB0/FP_ILOGBNAN.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let (ilogb0, ilogbnan) = (i32::MIN, i32::MIN);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        let (ilogb0, ilogbnan) = (-i32::MAX, i32::MAX);
         if x == 0.0 {
-            return i32::MIN;
+            return ilogb0;
         }
-        if x.is_infinite() || x.is_nan() {
+        if x.is_nan() {
+            return ilogbnan;
+        }
+        if x.is_infinite() {
             return i32::MAX;
         }
         let v = Float::with_val(MPFR_PREC, x);
@@ -3452,9 +3460,16 @@ mod tests {
         assert!(fastmaths::logb(f64::NAN).is_nan());
         assert_eq!(fastmaths::logb(0.0), f64::NEG_INFINITY);
         assert_eq!(fastmaths::logb(f64::INFINITY), f64::INFINITY);
-        assert_eq!(fastmaths::ilogb(0.0), i32::MIN);
+        // glibc's FP_ILOGB0 / FP_ILOGBNAN are target-specific.
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let (ilogb0, ilogbnan) = (i32::MIN, i32::MIN);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        let (ilogb0, ilogbnan) = (-i32::MAX, i32::MAX);
+        assert_eq!(fastmaths::ilogb(0.0), ilogb0);
+        assert_eq!(fastmaths::ilogb(-0.0), ilogb0);
         assert_eq!(fastmaths::ilogb(f64::INFINITY), i32::MAX);
-        assert_eq!(fastmaths::ilogb(f64::NAN), i32::MAX);
+        assert_eq!(fastmaths::ilogb(f64::NEG_INFINITY), i32::MAX);
+        assert_eq!(fastmaths::ilogb(f64::NAN), ilogbnan);
     }
 
     #[test]

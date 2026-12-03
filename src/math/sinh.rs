@@ -4,7 +4,8 @@
 //! and handles overflow for large inputs. Coefficients and thresholds mirror
 //! fdlibm/glibc strategies.
 
-use super::{exp, expm1, two_sum};
+use super::exp::exp_nontiny as exp;
+use super::{expm1, two_sum};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
@@ -87,7 +88,8 @@ pub fn sinh(x: f64) -> f64 {
 /// Computed as e^(ax - ln2) with ln2 split so that ax - LN2_HI_PRECISE is
 /// exact; max error 0.505 ULP over the band (MPFR scan). An earlier version
 /// averaged this with exp(ax/2)^2/2, which pulled results up to 1.5 ULP off.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(super) fn half_exp_near_overflow(ax: f64) -> f64 {
     let (hi, lo) = two_sum(ax, -LN2_HI_PRECISE);
     super::exp::exp_with_tail(hi, lo - LN2_LO_PRECISE)

@@ -91,7 +91,10 @@ pub fn exp10(x: f64) -> f64 {
     let tmp = tail + y * r;
 
     let k_adj = k + (1023 * N as i64);
-    if k_adj < N as i64 || k_adj >= (2047 * N as i64) {
+    // Results below ~2^-895 also go through the rescaling special case:
+    // scale * tmp is rounded separately, and for results near 2^-1022 it can
+    // be subnormal (raising a spurious UNDERFLOW) even when the sum is normal.
+    if k_adj < (128 * N) as i64 || k_adj >= (2047 * N as i64) {
         return specialcase(tmp, sbits, k);
     }
 

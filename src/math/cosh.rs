@@ -3,13 +3,14 @@
 //! Uses expm1 for small |x| and exp-based formulas for medium/large inputs.
 //! Carefully handles overflow thresholds and preserves symmetry cosh(x)=cosh(-x).
 
-use super::exp;
+use super::exp::exp_nontiny as exp;
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
 const SMALL: f64 = 22.0;
 const TINY_BITS: u64 = TINY.to_bits();
+const TINY_SQ_SAFE_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
 const SMALL_BITS: u64 = SMALL.to_bits();
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
@@ -25,6 +26,11 @@ pub fn cosh(x: f64) -> f64 {
         };
     }
     if ux < TINY_BITS {
+        // x*x/2 < 2^-111 below 2^-55: return 1 directly (as glibc does) so
+        // x * x cannot raise a spurious UNDERFLOW.
+        if ux < TINY_SQ_SAFE_BITS {
+            return 1.0;
+        }
         return 1.0 + x * x * 0.5;
     }
     let ax = f64::from_bits(ux);

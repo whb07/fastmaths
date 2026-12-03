@@ -108,11 +108,8 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, fasttwosum, roundeven_finite, two_sum,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, TWO54, asdouble, fasttwosum, roundeven_finite, two_sum,
 };
-
-const HAS_FMA: bool = !cfg!(feature = "soft-fma")
-    && (cfg!(target_arch = "aarch64") || cfg!(any(target_arch = "x86_64", target_arch = "x86")));
 
 // ========= bit helpers =========
 
@@ -129,44 +126,39 @@ fn f64_to_bits(x: f64) -> u64 {
 }
 
 #[inline(always)]
-fn fma_soft(a: f64, b: f64, c: f64) -> f64 {
-    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
-        return a * b + c;
-    }
-    let p = a * b;
-    if !p.is_finite() {
-        return p + c;
-    }
-    let max = f64::MAX / SPLIT;
-    if a.abs() > max || b.abs() > max {
-        return p + c;
-    }
-    let a_split = a * SPLIT;
-    let a_hi = a_split - (a_split - a);
-    let a_lo = a - a_hi;
-    let b_split = b * SPLIT;
-    let b_hi = b_split - (b_split - b);
-    let b_lo = b - b_hi;
-    let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
-    let s = p + c;
-    let err2 = (p - s) + c;
-    let t = err + err2;
-    s + t
-}
-
-#[inline(always)]
 fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
-    if HAS_FMA {
-        // Safety: compiled with FMA target feature or on aarch64.
-        unsafe { fma_hw(a, b, c) }
-    } else {
-        fma_soft(a, b, c)
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    if fma_available() {
+        // SAFETY: fma_available() checked that the CPU supports FMA.
+        return unsafe { fma_hw(a, b, c) };
     }
+    fma::fma_soft(a, b, c)
 }
 
+/// Whether hardware FMA may be used.
+///
+/// A compile-time constant when the target guarantees FMA (aarch64, or x86
+/// built with the `fma` target feature, e.g. `-C target-cpu=native` or
+/// `x86-64-v3`). On other x86 builds it is detected at run time, so a generic
+/// build no longer executes FMA instructions (SIGILL) on CPUs without them.
+/// The `soft-fma` feature forces the software paths.
 #[inline(always)]
 fn fma_available() -> bool {
-    HAS_FMA
+    if cfg!(feature = "soft-fma") {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        cfg!(target_feature = "fma") || arch::fma_detected()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        false
+    }
 }
 
 #[inline(always)]
@@ -197,10 +189,29 @@ fn is_inf_bits(u: u64) -> bool {
     (u & 0x7fff_ffff_ffff_ffffu64) == 0x7ff0_0000_0000_0000u64
 }
 
+/// Bits of `x * 2^54` for a nonzero subnormal `x` given as bits `ux`,
+/// computed with integer operations (the result is exact and normal).
+///
+/// Use this instead of a floating-point `x * 2^54` in "normalize the
+/// subnormal" branches: LLVM treats FP arithmetic as side-effect free and may
+/// evaluate that multiply speculatively for every input, which raises a
+/// spurious OVERFLOW for |x| > 2^970.
+#[inline(always)]
+pub(crate) fn subnormal_times_2p54_bits(ux: u64) -> u64 {
+    const SIGN: u64 = 1u64 << 63;
+    const MANT: u64 = (1u64 << 52) - 1;
+    let ax = ux & !SIGN;
+    debug_assert!(ax != 0 && ax <= MANT);
+    // Shift the leading bit up to the implicit-bit position (bit 52). The
+    // value ax * 2^-1074 * 2^54 is then (m / 2^52) * 2^(-968 - s).
+    let s = ax.leading_zeros() - 11;
+    let m = ax << s;
+    (ux & SIGN) | (m & MANT) | (((55 - s) as u64) << 52)
+}
+
 /// scalbn_internal(x, n): multiply by 2^n without calling any libm.
 #[inline(always)]
 pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
-    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
     const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);
     const HUGE: f64 = 1.0e300;
     const TINY: f64 = 1.0e-300;
@@ -215,8 +226,8 @@ pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
         if (ix & 0x000f_ffff_ffff_ffff) == 0 {
             return x;
         }
-        x *= TWO54;
-        ix = f64_to_bits(x);
+        ix = subnormal_times_2p54_bits(ix);
+        x = f64_from_bits(ix);
         k = ((ix >> 52) & 0x7ff) as i32 - 54;
     }
     if k == 0x7ff {
@@ -313,6 +324,176 @@ pub(crate) mod test_fenv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flag is spurious if the result rules it out: OVERFLOW with a finite
+    /// result, UNDERFLOW with a normal one, INVALID without a NaN, or
+    /// DIVBYZERO with a finite result. Run in release mode too (the MPFR loop
+    /// script does): there LLVM may speculate FP operations out of branches,
+    /// which is how several of these flags arose.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn no_spurious_fp_exceptions() {
+        use crate::math as m;
+        use core::hint::black_box;
+        use test_fenv::with_ieee_flags;
+
+        const INV: u32 = 1;
+        const DIVZ: u32 = 4;
+        const OVF: u32 = 8;
+        const UNF: u32 = 16;
+        const INEXACT: u32 = 32;
+        fn check(name: &str, args: core::fmt::Arguments, r: f64, flags: u32) {
+            let bad = (flags & OVF != 0 && r.is_finite())
+                || (flags & UNF != 0 && r.is_finite() && r.abs() >= f64::MIN_POSITIVE)
+                || (flags & INV != 0 && !r.is_nan())
+                || (flags & DIVZ != 0 && r.is_finite());
+            assert!(
+                !bad,
+                "{name}({args}) = {r:e} raised spurious flags {flags:#08b}"
+            );
+        }
+
+        let sub = f64::from_bits(1);
+        // Regression inputs (each raised a spurious flag before), then
+        // pseudo-random finite inputs across the whole range.
+        let mut xs = [0.0f64; 4096];
+        let fixed = [
+            sub,
+            -sub,
+            2.2e-308,
+            5.0e-309,
+            f64::MAX,
+            -f64::MAX,
+            1e300,
+            -1e300,
+            1e292,
+            0.5,
+            -170.5,
+            -170.7827739117966,
+            -178.02,
+            -175.37,
+            -2.0129094928535133e15,
+            710.0,
+            -306.74922328436054,
+            1.0,
+            -1.0,
+        ];
+        xs[..fixed.len()].copy_from_slice(&fixed);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for x in xs.iter_mut().skip(fixed.len()) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Finite, either sign; quiet-NaN/inf patterns are mapped to finite.
+            *x = f64::from_bits(state & 0xffef_ffff_ffff_ffff);
+        }
+
+        type Unary = fn(f64) -> f64;
+        type Binary = fn(f64, f64) -> f64;
+        let unary: [(&str, Unary); 28] = [
+            ("exp", m::exp),
+            ("exp2", m::exp2),
+            ("exp10", m::exp10),
+            ("expm1", m::expm1),
+            ("ln", m::ln),
+            ("log2", m::log2),
+            ("log10", m::log10),
+            ("log1p", m::log1p),
+            ("sin", m::sin),
+            ("cos", m::cos),
+            ("tan", m::tan),
+            ("asin", m::asin),
+            ("acos", m::acos),
+            ("atan", m::atan),
+            ("sinh", m::sinh),
+            ("cosh", m::cosh),
+            ("tanh", m::tanh),
+            ("asinh", m::asinh),
+            ("acosh", m::acosh),
+            ("atanh", m::atanh),
+            ("cbrt", m::cbrt),
+            ("sqrt", m::sqrt),
+            ("erf", m::erf),
+            ("erfc", m::erfc),
+            ("tgamma", m::tgamma),
+            ("lgamma", m::lgamma),
+            ("nearbyint", m::nearbyint),
+            ("logb", m::logb),
+        ];
+        for (name, f) in unary {
+            for &x in &xs {
+                let (r, flags) = with_ieee_flags(|| f(black_box(x)));
+                check(name, format_args!("{x:e}"), r, flags);
+            }
+        }
+        let binary: [(&str, Binary); 5] = [
+            ("pow", m::pow),
+            ("atan2", m::atan2),
+            ("hypot", m::hypot),
+            ("fmod", m::fmod),
+            ("remainder", m::remainder),
+        ];
+        for (name, f) in binary {
+            for (i, &x) in xs.iter().enumerate() {
+                let y = xs[(i * 7 + 3) % xs.len()];
+                for (a, b) in [
+                    (x, y),
+                    (y, x),
+                    (x, 1.0 + (i % 5) as f64),
+                    (0.5, x),
+                    (-x, 3.0),
+                ] {
+                    let (r, flags) = with_ieee_flags(|| f(black_box(a), black_box(b)));
+                    check(name, format_args!("{a:e}, {b:e}"), r, flags);
+                }
+            }
+        }
+
+        // Exact operations must not raise INEXACT either.
+        for &x in &xs {
+            let (r, flags) = with_ieee_flags(|| m::nearbyint(black_box(x)));
+            assert_eq!(
+                flags & INEXACT,
+                0,
+                "nearbyint({x:e}) = {r:e} raised INEXACT"
+            );
+            if x.abs() < 9.0e18 {
+                let (q, flags) = with_ieee_flags(|| m::lround(black_box(x)));
+                assert_eq!(flags & INEXACT, 0, "lround({x:e}) = {q} raised INEXACT");
+            }
+        }
+        let (r, flags) = with_ieee_flags(|| m::remainder(black_box(0.0), black_box(sub)));
+        assert_eq!(
+            flags, 0,
+            "remainder(0, 2^-1074) = {r:e} raised {flags:#08b}"
+        );
+    }
+
+    #[test]
+    fn subnormal_times_2p54_bits_matches_multiply() {
+        let two54 = f64::from_bits(0x4350_0000_0000_0000);
+        let mut bits = 1u64;
+        while bits < (1u64 << 52) {
+            for b in [
+                bits,
+                bits | 1,
+                bits.wrapping_mul(0x9e37_79b9) & ((1 << 52) - 1),
+            ] {
+                if b == 0 {
+                    continue;
+                }
+                for sign in [0, 1u64 << 63] {
+                    let x = f64::from_bits(b | sign);
+                    assert_eq!(
+                        subnormal_times_2p54_bits(b | sign),
+                        (x * two54).to_bits(),
+                        "{x:e}"
+                    );
+                }
+            }
+            bits <<= 1;
+        }
+    }
 
     #[test]
     fn test_floor() {

@@ -16,8 +16,7 @@ pub fn frexp(x: f64) -> (f64, i32) {
         if x == 0.0 {
             return (x, 0);
         }
-        let y = x * f64_from_bits(0x4350_0000_0000_0000u64); // 2^54
-        let uy = f64_to_bits(y);
+        let uy = super::subnormal_times_2p54_bits(ux);
         let ey = ((uy >> 52) & 0x7ff) as i32;
         let exp = ey - 1022 - 54;
         let mant = (uy & 0x800f_ffff_ffff_ffffu64) | (0x3feu64 << 52);

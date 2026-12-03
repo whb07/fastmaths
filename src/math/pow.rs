@@ -4,15 +4,16 @@
 //! to exp(y*log(x)) for the general case. Uses ln/exp cores with split constants
 //! for accuracy.
 
-use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fma_internal, ln};
+use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fma_internal};
 
 const POW_LOG_TABLE_BITS: u32 = 7;
 const POW_LOG_N: u64 = 1u64 << POW_LOG_TABLE_BITS;
 const POW_LOG_OFF: u64 = 0x3fe6_9555_0000_0000u64;
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
 
-const POW_OVERFLOW_LOG: f64 = 709.782_712_893_384;
 const POWI_EXP_CUTOFF: i64 = 64;
+const TWO_POW_M65: f64 = f64::from_bits(0x3be0_0000_0000_0000);
+const TWO_POW_63: f64 = f64::from_bits(0x43e0_0000_0000_0000);
 const POW_LOG_A: [f64; 7] = [
     f64::from_bits(0xbfe0_0000_0000_0000),
     f64::from_bits(0xbfe5_5555_5555_5560),
@@ -505,10 +506,15 @@ fn powi(base: f64, mut exp: i64) -> f64 {
             acc_hi = hi;
             acc_lo = lo;
         }
+        e >>= 1;
+        if e == 0 {
+            // Don't square once more after the last bit: that value is
+            // unused and could overflow (pow(-DBL_MAX, 1) raised OVERFLOW).
+            break;
+        }
         let (hi, lo) = dd_mul(b_hi, b_lo, b_hi, b_lo);
         b_hi = hi;
         b_lo = lo;
-        e >>= 1;
     }
     if !neg {
         return acc_hi + acc_lo;
@@ -623,10 +629,11 @@ unsafe fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
 fn pow_exp_generic(x: f64, y: f64) -> f64 {
     let mut ix = f64_to_bits(x);
     if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
-        let xn = x * f64_from_bits(0x4330_0000_0000_0000u64); // 2^52
-        ix = f64_to_bits(xn);
+        // Normalize the subnormal on the bits (an FP multiply here can be
+        // speculated for large x and raise a spurious OVERFLOW).
+        ix = super::subnormal_times_2p54_bits(ix);
         ix &= 0x7fff_ffff_ffff_ffffu64;
-        ix = ix.wrapping_sub(52u64 << 52);
+        ix = ix.wrapping_sub(54u64 << 52);
     } else {
         ix &= 0x7fff_ffff_ffff_ffffu64;
     }
@@ -642,10 +649,11 @@ fn pow_exp_generic(x: f64, y: f64) -> f64 {
 unsafe fn pow_exp_fma(x: f64, y: f64) -> f64 {
     let mut ix = f64_to_bits(x);
     if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
-        let xn = x * f64_from_bits(0x4330_0000_0000_0000u64); // 2^52
-        ix = f64_to_bits(xn);
+        // Normalize the subnormal on the bits (an FP multiply here can be
+        // speculated for large x and raise a spurious OVERFLOW).
+        ix = super::subnormal_times_2p54_bits(ix);
         ix &= 0x7fff_ffff_ffff_ffffu64;
-        ix = ix.wrapping_sub(52u64 << 52);
+        ix = ix.wrapping_sub(54u64 << 52);
     } else {
         ix &= 0x7fff_ffff_ffff_ffffu64;
     }
@@ -736,6 +744,28 @@ pub fn pow(x: f64, y: f64) -> f64 {
         };
     }
 
+    // Extreme |y| (as in glibc), before any y * log(x) is formed.
+    let ay = y.abs();
+    if ay < TWO_POW_M65 {
+        // |y * log|x|| < 2^-55: the result rounds to 1. (A non-integer y
+        // with x < 0 is still NaN.)
+        if x > 0.0 {
+            return if x > 1.0 { 1.0 + y } else { 1.0 - y };
+        }
+        return f64::NAN;
+    }
+    if ay >= TWO_POW_63 {
+        // y is an even integer and |y * ln|x|| >= 2^63 * 2^-53 = 1024 for any
+        // |x| != 1 (|x| = 1 was handled above), so the result overflows or
+        // underflows. Returning directly avoids y * log(x) overflowing, which
+        // raised OVERFLOW even where the result underflows.
+        return if (x.abs() > 1.0) == (y > 0.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+
     if x > 0.0 {
         return pow_exp(x, y);
     }
@@ -749,16 +779,15 @@ pub fn pow(x: f64, y: f64) -> f64 {
     let y_abs = y.abs();
     if y_abs < (1u64 << 53) as f64 {
         let yi = y as i64;
-        if yi.abs() > POWI_EXP_CUTOFF {
+        // powi's intermediates are powers |x|^k with k <= |y|, plus
+        // double-double error terms ~2^-106 smaller. Use it only when all of
+        // them stay within 2^+-900; otherwise intermediate overflow/underflow
+        // raises spurious flags (and loses accuracy), so use exp/log instead.
+        let field = (ax.to_bits() >> 52) as i64;
+        let e = if field == 0 { -1075 } else { field - 1023 };
+        if yi.abs() > POWI_EXP_CUTOFF || (e.abs() + 1) * yi.abs() > 900 {
             let res = pow_exp(ax, y);
             return apply_sign(res, sign_neg);
-        }
-        if yi < 0 && ax > 1.0 {
-            let log_ax = ln(ax);
-            if log_ax * (-y) > POW_OVERFLOW_LOG {
-                let res = pow_exp(ax, y);
-                return apply_sign(res, sign_neg);
-            }
         }
         let res = powi(ax, yi);
         return apply_sign(res, sign_neg);

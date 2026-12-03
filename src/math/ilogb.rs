@@ -7,8 +7,17 @@ const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 const MANT_MASK: u64 = 0x000f_ffff_ffff_ffffu64;
 
-const FP_ILOGB0: i32 = i32::MIN;
-const FP_ILOGBNAN: i32 = i32::MAX;
+// glibc's FP_ILOGB0 / FP_ILOGBNAN: both INT_MIN on x86 (sysdeps/x86/bits/
+// fp-logb.h), and -INT_MAX / INT_MAX elsewhere (bits/fp-logb.h). Infinity is
+// INT_MAX everywhere.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub(crate) const FP_ILOGB0: i32 = i32::MIN;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub(crate) const FP_ILOGBNAN: i32 = i32::MIN;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+pub(crate) const FP_ILOGB0: i32 = -i32::MAX;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+pub(crate) const FP_ILOGBNAN: i32 = i32::MAX;
 
 #[inline(always)]
 pub fn ilogb(x: f64) -> i32 {
@@ -17,7 +26,11 @@ pub fn ilogb(x: f64) -> i32 {
         return FP_ILOGB0;
     }
     if (ux & EXP_MASK) == EXP_MASK {
-        return FP_ILOGBNAN;
+        return if ux == EXP_MASK {
+            i32::MAX
+        } else {
+            FP_ILOGBNAN
+        };
     }
     let exp = ((ux >> 52) & 0x7ff) as i32;
     if exp == 0 {

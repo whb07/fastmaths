@@ -302,9 +302,19 @@ fn libm_path() -> String {
             return value;
         }
     }
-    let default = "/tmp/maths/glibc-build/math/libm.so";
-    if std::path::Path::new(default).exists() {
-        return default.to_string();
+    // A locally built glibc (./build_libm.sh) first, then the system libm.
+    let candidates = [
+        "/tmp/maths/glibc-build/math/libm.so",
+        "/usr/lib/x86_64-linux-gnu/libm.so.6",
+        "/usr/lib/aarch64-linux-gnu/libm.so.6",
+        "/lib64/libm.so.6",
+        "/usr/lib64/libm.so.6",
+    ];
+    for path in candidates {
+        if std::path::Path::new(path).exists() {
+            eprintln!("comparing against {path} (set FASTMATHS_GLIBC_LIBM to override)");
+            return path.to_string();
+        }
     }
     panic!("glibc libm not found; set FASTMATHS_GLIBC_LIBM");
 }

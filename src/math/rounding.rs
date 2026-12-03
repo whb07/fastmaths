@@ -89,9 +89,95 @@ pub fn rint(x: f64) -> f64 {
     x
 }
 
+/// Round to the nearest integer in the current rounding mode without raising
+/// INEXACT (C requires this of nearbyint, unlike rint). Uses SSE4.1 `roundsd`
+/// when available; the fallback works on the bits and assumes
+/// round-to-nearest, like the rest of this crate.
 #[inline(always)]
 pub fn nearbyint(x: f64) -> f64 {
-    rint(x)
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
+    {
+        // roundsd in the current rounding mode with the precision exception
+        // suppressed is exactly nearbyint (and also honors the rounding mode).
+        roundsd::<{ ROUND_CUR_DIRECTION | ROUND_NO_EXC }>(x)
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    {
+        nearbyint_bits(x)
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
+const ROUND_TO_ZERO: i32 = 3;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
+const ROUND_CUR_DIRECTION: i32 = 4;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
+const ROUND_NO_EXC: i32 = 8;
+
+/// SSE4.1 `roundsd` with an immediate rounding control.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
+#[inline(always)]
+fn roundsd<const MODE: i32>(x: f64) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
+    // SAFETY: SSE2 and SSE4.1 are enabled at compile time (see the cfg).
+    #[allow(unused_unsafe)]
+    unsafe {
+        let v = _mm_set_sd(x);
+        _mm_cvtsd_f64(_mm_round_sd::<MODE>(v, v))
+    }
+}
+
+/// nearbyint in integer arithmetic on the bits (round-to-nearest only), for
+/// targets without SSE4.1.
+#[cfg_attr(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn nearbyint_bits(x: f64) -> f64 {
+    let ux = f64_to_bits(x);
+    let e = ((ux >> 52) & 0x7ff) as i32 - 1023;
+    if e >= 52 {
+        // Already an integer, or inf/NaN.
+        return x;
+    }
+    if e < -1 {
+        // |x| < 0.5
+        return copysign(0.0, x);
+    }
+    // 0.5 <= |x| < 2^52: f = 52 - e fraction bits (1..=53).
+    let f = (52 - e) as u32;
+    let m = (ux & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
+    let q = m >> f;
+    let rem = m & ((1u64 << f) - 1);
+    let half = 1u64 << (f - 1);
+    let q = q + (rem > half || (rem == half && (q & 1) != 0)) as u64;
+    // q < 2^53, so the conversion is exact.
+    copysign(q as f64, x)
 }
 
 #[inline(always)]
@@ -139,66 +225,142 @@ pub fn llrint(x: f64) -> i64 {
     clamp_i64(rint(x))
 }
 
+/// Round half away from zero to an integer.
+///
+/// Rounds with the exact [`round`] first and only then converts, so an
+/// integral value is converted (no INEXACT), and inputs just below a half,
+/// such as 0.49999999999999994, are not rounded up by an `x + 0.5` step.
 #[inline(always)]
 pub fn lround(x: f64) -> i64 {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    // 2^63 as f64; the representable range of i64 is [-2^63, 2^63).
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
     {
-        if x.is_nan() {
-            return 0;
-        }
-        if x.is_infinite() {
-            return if x.is_sign_negative() {
-                i64::MIN
-            } else {
-                i64::MAX
-            };
-        }
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        if !x.is_finite() {
+        // Truncate (no INEXACT), convert the integral value exactly, then
+        // step away from zero in integer arithmetic if the exact remainder is
+        // at least one half. The step only happens for |x| < 2^52, so it
+        // cannot overflow; NaN and out-of-range values give the x86 "integer
+        // indefinite" i64::MIN, as glibc does.
+        let t = roundsd::<{ ROUND_TO_ZERO | ROUND_NO_EXC }>(x);
+        // Also catches NaN, which no range contains.
+        if !(-TWO_POW_63..TWO_POW_63).contains(&t) {
             return i64::MIN;
         }
+        let d = x - t; // exact
+        (t as i64) + (d >= 0.5) as i64 - (d <= -0.5) as i64
     }
-    let ax = x.abs();
-    if ax >= TOINT {
-        return if ax > i64::MAX as f64 {
-            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-            {
-                if x.is_sign_negative() {
-                    i64::MIN
-                } else {
-                    i64::MAX
-                }
-            }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-            {
-                i64::MIN
-            }
-        } else {
-            x as i64
-        };
-    }
-    let y = x + copysign(0.5, x);
-    if y > i64::MAX as f64 || y < i64::MIN as f64 {
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    lround_via_round(x)
+}
+
+#[cfg_attr(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn lround_via_round(x: f64) -> i64 {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if x.is_nan() {
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        {
-            if y.is_sign_negative() {
-                i64::MIN
-            } else {
-                i64::MAX
-            }
-        }
+        return 0;
         #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        {
-            i64::MIN
-        }
-    } else {
-        y as i64
+        return i64::MIN;
     }
+    let r = round(x);
+    if r >= TWO_POW_63 || r < -TWO_POW_63 {
+        // Out of range (including +-inf): glibc returns the saturated value
+        // on Arm and the x86 "integer indefinite" value i64::MIN otherwise.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        return if r.is_sign_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        return i64::MIN;
+    }
+    r as i64
 }
 
 #[inline(always)]
 pub fn llround(x: f64) -> i64 {
     lround(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearbyint_rounds_half_to_even() {
+        let cases = [
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+            (-2.5, -2.0),
+            (-0.5, -0.0),
+            (0.49999999999999994, 0.0),
+            (0.5000000000000001, 1.0),
+            (4503599627370495.5, 4503599627370496.0),
+            (4503599627370494.5, 4503599627370494.0),
+            (-1e300, -1e300),
+            (5e-324, 0.0),
+            (-5e-324, -0.0),
+            (f64::INFINITY, f64::INFINITY),
+        ];
+        for (x, expected) in cases {
+            assert_eq!(
+                nearbyint(x).to_bits(),
+                f64::to_bits(expected),
+                "nearbyint({x:e})"
+            );
+            assert_eq!(
+                nearbyint(x).to_bits(),
+                rint(x).to_bits(),
+                "nearbyint({x:e}) vs rint"
+            );
+        }
+        assert!(nearbyint(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn lround_does_not_round_up_just_below_half() {
+        for x in [
+            0.49999999999999994,
+            -0.49999999999999994,
+            2.5,
+            -2.5,
+            1e18,
+            -7.5,
+        ] {
+            assert_eq!(
+                lround(x),
+                lround_via_round(x),
+                "lround({x:e}) implementations"
+            );
+        }
+        assert_eq!(lround(0.49999999999999994), 0);
+        assert_eq!(lround(-0.49999999999999994), 0);
+        assert_eq!(lround(0.5), 1);
+        assert_eq!(lround(-0.5), -1);
+        assert_eq!(lround(2.5), 3);
+        assert_eq!(lround(-2.5), -3);
+        assert_eq!(lround(4503599627370495.5), 4503599627370496);
+        assert_eq!(lround(-9.223372036854775808e18), i64::MIN);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            assert_eq!(lround(9.223372036854775808e18), i64::MIN);
+            assert_eq!(lround(f64::INFINITY), i64::MIN);
+            assert_eq!(lround(f64::NAN), i64::MIN);
+        }
+    }
 }

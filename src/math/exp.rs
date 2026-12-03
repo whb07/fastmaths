@@ -6,6 +6,10 @@
 
 use super::{f64_from_bits, f64_to_bits, fma_internal, is_inf_bits, is_nan_bits};
 
+/// Biased exponents of 2^-54 and 512, for the single range test.
+const TOP_TINY: u32 = 0x3c9;
+const TOP_512: u32 = 0x408;
+
 // ========= glibc-derived exp table (N=128) =========
 
 pub(super) const EXP_TAB_U64: [u64; 256] = [
@@ -340,23 +344,35 @@ unsafe fn specialcase_fma(tmp: f64, sbits: u64, k: i64) -> f64 {
 }
 
 #[inline(always)]
-fn exp_generic(x: f64) -> f64 {
+fn exp_generic<const CHECK_TINY: bool>(x: f64) -> f64 {
     let ux = f64_to_bits(x);
-    if is_nan_bits(ux) {
-        return x;
-    }
-    if is_inf_bits(ux) {
-        return if x.is_sign_negative() {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x > EXP_HI {
-        return f64::INFINITY;
-    }
-    if x < EXP_LO {
-        return 0.0;
+    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
+    // inf or NaN. Tiny x returns early so the reduction cannot raise a
+    // spurious UNDERFLOW; 512 <= |x| in range falls through.
+    // Callers that never pass tiny x use CHECK_TINY = false, which keeps
+    // the separate checks below (LLVM can often drop those given the
+    // caller's known range, but not the integer test).
+    let abstop = ((ux >> 52) & 0x7ff) as u32;
+    if !CHECK_TINY || abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
+        if CHECK_TINY && abstop < TOP_TINY {
+            return 1.0 + x;
+        }
+        if is_nan_bits(ux) {
+            return x;
+        }
+        if is_inf_bits(ux) {
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        if x > EXP_HI {
+            return f64::INFINITY;
+        }
+        if x < EXP_LO {
+            return 0.0;
+        }
     }
 
     let z = x * INV_LN2_N;
@@ -436,23 +452,35 @@ pub(crate) fn exp_with_tail_generic(x: f64, xtail: f64) -> f64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn exp_fma(x: f64) -> f64 {
+unsafe fn exp_fma<const CHECK_TINY: bool>(x: f64) -> f64 {
     let ux = f64_to_bits(x);
-    if is_nan_bits(ux) {
-        return x;
-    }
-    if is_inf_bits(ux) {
-        return if x.is_sign_negative() {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x > EXP_HI {
-        return f64::INFINITY;
-    }
-    if x < EXP_LO {
-        return 0.0;
+    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
+    // inf or NaN. Tiny x returns early so the reduction cannot raise a
+    // spurious UNDERFLOW; 512 <= |x| in range falls through.
+    // Callers that never pass tiny x use CHECK_TINY = false, which keeps
+    // the separate checks below (LLVM can often drop those given the
+    // caller's known range, but not the integer test).
+    let abstop = ((ux >> 52) & 0x7ff) as u32;
+    if !CHECK_TINY || abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
+        if CHECK_TINY && abstop < TOP_TINY {
+            return 1.0 + x;
+        }
+        if is_nan_bits(ux) {
+            return x;
+        }
+        if is_inf_bits(ux) {
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        if x > EXP_HI {
+            return f64::INFINITY;
+        }
+        if x < EXP_LO {
+            return 0.0;
+        }
     }
 
     let z = x * INV_LN2_N;
@@ -537,10 +565,24 @@ pub(crate) unsafe fn exp_with_tail_fma(x: f64, xtail: f64) -> f64 {
 pub fn exp(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if super::fma_available() {
-        // SAFETY: guarded by compile-time FMA availability.
-        return unsafe { exp_fma(x) };
+        // SAFETY: fma_available() checked that the CPU supports FMA.
+        return unsafe { exp_fma::<true>(x) };
     }
-    exp_generic(x)
+    exp_generic::<true>(x)
+}
+
+/// `exp` for internal callers that never pass |x| < 2^-54 (which would
+/// raise a spurious UNDERFLOW here): skips the tiny-x test, which otherwise
+/// keeps LLVM from simplifying the range checks in the caller's context.
+#[inline(always)]
+pub(crate) fn exp_nontiny(x: f64) -> f64 {
+    debug_assert!(x.is_nan() || x.abs() >= f64::from_bits(0x3c90_0000_0000_0000));
+    #[cfg(target_arch = "x86_64")]
+    if super::fma_available() {
+        // SAFETY: fma_available() checked that the CPU supports FMA.
+        return unsafe { exp_fma::<false>(x) };
+    }
+    exp_generic::<false>(x)
 }
 
 #[inline(always)]
