@@ -107,10 +107,12 @@ fn div_shifted(r: u64, d: u32, m: u64) -> (u64, u64) {
     }
 }
 
-/// [`div_shifted`] for `d > 11` as one 128/64 `div`.
+/// `((r << d) / m, (r << d) % m)` as one 128/64 `div`, for `r < m` and
+/// `d <= 64` (so the quotient fits in 64 bits). Used by [`div_shifted`] for
+/// `d > 11` and by fmod's long reduction.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
+pub(super) fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
     let n = (r as u128) << d;
     let (q, rem): (u64, u64);
     // SAFETY: the high word of r << d is <= r < m, so the quotient fits in

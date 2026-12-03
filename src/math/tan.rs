@@ -6,27 +6,28 @@
 //! shared trig `rem_pio2` path. Constants and tables follow fdlibm/glibc
 //! conventions.
 
+use super::SPLIT;
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+)))]
 use super::floor_f64;
-use super::trig::{kernel_cos, kernel_sin, rem_pio2};
+use super::trig::{kernel_cos, kernel_sin, reduce_for_sincos, rem_pio2};
 use super::utan_tables::*;
 
-const CN: f64 = 134217729.0; // 1 + 2^27
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
-}
+use super::fma_hw as fma_f64;
 
 #[inline(always)]
 fn fma_opt<const USE_FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
     if USE_FMA {
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: caller guards via compile-time FMA availability and target_feature.
+            // SAFETY: USE_FMA is only true inside `tan_fma`, which runs after
+            // fma_available() and is compiled with the fma target feature.
             return unsafe { fma_f64(a, b, c) };
         }
     }
@@ -44,6 +45,10 @@ fn eadd(x: f64, y: f64) -> (f64, f64) {
     (z, zz)
 }
 
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+)))]
 #[inline(always)]
 fn round_ties_even_nonnegative(x: f64) -> i32 {
     let xf = floor_f64(x);
@@ -57,7 +62,24 @@ fn round_ties_even_nonnegative(x: f64) -> i32 {
 
 #[inline(always)]
 fn tan_table_index(ya: f64) -> usize {
-    (round_ties_even_nonnegative(ya * 256.0) - 16) as usize
+    // Round ya * 256 to the nearest integer, ties to even, independently of
+    // the current rounding mode (an add-2^52 trick would round up under
+    // FE_UPWARD and could index past the table for ya near pi/4).
+    // Mode 8 = round to nearest even, precision exception suppressed.
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
+    {
+        super::rounding::roundsd::<8>(ya * 256.0) as usize - 16
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    {
+        (round_ties_even_nonnegative(ya * 256.0) - 16) as usize
+    }
 }
 
 #[inline(always)]
@@ -67,10 +89,10 @@ fn mul12<const USE_FMA: bool>(x: f64, y: f64) -> (f64, f64) {
         let zz = fma_opt::<true>(x, y, -z);
         return (z, zz);
     }
-    let p = CN * x;
+    let p = SPLIT * x;
     let hx = (x - p) + p;
     let tx = x - hx;
-    let p = CN * y;
+    let p = SPLIT * y;
     let hy = (y - p) + p;
     let ty = y - hy;
     let zz = (((hx * hy - z) + hx * ty) + tx * hy) + tx * ty;
@@ -175,7 +197,7 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
         return if sign { -y } else { y };
     }
 
-    let (n_full, a_raw, da_raw) = rem_pio2(x);
+    let (n_full, a_raw, da_raw) = reduce(x, (xb >> 32) as u32 & 0x7fff_ffff);
     let n = n_full & 0x0000_0001;
     let (a, da) = eadd(a_raw, da_raw);
 
@@ -190,6 +212,26 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
     }
 
     tan_table::<USE_FMA>(ya, yya, sy, n)
+}
+
+/// Largest reduced |a| the table path can index: round(256 |a|) - 16 <= 185
+/// (the last UTAN_XFG entry) iff 256 |a| < 201.5.
+const TABLE_ARG_LIMIT: f64 = 201.5 / 256.0;
+
+/// Argument reduction for tan: fdlibm's `rem_pio2`, except for huge |x|
+/// (beyond its Cody-Waite range) where the sin/cos reducers (`branred`) are
+/// much faster. The table path needs |a| < TABLE_ARG_LIMIT, so fall back
+/// to `rem_pio2` if the fast reducer's result is outside that (only possible
+/// outside round-to-nearest). `k` is the high word of |x|.
+#[inline(always)]
+fn reduce(x: f64, k: u32) -> (i32, f64, f64) {
+    if k > 0x4139_21fb {
+        let (n, a, da) = reduce_for_sincos(x, k);
+        if a.abs() < TABLE_ARG_LIMIT {
+            return (n, a, da);
+        }
+    }
+    rem_pio2(x)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -207,7 +249,7 @@ fn tan_generic(x: f64) -> f64 {
 pub fn tan(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if super::fma_available() {
-        // SAFETY: guarded by compile-time FMA availability.
+        // SAFETY: fma_available() checked that the CPU supports FMA.
         return unsafe { tan_fma(x) };
     }
     tan_generic(x)

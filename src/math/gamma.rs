@@ -6,17 +6,9 @@
 //! glibc/core-math (see glibc/ directory).
 
 use super::{asdouble, exp, expm1, fasttwosum, fma_internal, roundeven_finite};
-use super::{floor, rint};
+use super::{copysign, floor, rint};
 
 // === ddcoremath helpers (ported) ===
-
-#[inline(always)]
-fn fasttwosub(x: f64, y: f64, e: &mut f64) -> f64 {
-    let s = x - y;
-    let z = x - s;
-    *e = z - y;
-    s
-}
 
 #[inline(always)]
 fn twosum(x: f64, y: f64, e: &mut f64) -> f64 {
@@ -48,36 +40,6 @@ fn sumdd(xh: f64, xl: f64, yh: f64, yl: f64, e: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn adddd(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
-    let s = xh + ch;
-    let d = s - xh;
-    *l = ((ch - d) + (xh + (d - s))) + (xl + cl);
-    s
-}
-
-#[inline(always)]
-fn muldd_acc(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
-    let ahlh = ch * xl;
-    let alhh = cl * xh;
-    let ahhh = ch * xh;
-    let mut ahhl = fma_internal(ch, xh, -ahhh);
-    ahhl += alhh + ahlh;
-    let chh = ahhh + ahhl;
-    *l = (ahhh - chh) + ahhl;
-    chh
-}
-
-#[inline(always)]
-fn muldd_acc2(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
-    let ahlh = ch * xl;
-    let alhh = cl * xh;
-    let ahhh = ch * xh;
-    let mut ahhl = fma_internal(ch, xh, -ahhh);
-    ahhl += alhh + ahlh;
-    fasttwosum(ahhh, ahhl, l)
-}
-
-#[inline(always)]
 fn muldd2(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * xh;
     *l = (ch * xl + cl * xh) + fma_internal(ch, xh, -ahhh);
@@ -85,57 +47,10 @@ fn muldd2(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn muldd3(xh: f64, xl: f64, yh: f64, yl: f64, l: &mut f64) -> f64 {
-    let ch = xh * yh;
-    let cl1 = fma_internal(xh, yh, -ch);
-    let tl0 = xl * yl;
-    let tl1 = tl0 + xh * yl;
-    let cl2 = tl1 + xl * yh;
-    let cl3 = cl1 + cl2;
-    fasttwosum(ch, cl3, l)
-}
-
-#[inline(always)]
-fn mulddd(xh: f64, xl: f64, ch: f64, l: &mut f64) -> f64 {
-    let ahlh = ch * xl;
-    let ahhh = ch * xh;
-    let mut ahhl = fma_internal(ch, xh, -ahhh);
-    ahhl += ahlh;
-    let chh = ahhh + ahhl;
-    *l = (ahhh - chh) + ahhl;
-    chh
-}
-
-#[inline(always)]
 fn mulddd2(x: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * x;
     *l = cl * x + fma_internal(ch, x, -ahhh);
     ahhh
-}
-
-#[inline(always)]
-fn mulddd3(xh: f64, xl: f64, ch: f64, l: &mut f64) -> f64 {
-    let hh = xh * ch;
-    *l = fma_internal(ch, xh, -hh) + xl * ch;
-    hh
-}
-
-#[inline(always)]
-fn polydd(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
-    let mut i = n - 1;
-    let mut cl = 0.0;
-    let mut ch = fasttwosum(c[i][0], *l, &mut cl);
-    cl += c[i][1];
-    while i > 0 {
-        i -= 1;
-        ch = muldd_acc(xh, xl, ch, cl, &mut cl);
-        let th = ch + c[i][0];
-        let tl = (c[i][0] - th) + ch;
-        ch = th;
-        cl += tl + c[i][1];
-    }
-    *l = cl;
-    ch
 }
 
 #[inline(always)]
@@ -148,24 +63,6 @@ fn polydd2(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
         i -= 1;
         ch = muldd2(xh, xl, ch, cl, &mut cl);
         ch = fastsum(c[i][0], c[i][1], ch, cl, &mut cl);
-    }
-    *l = cl;
-    ch
-}
-
-#[inline(always)]
-fn polydd3(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
-    let mut i = n - 1;
-    let mut cl = 0.0;
-    let mut ch = fasttwosum(c[i][0], *l, &mut cl);
-    cl += c[i][1];
-    while i > 0 {
-        i -= 1;
-        ch = muldd_acc2(xh, xl, ch, cl, &mut cl);
-        let mut tl = 0.0;
-        let th = fasttwosum(c[i][0], ch, &mut tl);
-        ch = th;
-        cl += tl + c[i][1];
     }
     *l = cl;
     ch
@@ -4908,27 +4805,24 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn copysign(x: f64, y: f64) -> f64 {
-    let xb = x.to_bits();
-    let yb = y.to_bits();
-    f64::from_bits((xb & 0x7fff_ffff_ffff_ffff) | (yb & 0x8000_0000_0000_0000))
-}
-
-#[inline(always)]
 fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
-    if (-650.0..=708.0).contains(&h) {
-        // e^h as a double-double (relative error ~2^-60) times e^l. Using a
-        // rounded exp(h) here left its 0.5 ULP error uncompensated (tgamma
+    if (-650.0..=709.78).contains(&h) {
+        // e^h as a double-double (relative error ~2^-60) times e^l. A rounded
+        // exp(h) here would leave its 0.5 ULP error uncompensated (tgamma
         // reached 1.4 ULP). l is not necessarily tiny (lgamma's split can
-        // leave |l| ~ 1e-5), so e^l - 1 needs a real expm1. |h| <= 650 keeps
-        // exp_dd's low part normal (no spurious UNDERFLOW); smaller results go
-        // through exp_dd_sum_tiny_safe.
-        let (eh, el) = super::exp::exp_dd(h);
+        // leave |l| ~ 1e-5), so e^l - 1 needs a real expm1. e^h is formed as
+        // 2 * (e^h / 2), which is exact and keeps exp_dd's scale finite up to
+        // the overflow threshold; h >= -650 keeps its low part normal (no
+        // spurious UNDERFLOW). Smaller results go through
+        // exp_dd_sum_tiny_safe.
+        let (eh, el) = super::exp::exp_dd_scaled(h, -1);
+        let (eh, el) = (2.0 * eh, 2.0 * el);
         let em1 = expm1(l);
         let mut lo = 0.0;
         let hi = fasttwosum(eh, fma_internal(eh, em1, el), &mut lo);
         return (hi, lo);
     }
+    // Overflow (or NaN): no double-double needed.
     let eh = exp(h);
     if !eh.is_finite() || l == 0.0 {
         return (eh, 0.0);
@@ -4948,10 +4842,6 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
 /// bits); the final scaling back is exact because the result is normal.
 #[inline]
 fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
-    if (-650.0..=708.0).contains(&h) {
-        let (ph, pl) = exp_dd_parts(h, l);
-        return ph + pl;
-    }
     if (-745.2..-650.0).contains(&h) {
         // Result below ~5e-283: form e^(h + l) * 2^200 as a double-double
         // (all parts normal) and scale back with a single rounding.
@@ -4979,25 +4869,6 @@ fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
         // k <= 2^52 is an integer, so this product is exact.
         return k * f64::from_bits(1);
     }
-    let eh = exp(h);
-    if !eh.is_finite() || l == 0.0 {
-        return eh;
-    }
-    if (f64::MIN_POSITIVE..TWO_POW_M900).contains(&eh) {
-        let em1 = expm1(l);
-        let ch = 1.0 + em1;
-        let cl = em1 - (ch - 1.0);
-        let scaled = f64::from_bits(eh.to_bits() + (200u64 << 52));
-        let mut pl = 0.0;
-        let ph = muldd2(scaled, 0.0, ch, cl, &mut pl);
-        return (ph + pl) * TWO_POW_M200;
-    }
-    let (ph, pl) = exp_dd_parts(h, l);
-    ph + pl
-}
-
-#[inline(always)]
-fn exp_dd(h: f64, l: f64) -> f64 {
     let (ph, pl) = exp_dd_parts(h, l);
     ph + pl
 }
@@ -6124,7 +5995,10 @@ fn tgamma_slow(x: f64) -> f64 {
     }
     if x < 0.0 {
         let frac = x - floor(x);
-        if frac == 0.25 || frac == 0.5 || frac == 0.75 {
+        // Reflection via Gamma(1 - x) only while that is finite (1 - x below
+        // ~171.62); smaller quarter-integers (which returned NaN as inf/inf)
+        // take the general path below.
+        if (frac == 0.25 || frac == 0.5 || frac == 0.75) && x >= -170.5 {
             let mut sl = 0.0;
             let sh = sinpi_parts(x, &mut sl);
             let (yh, yl) = tgamma_pos_dd(1.0 - x);
@@ -6252,6 +6126,13 @@ mod tiny_input_tests {
         for x in [sub, 1e-310, 5.0e-309, f64::from_bits(0x0004_0000_0000_0000)] {
             assert_eq!(tgamma(x), f64::INFINITY, "tgamma({x:e})");
             assert_eq!(tgamma(-x), f64::NEG_INFINITY, "tgamma(-{x:e})");
+        }
+        // Negative quarter-integers whose reflection Gamma(1 - x) overflows
+        // used to give NaN; MPFR: Gamma(-171.5) = 1.9316265431712e-310.
+        assert_eq!(tgamma(-171.5), 1.931_626_543_171_2e-310);
+        for x in [-170.75, -171.25, -175.5, -183.75] {
+            let y = tgamma(x);
+            assert!(!y.is_nan() && y.abs() < 1e-300, "tgamma({x}) = {y:e}");
         }
         // Just above the 1/x overflow threshold the result is finite.
         let x = 6.0e-309;

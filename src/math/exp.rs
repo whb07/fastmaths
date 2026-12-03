@@ -313,11 +313,7 @@ fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
-}
+use super::fma_hw as fma_f64;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
@@ -405,21 +401,25 @@ fn exp_generic<const CHECK_TINY: bool>(x: f64) -> f64 {
 #[inline(always)]
 pub(crate) fn exp_with_tail_generic(x: f64, xtail: f64) -> f64 {
     let ux = f64_to_bits(x);
-    if is_nan_bits(ux) || xtail.is_nan() {
-        return f64::NAN;
-    }
-    if is_inf_bits(ux) {
-        return if x.is_sign_negative() {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x > EXP_HI {
-        return f64::INFINITY;
-    }
-    if x < EXP_LO {
-        return 0.0;
+    // Special values and over/underflow only occur for |x| >= 512 (callers
+    // pass a tiny, finite xtail), so test them only there.
+    if ((ux >> 52) & 0x7ff) as u32 >= TOP_512 {
+        if is_nan_bits(ux) || xtail.is_nan() {
+            return f64::NAN;
+        }
+        if is_inf_bits(ux) {
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        if x > EXP_HI {
+            return f64::INFINITY;
+        }
+        if x < EXP_LO {
+            return 0.0;
+        }
     }
 
     let mut z = x * INV_LN2_N;
@@ -515,21 +515,25 @@ unsafe fn exp_fma<const CHECK_TINY: bool>(x: f64) -> f64 {
 #[target_feature(enable = "fma")]
 pub(crate) unsafe fn exp_with_tail_fma(x: f64, xtail: f64) -> f64 {
     let ux = f64_to_bits(x);
-    if is_nan_bits(ux) || xtail.is_nan() {
-        return f64::NAN;
-    }
-    if is_inf_bits(ux) {
-        return if x.is_sign_negative() {
-            0.0
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x > EXP_HI {
-        return f64::INFINITY;
-    }
-    if x < EXP_LO {
-        return 0.0;
+    // Special values and over/underflow only occur for |x| >= 512 (callers
+    // pass a tiny, finite xtail), so test them only there.
+    if ((ux >> 52) & 0x7ff) as u32 >= TOP_512 {
+        if is_nan_bits(ux) || xtail.is_nan() {
+            return f64::NAN;
+        }
+        if is_inf_bits(ux) {
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        if x > EXP_HI {
+            return f64::INFINITY;
+        }
+        if x < EXP_LO {
+            return 0.0;
+        }
     }
 
     let z = x * INV_LN2_N;
@@ -625,16 +629,6 @@ pub(crate) fn exp_nontiny(x: f64) -> f64 {
         return unsafe { exp_fma::<false>(x) };
     }
     exp_generic::<false>(x)
-}
-
-#[inline(always)]
-pub(crate) fn exp_with_tail(x: f64, xtail: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: guarded by compile-time FMA availability.
-        return unsafe { exp_with_tail_fma(x, xtail) };
-    }
-    exp_with_tail_generic(x, xtail)
 }
 
 #[cfg(test)]

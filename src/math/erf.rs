@@ -4,9 +4,7 @@
 //! double-double arithmetic for correctly rounded results (<= 1 ULP).
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
-use super::{
-    asdouble, copysign, fasttwosum, floor, fma_internal, ldexp, roundeven_finite, two_sum,
-};
+use super::{asdouble, copysign, fasttwosum, fma_internal, ldexp, roundeven_finite, two_sum};
 use super::{erf_data, erfc_data};
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
@@ -66,8 +64,9 @@ fn cr_erf_fast(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         return f64::from_bits(0x3ba7800000000000);
     }
 
-    let v = floor(16.0 * z);
+    // z >= 0, so truncation is floor: reuse the index instead of calling floor.
     let i = (16.0 * z) as usize;
+    let v = i as f64;
     z = (z - 0.03125) - 0.0625 * v;
     let c = &erf_data::C[i - 1];
     let z2 = z * z;
@@ -164,8 +163,8 @@ fn cr_erf_accurate(h: &mut f64, l: &mut f64, z: f64) {
         cr_erf_accurate_tiny(h, l, z, true);
         return;
     }
-    let v = floor(8.0 * z);
     let i = (8.0 * z) as usize;
+    let v = i as f64;
     let zz = (z - 0.0625) - 0.125 * v;
     let p = &erf_data::C2[i - 1];
     *h = p[26];

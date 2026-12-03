@@ -359,72 +359,6 @@ mod tests {
         }
     }
 
-    fn remquo_sig_exp(bits: u64) -> (u64, i32) {
-        let exp = ((bits >> 52) & 0x7ff) as i32;
-        let mant = bits & 0x000f_ffff_ffff_ffffu64;
-        if exp == 0 {
-            if mant == 0 {
-                return (0, 0);
-            }
-            return (mant, -1074);
-        }
-        (mant | (1u64 << 52), exp - 1023 - 52)
-    }
-
-    fn remquo_pow2_mod(mut exp: u32, modulus: u128) -> u128 {
-        let mut result = 1u128 % modulus;
-        let mut base = 2u128 % modulus;
-        while exp != 0 {
-            if (exp & 1) != 0 {
-                result = (result * base) % modulus;
-            }
-            base = (base * base) % modulus;
-            exp >>= 1;
-        }
-        result
-    }
-
-    fn remquo_quotient_mod8(x: f64, y: f64) -> i32 {
-        let ax_bits = x.to_bits() & 0x7fff_ffff_ffff_ffffu64;
-        let ay_bits = y.to_bits() & 0x7fff_ffff_ffff_ffffu64;
-        let (sigx, ex) = remquo_sig_exp(ax_bits);
-        let (sigy, ey) = remquo_sig_exp(ay_bits);
-        if sigx == 0 || sigy == 0 {
-            return 0;
-        }
-        let shift = ex - ey;
-        if shift >= 0 {
-            let d = sigy as u128;
-            let d16 = d << 4;
-            let pow2_mod_d = remquo_pow2_mod(shift as u32, d);
-            let pow2_mod_d16 = remquo_pow2_mod(shift as u32, d16);
-            let n_mod = ((sigx as u128) % d) * pow2_mod_d % d;
-            let n_mod16 = ((sigx as u128) % d16) * pow2_mod_d16 % d16;
-            let r = n_mod;
-            let q_mod16 = ((n_mod16 + d16 - r) / d) & 0x0f;
-            let mut q_mod8 = (q_mod16 & 0x7) as u8;
-            let twice_r = r << 1;
-            if twice_r > d || (twice_r == d && (q_mod16 & 1) != 0) {
-                q_mod8 = q_mod8.wrapping_add(1) & 0x7;
-            }
-            return q_mod8 as i32;
-        }
-        let s = (-shift) as u32;
-        if s > 60 {
-            return 0;
-        }
-        let d = (sigy as u128) << s;
-        let n = sigx as u128;
-        let q0 = n / d;
-        let r = n % d;
-        let mut q = q0;
-        let twice_r = r << 1;
-        if twice_r > d || (twice_r == d && (q0 & 1) != 0) {
-            q += 1;
-        }
-        (q as u8 & 0x7) as i32
-    }
-
     #[cfg(feature = "mpfr")]
     fn mpfr_sin_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
@@ -944,17 +878,33 @@ mod tests {
             // x - round(x / inf) * inf would be x - 0 * inf = NaN in MPFR.
             return (x, 0);
         }
-        let mut q = Float::with_val(MPFR_PREC, x);
-        let vy = Float::with_val(MPFR_PREC, y);
-        q /= &vy;
-        q.round_even_mut();
-        let mut r = Float::with_val(MPFR_PREC, x);
-        r -= &vy * &q;
-        let mut quo = remquo_quotient_mod8(x, y);
-        if (x.is_sign_negative() ^ y.is_sign_negative()) && quo != 0 {
+        // Exact rational arithmetic, independent of the implementation: the
+        // quotient n = round_half_even(|x| / |y|) and the remainder
+        // x - sign(x/y) * n * y (exactly representable, so to_f64 is exact).
+        // (MPFR at a fixed precision cannot hold n exactly for huge |x/y|.)
+        let ax = rug::Rational::from_f64(x.abs()).expect("finite");
+        let ay = rug::Rational::from_f64(y.abs()).expect("finite");
+        let q = rug::Rational::from(&ax / &ay);
+        let (num, den) = q.into_numer_denom();
+        let (mut n, rem) = num.div_rem_floor(den.clone());
+        let twice_rem = rug::Integer::from(&rem * 2u32);
+        if twice_rem > den || (twice_rem == den && n.is_odd()) {
+            n += 1u32;
+        }
+        let mut r = ax - rug::Rational::from(&n * &ay);
+        if x.is_sign_negative() {
+            r = -r;
+        }
+        let r = if r == 0 {
+            0.0f64.copysign(x)
+        } else {
+            r.to_f64()
+        };
+        let mut quo = rug::Integer::from(&n % 8u32).to_i32().expect("< 8");
+        if x.is_sign_negative() ^ y.is_sign_negative() {
             quo = -quo;
         }
-        (r.to_f64(), quo)
+        (r, quo)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1347,33 +1297,14 @@ mod tests {
         );
     }
 
+    /// `exp` check: with MPFR, the true error against MPFR's exp (it used to
+    /// accept anything within one rounded step of the system exp first, which
+    /// let true errors up to 1.5 ULP pass); otherwise against the system exp.
     fn assert_ulp_eq_exp(actual: f64, x: f64, max_ulps: f64, context: &str) {
-        let expected_std = x.exp();
-        if expected_std.is_infinite() || expected_std.is_nan() {
-            assert_ulp_eq(actual, expected_std, max_ulps, context);
-            return;
-        }
-        let ulps_std = ulp_error(actual, expected_std);
-        if ulps_std <= max_ulps {
-            return;
-        }
-
         #[cfg(feature = "mpfr")]
-        {
-            let expected_mpfr = mpfr_exp_f64(x);
-            let ulps_mpfr = ulp_error(actual, expected_mpfr);
-            if ulps_mpfr <= max_ulps {
-                return;
-            }
-            panic!(
-                "{context}: expected {expected_std} (std) / {expected_mpfr} (mpfr), got {actual} (ulps_std={ulps_std}, ulps_mpfr={ulps_mpfr})"
-            );
-        }
-
+        assert_ulp_eq(actual, mpfr_exp_f64(x), max_ulps, context);
         #[cfg(not(feature = "mpfr"))]
-        {
-            panic!("{context}: expected {expected_std}, got {actual} (ulps={ulps_std})");
-        }
+        assert_ulp_eq(actual, x.exp(), max_ulps, context);
     }
 
     fn push_unique(values: &mut Vec<f64>, x: f64) {
@@ -4211,6 +4142,23 @@ mod tests {
         }
     }
 
+    /// For glibc_distribution_accuracy: the true error of `f` against the
+    /// MPFR reference `mp` is at most 1 ULP, and `f` is no more representable
+    /// steps from `mp` than glibc's `g`.
+    #[cfg(feature = "mpfr")]
+    fn check_vs_glibc(name: &str, at: core::fmt::Arguments, f: f64, g: f64, mp: f64) {
+        let err_f = true_ulp_error(f, mp).unwrap_or_else(|| ulp_error(f, mp));
+        assert!(
+            err_f <= 1.0,
+            "mpfr {name} true error {err_f} > 1 ULP at {at}"
+        );
+        let (ulp_f, ulp_g) = (ulp_error(f, mp), ulp_error(g, mp));
+        assert!(
+            ulp_f <= ulp_g,
+            "fast {name} ulp {ulp_f} > glibc {ulp_g} at {at}"
+        );
+    }
+
     #[cfg(feature = "mpfr")]
     #[test]
     fn glibc_distribution_accuracy() {
@@ -4262,13 +4210,7 @@ mod tests {
             let mp = mpfr_exp_f64(x);
             let g = unsafe { exp(x) };
             let f = fastmaths::exp(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr exp ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast exp ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("exp", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4276,10 +4218,7 @@ mod tests {
             let mp = mpfr_ln_f64(x);
             let g = unsafe { log(x) };
             let f = fastmaths::ln(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr ln ulp {ulp_f} > 1 at {x}");
-            assert!(ulp_f <= ulp_g, "fast ln ulp {ulp_f} > glibc {ulp_g} at {x}");
+            check_vs_glibc("ln", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4287,13 +4226,7 @@ mod tests {
             let mp = mpfr_sin_f64(x);
             let g = unsafe { sin(x) };
             let f = fastmaths::sin(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr sin ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast sin ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("sin", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4301,13 +4234,7 @@ mod tests {
             let mp = mpfr_cos_f64(x);
             let g = unsafe { cos(x) };
             let f = fastmaths::cos(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr cos ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast cos ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("cos", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4315,13 +4242,7 @@ mod tests {
             let mp = mpfr_tan_f64(x);
             let g = unsafe { tan(x) };
             let f = fastmaths::tan(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr tan ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast tan ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("tan", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4329,13 +4250,7 @@ mod tests {
             let mp = mpfr_exp2_f64(x);
             let g = unsafe { exp2(x) };
             let f = fastmaths::exp2(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr exp2 ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast exp2 ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("exp2", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4343,13 +4258,7 @@ mod tests {
             let mp = mpfr_expm1_f64(x);
             let g = unsafe { expm1(x) };
             let f = fastmaths::expm1(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr expm1 ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast expm1 ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("expm1", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4357,13 +4266,7 @@ mod tests {
             let mp = mpfr_log2_f64(x);
             let g = unsafe { log2(x) };
             let f = fastmaths::log2(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr log2 ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast log2 ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("log2", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4371,13 +4274,7 @@ mod tests {
             let mp = mpfr_log10_f64(x);
             let g = unsafe { log10(x) };
             let f = fastmaths::log10(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr log10 ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast log10 ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("log10", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4385,13 +4282,7 @@ mod tests {
             let mp = mpfr_log1p_f64(x);
             let g = unsafe { log1p(x) };
             let f = fastmaths::log1p(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr log1p ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast log1p ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("log1p", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4402,13 +4293,7 @@ mod tests {
             let mp = mpfr_lgamma_f64(x);
             let g = unsafe { lgamma(x) };
             let f = fastmaths::lgamma(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr lgamma ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast lgamma ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("lgamma", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4419,13 +4304,7 @@ mod tests {
             let mp = mpfr_tgamma_f64(x);
             let g = unsafe { tgamma(x) };
             let f = fastmaths::tgamma(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr tgamma ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast tgamma ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("tgamma", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4434,13 +4313,7 @@ mod tests {
             let mp = mpfr_pow_f64(x, y);
             let g = unsafe { pow(x, y) };
             let f = fastmaths::pow(x, y);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr pow ulp {ulp_f} > 1 at {x},{y}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast pow ulp {ulp_f} > glibc {ulp_g} at {x},{y}"
-            );
+            check_vs_glibc("pow", format_args!("{x},{y}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4448,13 +4321,7 @@ mod tests {
             let mp = mpfr_atan_f64(x);
             let g = unsafe { atan(x) };
             let f = fastmaths::atan(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr atan ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast atan ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("atan", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4462,13 +4329,7 @@ mod tests {
             let mp = mpfr_asin_f64(x);
             let g = unsafe { asin(x) };
             let f = fastmaths::asin(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr asin ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast asin ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("asin", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4476,13 +4337,7 @@ mod tests {
             let mp = mpfr_acos_f64(x);
             let g = unsafe { acos(x) };
             let f = fastmaths::acos(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr acos ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast acos ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("acos", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4494,13 +4349,7 @@ mod tests {
             let mp = mpfr_atan2_f64(y, x);
             let g = unsafe { atan2(y, x) };
             let f = fastmaths::atan2(y, x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr atan2 ulp {ulp_f} > 1 at {y},{x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast atan2 ulp {ulp_f} > glibc {ulp_g} at {y},{x}"
-            );
+            check_vs_glibc("atan2", format_args!("{y},{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4508,13 +4357,7 @@ mod tests {
             let mp = mpfr_sinh_f64(x);
             let g = unsafe { sinh(x) };
             let f = fastmaths::sinh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr sinh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast sinh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("sinh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4522,13 +4365,7 @@ mod tests {
             let mp = mpfr_cosh_f64(x);
             let g = unsafe { cosh(x) };
             let f = fastmaths::cosh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr cosh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast cosh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("cosh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4536,13 +4373,7 @@ mod tests {
             let mp = mpfr_tanh_f64(x);
             let g = unsafe { tanh(x) };
             let f = fastmaths::tanh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr tanh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast tanh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("tanh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4550,13 +4381,7 @@ mod tests {
             let mp = mpfr_asinh_f64(x);
             let g = unsafe { asinh(x) };
             let f = fastmaths::asinh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr asinh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast asinh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("asinh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4564,13 +4389,7 @@ mod tests {
             let mp = mpfr_acosh_f64(x);
             let g = unsafe { acosh(x) };
             let f = fastmaths::acosh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr acosh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast acosh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("acosh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4578,13 +4397,7 @@ mod tests {
             let mp = mpfr_atanh_f64(x);
             let g = unsafe { atanh(x) };
             let f = fastmaths::atanh(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr atanh ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast atanh ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("atanh", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4592,13 +4405,7 @@ mod tests {
             let mp = mpfr_erf_f64(x);
             let g = unsafe { erf(x) };
             let f = fastmaths::erf(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr erf ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast erf ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("erf", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4606,13 +4413,7 @@ mod tests {
             let mp = mpfr_erfc_f64(x);
             let g = unsafe { erfc(x) };
             let f = fastmaths::erfc(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr erfc ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast erfc ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("erfc", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4620,13 +4421,7 @@ mod tests {
             let mp = mpfr_exp10_f64(x);
             let g = unsafe { exp10(x) };
             let f = fastmaths::exp10(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr exp10 ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast exp10 ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("exp10", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4635,13 +4430,7 @@ mod tests {
             let mp = mpfr_hypot_f64(x, y);
             let g = unsafe { hypot(x, y) };
             let f = fastmaths::hypot(x, y);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr hypot ulp {ulp_f} > 1 at {x},{y}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast hypot ulp {ulp_f} > glibc {ulp_g} at {x},{y}"
-            );
+            check_vs_glibc("hypot", format_args!("{x},{y}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4653,13 +4442,7 @@ mod tests {
             let mp = mpfr_fmod_f64(x, y);
             let g = unsafe { fmod(x, y) };
             let f = fastmaths::fmod(x, y);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr fmod ulp {ulp_f} > 1 at {x},{y}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast fmod ulp {ulp_f} > glibc {ulp_g} at {x},{y}"
-            );
+            check_vs_glibc("fmod", format_args!("{x},{y}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4671,13 +4454,7 @@ mod tests {
             let mp = mpfr_remainder_f64(x, y);
             let g = unsafe { remainder(x, y) };
             let f = fastmaths::remainder(x, y);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr remainder ulp {ulp_f} > 1 at {x},{y}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast remainder ulp {ulp_f} > glibc {ulp_g} at {x},{y}"
-            );
+            check_vs_glibc("remainder", format_args!("{x},{y}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4685,13 +4462,7 @@ mod tests {
             let mp = mpfr_sqrt_f64(x);
             let g = unsafe { sqrt(x) };
             let f = fastmaths::sqrt(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr sqrt ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast sqrt ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("sqrt", format_args!("{x}"), f, g, mp);
         }
 
         for _ in 0..samples {
@@ -4699,13 +4470,7 @@ mod tests {
             let mp = mpfr_cbrt_f64(x);
             let g = unsafe { cbrt(x) };
             let f = fastmaths::cbrt(x);
-            let ulp_f = ulp_error(f, mp);
-            let ulp_g = ulp_error(g, mp);
-            assert!(ulp_f <= 1.0, "mpfr cbrt ulp {ulp_f} > 1 at {x}");
-            assert!(
-                ulp_f <= ulp_g,
-                "fast cbrt ulp {ulp_f} > glibc {ulp_g} at {x}"
-            );
+            check_vs_glibc("cbrt", format_args!("{x}"), f, g, mp);
         }
     }
 
@@ -4719,6 +4484,7 @@ mod tests {
     const NEAR_ONE_MAX_POW: u32 = 52;
     const TINY_MAX_POW: u32 = 1074;
     const EXP_OVERFLOW: f64 = 709.782_712_893_384;
+    #[cfg(feature = "mpfr")]
     const EXP_UNDERFLOW_TO_ZERO: f64 = -745.133_219_101_941_1;
     const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
     const LN_TABLE_BITS: u32 = 7;
@@ -4727,6 +4493,7 @@ mod tests {
     const LN_NEAR_ONE_LO: u64 = 0x3fee_0000_0000_0000u64;
     const LN_NEAR_ONE_HI: u64 = 0x3ff1_0900_0000_0000u64;
     const LOG10_NEAR1_BOUND: f64 = 0.4;
+    #[cfg(feature = "mpfr")]
     const LN2_DIV_N: f64 = core::f64::consts::LN_2 / 128.0;
     const HYPOT_LARGE_VAL: f64 = f64::from_bits(0x5fe0_0000_0000_0000); // 2^511
     const HYPOT_TINY_VAL: f64 = f64::from_bits(0x2340_0000_0000_0000); // 2^-459
@@ -4894,6 +4661,7 @@ mod tests {
             .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn tagged_f64<S>(label: &'static str, strat: S) -> BoxedStrategy<(f64, &'static str)>
     where
         S: Strategy<Value = f64> + 'static,
@@ -4901,6 +4669,7 @@ mod tests {
         strat.prop_map(move |x| (x, label)).boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn tagged_pair<S>(label: &'static str, strat: S) -> BoxedStrategy<((f64, f64), &'static str)>
     where
         S: Strategy<Value = (f64, f64)> + 'static,
@@ -4908,6 +4677,7 @@ mod tests {
         strat.prop_map(move |v| (v, label)).boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn exp_table_boundary_inputs() -> BoxedStrategy<f64> {
         let m_range = -150_000i32..=150_000i32;
         (m_range, any::<bool>())
@@ -4972,6 +4742,7 @@ mod tests {
             .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn pow_exp_boundary_inputs() -> BoxedStrategy<(f64, f64)> {
         let delta = (20u32..=40u32).prop_map(|k| 2.0f64.powi(-(k as i32)));
         let target = prop_oneof![
@@ -5106,6 +4877,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_exp_inputs() -> BoxedStrategy<f64> {
         let wide = (EXP_UNDERFLOW_TO_ZERO - 5.0)..(EXP_OVERFLOW + 5.0);
         let mid = -50.0..50.0_f64;
@@ -5488,6 +5260,7 @@ mod tests {
         (base, exp).boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_sinh_threshold_inputs() -> BoxedStrategy<(f64, &'static str)> {
         prop_oneof![
             2 => tagged_f64("tiny", around_signed(3.725_290_298_461_914e-09, 512)),
@@ -5500,6 +5273,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_exp_threshold_inputs() -> BoxedStrategy<(f64, &'static str)> {
         prop_oneof![
             3 => tagged_f64("table_boundary", exp_table_boundary_inputs()),
@@ -5510,6 +5284,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_ln_threshold_inputs() -> BoxedStrategy<(f64, &'static str)> {
         prop_oneof![
             3 => tagged_f64("table_boundary", ln_table_boundary_inputs()),
@@ -5520,6 +5295,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_log10_threshold_inputs() -> BoxedStrategy<(f64, &'static str)> {
         prop_oneof![
             3 => tagged_f64("near_one", log10_near_one_inputs()),
@@ -5530,6 +5306,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_pow_threshold_inputs() -> BoxedStrategy<((f64, f64), &'static str)> {
         let neg_base_int = (-10.0..-0.0_f64, (-100i32..=100i32).prop_map(|k| k as f64));
         let near_one_base = prop_oneof![
@@ -5545,6 +5322,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_atan2_threshold_inputs() -> BoxedStrategy<((f64, f64), &'static str)> {
         let specials = proptest::sample::select(vec![
             (0.0, 0.0),
@@ -5568,6 +5346,7 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_hypot_threshold_inputs() -> BoxedStrategy<((f64, f64), &'static str)> {
         let mixed = (subnormal_f64(), normal_f64_with_exp(-20, 20));
         prop_oneof![
@@ -5636,10 +5415,12 @@ mod tests {
         .boxed()
     }
 
+    #[cfg(feature = "mpfr")]
     fn ptest_erf_inputs() -> BoxedStrategy<f64> {
         range_with_edges(-6.0, 6.0)
     }
 
+    #[cfg(feature = "mpfr")]
     fn gamma_inputs() -> BoxedStrategy<f64> {
         let pos = f64::MIN_POSITIVE..20.0_f64;
         let neg_non_int =

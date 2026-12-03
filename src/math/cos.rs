@@ -1,8 +1,7 @@
 //! cos(x) implementation.
 //!
-//! Thin wrapper around the shared trig range reducer in trig.rs. Uses kernel
-//! polynomials on |x|≤pi/4 and shared `rem_pio2` reduction for medium/huge
-//! arguments.
+//! Thin wrapper around trig.rs: table-driven IBM kernels for small |x|, and
+//! glibc's reducers (`reduce_sincos`, `branred`) for larger arguments.
 
 #[inline(always)]
 pub fn cos(x: f64) -> f64 {

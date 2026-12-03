@@ -1,8 +1,10 @@
 //! sqrt(x) implementation.
 //!
-//! Uses an initial bit-level approximation followed by Newton-Raphson refinement.
-//! Subnormals are scaled to avoid underflow; rounding behavior matches IEEE-754.
+//! On x86_64 this is the correctly rounded `sqrtsd` instruction. Elsewhere it
+//! uses a bit-level initial approximation followed by Newton-Raphson
+//! refinement and a final one-ULP adjustment; subnormals are scaled first.
 
+#[cfg(any(not(target_arch = "x86_64"), test))]
 use super::scalbn_internal;
 
 #[cfg(target_arch = "x86_64")]
@@ -12,40 +14,7 @@ unsafe fn sqrt_sse(x: f64) -> f64 {
     _mm_cvtsd_f64(_mm_sqrt_sd(_mm_set_sd(0.0), _mm_set_sd(x)))
 }
 
-#[inline]
-fn next_up(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return f64::from_bits(1);
-    }
-    let mut ux = x.to_bits();
-    if x.is_sign_negative() {
-        ux -= 1;
-    } else {
-        ux += 1;
-    }
-    f64::from_bits(ux)
-}
-
-#[inline]
-fn next_down(x: f64) -> f64 {
-    if x.is_nan() || x == f64::NEG_INFINITY {
-        return x;
-    }
-    if x == 0.0 {
-        return -f64::from_bits(1);
-    }
-    let mut ux = x.to_bits();
-    if x.is_sign_negative() {
-        ux += 1;
-    } else {
-        ux -= 1;
-    }
-    f64::from_bits(ux)
-}
-
+#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline]
 fn sqrt_fallback(x: f64) -> f64 {
     let mut ax = x;
@@ -72,12 +41,12 @@ fn sqrt_fallback(x: f64) -> f64 {
 
     let y2 = y * y;
     if y2 < x {
-        let y_next = next_up(y);
+        let y_next = y.next_up();
         if y_next * y_next <= x {
             y = y_next;
         }
     } else if y2 > x {
-        let y_prev = next_down(y);
+        let y_prev = y.next_down();
         if y_prev * y_prev >= x {
             y = y_prev;
         }

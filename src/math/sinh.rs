@@ -1,10 +1,10 @@
 //! sinh(x) implementation.
 //!
-//! Uses expm1 for small |x| to avoid cancellation; switches to exp for medium
-//! and handles overflow for large inputs. Coefficients and thresholds mirror
-//! fdlibm/glibc strategies.
+//! |x| < 1: odd Taylor series; 1 <= |x| < 22: (e^x - e^-x) / 2 with e^x as a
+//! double-double; up to the overflow threshold: e^|x| / 2, computed without
+//! overflowing near the threshold.
 
-use super::exp::{exp_dd, exp_nontiny as exp};
+use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny as exp};
 use super::{fma_internal, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -26,10 +26,6 @@ const EXP_HI: f64 = 709.782_712_893_384;
 /// Largest |x| for which sinh(x) and cosh(x) are finite.
 pub(super) const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
 const SMALL: f64 = 22.0;
-// High-precision split used only for the near-overflow exp(|x| - ln2) path.
-// (This keeps the tail small, which matters for exp_with_tail accuracy.)
-const LN2_HI_PRECISE: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
-const LN2_LO_PRECISE: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
@@ -88,12 +84,12 @@ pub fn sinh(x: f64) -> f64 {
 /// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows
 /// but the result does not. This equals |sinh(x)| and cosh(x) there.
 ///
-/// Computed as e^(ax - ln2) with ln2 split so that ax - LN2_HI_PRECISE is
-/// exact; max error 0.505 ULP over the band (MPFR scan). An earlier version
-/// averaged this with exp(ax/2)^2/2, which pulled results up to 1.5 ULP off.
+/// Formed as 2 * (e^ax / 4): `exp_dd_scaled` keeps its scale finite, the
+/// double-double sum is rounded once, and the doubling is exact (max error
+/// ~0.5 ULP).
 #[cold]
 #[inline(never)]
 pub(super) fn half_exp_near_overflow(ax: f64) -> f64 {
-    let (hi, lo) = two_sum(ax, -LN2_HI_PRECISE);
-    super::exp::exp_with_tail(hi, lo - LN2_LO_PRECISE)
+    let (h, l) = exp_dd_scaled(ax, -2);
+    2.0 * (h + l)
 }

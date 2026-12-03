@@ -174,19 +174,9 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
     scalbn_internal(i as f64, e)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
-}
-
 #[inline(always)]
 pub fn fma(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { fma_f64(a, b, c) };
-    }
-    fma_soft(a, b, c)
+    // Hardware FMA wherever available (x86 with FMA, aarch64), otherwise the
+    // correctly rounded software version: both give identical results.
+    super::fma_internal(a, b, c)
 }

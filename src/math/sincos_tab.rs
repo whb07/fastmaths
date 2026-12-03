@@ -1,7 +1,7 @@
-//! Precomputed sin/cos tables for range reduction.
+//! Precomputed sin/cos tables for the IBM kernels.
 //!
-//! Tables store split high/low parts of sin/cos at evenly spaced points used by
-//! rem_pio2 to minimize reduction error for medium/large arguments.
+//! Tables store split high/low parts of sin and cos at multiples of 1/128,
+//! used by the `do_sin` / `do_cos` kernels in trig.rs.
 
 // Generated from glibc sysdeps/ieee754/dbl-64/sincostab.c (LITTLE_ENDI).
 // Stored as u32 pairs to preserve exact bit patterns without depending on endianness.

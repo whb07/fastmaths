@@ -25,11 +25,7 @@ const POW_LOG_A: [f64; 7] = [
 ];
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
-}
+use super::fma_hw as fma_f64;
 
 const POW_LOG_INVC: [u64; 128] = [
     0x3ff6a00000000000u64,
@@ -668,7 +664,7 @@ unsafe fn pow_exp_fma(x: f64, y: f64) -> f64 {
 fn pow_exp(x: f64, y: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if super::fma_available() {
-        // SAFETY: guarded by compile-time FMA availability.
+        // SAFETY: fma_available() checked that the CPU supports FMA.
         return unsafe { pow_exp_fma(x, y) };
     }
     pow_exp_generic(x, y)

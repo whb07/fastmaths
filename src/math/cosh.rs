@@ -1,7 +1,7 @@
 //! cosh(x) implementation.
 //!
-//! Uses expm1 for small |x| and exp-based formulas for medium/large inputs.
-//! Carefully handles overflow thresholds and preserves symmetry cosh(x)=cosh(-x).
+//! |x| < 22: (e^x + e^-x) / 2 with e^x as a double-double; beyond that e^|x| / 2,
+//! shared with sinh near the overflow threshold. Even: cosh(-x) = cosh(x).
 
 use super::exp::{exp_dd, exp_nontiny as exp};
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};

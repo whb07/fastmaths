@@ -4,7 +4,6 @@
 //! on exponent. Preserves sign of zero and handles NaN/Inf explicitly.
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
-const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
 #[inline(always)]
 pub fn modf(x: f64) -> (f64, f64) {

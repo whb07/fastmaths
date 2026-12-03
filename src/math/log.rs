@@ -1,7 +1,7 @@
 //! Natural logarithm ln(x) implementation.
 //!
 //! Decomposes x = 2^k * m, uses table-driven reciprocal/log segments for m
-//! (5-bit index) and a minimax polynomial in the reduced variable. FMA is used
+//! (7-bit index, 128 entries) and a minimax polynomial in the reduced variable. FMA is used
 //! where available for error-compensated evaluation; constants from glibc/core-math.
 
 use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits};
@@ -274,6 +274,7 @@ const LOG_LOGC_U64: [u64; 128] = [
     0x3fd432eee32fe000u64,
 ];
 
+#[cfg(not(target_feature = "fma"))]
 const LOG_CHI_U64: [u64; 128] = [
     0x3fe61000014fb66bu64,
     0x3fe63000034db495u64,
@@ -405,6 +406,7 @@ const LOG_CHI_U64: [u64; 128] = [
     0x3ff5efffe7b87a89u64,
 ];
 
+#[cfg(not(target_feature = "fma"))]
 const LOG_CLO_U64: [u64; 128] = [
     0x3c7e026c91425b3cu64,
     0x3c8dbfea48005d41u64,
@@ -601,7 +603,7 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     }
 
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
-        let (ix2, special) = log_special(ix, x);
+        let (ix2, special) = log_special(ix);
         if let Some(value) = special {
             return (value, 0.0);
         }
@@ -683,7 +685,7 @@ fn eval_poly(r: f64, r2: f64) -> f64 {
 
 #[cold]
 #[inline(never)]
-fn log_special(ix: u64, x: f64) -> (u64, Option<f64>) {
+fn log_special(ix: u64) -> (u64, Option<f64>) {
     let top = (ix >> 48) as u16;
     if (ix << 1) == 0 {
         return (ix, Some(f64::NEG_INFINITY));
@@ -694,8 +696,9 @@ fn log_special(ix: u64, x: f64) -> (u64, Option<f64>) {
     if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
         return (ix, Some(f64::NAN));
     }
-    let mut ix = f64_to_bits(x * f64::from_bits(0x4330_0000_0000_0000));
-    ix = ix.wrapping_sub(52u64 << 52);
+    // Positive subnormal: normalize on the bits (an FP `x * 2^52` here could be
+    // speculated ahead of the checks above and raise OVERFLOW for huge x).
+    let ix = super::subnormal_times_2p54_bits(ix).wrapping_sub(54u64 << 52);
     (ix, None)
 }
 

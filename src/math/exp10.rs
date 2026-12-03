@@ -1,9 +1,11 @@
 //! exp10(x) implementation.
 //!
-//! Computes exp10 via exp2(x*log2(10)) using split high/low log2(10) constants
-//! to limit error; reuses exp2 polynomial/table core for speed and accuracy.
+//! Reduces x by k * log10(2) / N (split into high and low parts), evaluates
+//! its own short polynomial, and scales by 2^(k/N) from the table shared with
+//! exp/exp2 (`EXP_TAB_U64`); extreme results use exp2's `specialcase`.
 
 use super::exp::EXP_TAB_U64;
+use super::exp2::specialcase;
 use super::{f64_from_bits, f64_to_bits};
 
 const EXP_TABLE_BITS: u32 = 7;
@@ -24,50 +26,30 @@ const OFLOW_BOUND: f64 = f64::from_bits(0x4073_4413_509f_79ff);
 const UFLOW_BOUND: f64 = -350.0;
 const TINY_BOUND: f64 = f64::from_bits(0x3c70_0000_0000_0000);
 
-#[cold]
-#[inline(never)]
-fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
-    if k > 0 {
-        let sbits = sbits.wrapping_sub(1u64 << 52);
-        let scale = f64_from_bits(sbits);
-        return 2.0 * (scale + scale * tmp);
-    }
-
-    let sbits = sbits.wrapping_add(1022u64 << 52);
-    let scale = f64_from_bits(sbits);
-    let mut y = scale + scale * tmp;
-    if y < 1.0 {
-        let lo = scale - y + scale * tmp;
-        let hi = 1.0 + y;
-        let lo = 1.0 - hi + y + lo;
-        y = (hi + lo) - 1.0;
-        if y == 0.0 {
-            y = 0.0;
-        }
-    }
-    f64::from_bits(0x0010_0000_0000_0000) * y
-}
-
 #[inline(always)]
 pub fn exp10(x: f64) -> f64 {
-    if !x.is_finite() {
-        return if x.is_nan() {
-            f64::NAN
-        } else if x.is_sign_positive() {
-            f64::INFINITY
-        } else {
-            0.0
-        };
-    }
-    let ax = x.abs();
-    if ax < TINY_BOUND {
-        return 1.0 + x;
-    }
-    if x >= OFLOW_BOUND {
-        return f64::INFINITY;
-    }
-    if x < UFLOW_BOUND {
-        return 0.0;
+    // One test for everything unusual: |x| < 2^-56, |x| >= 256, inf or NaN
+    // (the over/underflow bounds ~308.25 and -350 both lie beyond 256).
+    let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;
+    if abstop.wrapping_sub(0x3c7) >= 0x407 - 0x3c7 {
+        if !x.is_finite() {
+            return if x.is_nan() {
+                f64::NAN
+            } else if x.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
+        if x.abs() < TINY_BOUND {
+            return 1.0 + x;
+        }
+        if x >= OFLOW_BOUND {
+            return f64::INFINITY;
+        }
+        if x < UFLOW_BOUND {
+            return 0.0;
+        }
     }
 
     let z = INVLOG10_2N * x;

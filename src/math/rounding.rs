@@ -4,15 +4,14 @@
 //! with correct ties-to-even behavior. Integer forms clamp and handle NaN/Inf
 //! per glibc semantics.
 
-use super::{f64_from_bits, f64_to_bits, floor_f64};
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+)))]
+use super::floor_f64;
+use super::{copysign, f64_from_bits, f64_to_bits};
 
-const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const TOINT: f64 = 4503599627370496.0; // 2^52
-
-#[inline(always)]
-fn copysign(x: f64, y: f64) -> f64 {
-    f64_from_bits((f64_to_bits(x) & !SIGN_MASK) | (f64_to_bits(y) & SIGN_MASK))
-}
 
 #[inline(always)]
 fn trunc_bits(x: f64) -> f64 {
@@ -31,26 +30,68 @@ fn trunc_bits(x: f64) -> f64 {
     f64_from_bits(ux & !mask)
 }
 
+// trunc/floor/ceil: one SSE4.1 `roundsd` (fixed rounding direction, no
+// INEXACT), as glibc does when SSE4.1 is available; bit-level otherwise.
+
 #[inline(always)]
 pub fn trunc(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
+    {
+        roundsd::<{ ROUND_TO_ZERO | ROUND_NO_EXC }>(x)
     }
-    trunc_bits(x)
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    {
+        if !x.is_finite() {
+            return x;
+        }
+        trunc_bits(x)
+    }
 }
 
 #[inline(always)]
 pub fn floor(x: f64) -> f64 {
-    floor_f64(x)
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
+    {
+        roundsd::<{ ROUND_DOWN | ROUND_NO_EXC }>(x)
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    {
+        floor_f64(x)
+    }
 }
 
 #[inline(always)]
 pub fn ceil(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ))]
+    {
+        roundsd::<{ ROUND_UP | ROUND_NO_EXC }>(x)
     }
-    let t = trunc_bits(x);
-    if x > t { t + 1.0 } else { t }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    )))]
+    {
+        if !x.is_finite() {
+            return x;
+        }
+        let t = trunc_bits(x);
+        if x > t { t + 1.0 } else { t }
+    }
 }
 
 #[inline(always)]
@@ -122,6 +163,16 @@ const ROUND_TO_ZERO: i32 = 3;
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse4.1"
 ))]
+const ROUND_DOWN: i32 = 1;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
+const ROUND_UP: i32 = 2;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse4.1"
+))]
 const ROUND_CUR_DIRECTION: i32 = 4;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
@@ -135,7 +186,7 @@ const ROUND_NO_EXC: i32 = 8;
     target_feature = "sse4.1"
 ))]
 #[inline(always)]
-fn roundsd<const MODE: i32>(x: f64) -> f64 {
+pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
     #[cfg(target_arch = "x86_64")]
@@ -232,13 +283,13 @@ pub fn llrint(x: f64) -> i64 {
 /// such as 0.49999999999999994, are not rounded up by an `x + 0.5` step.
 #[inline(always)]
 pub fn lround(x: f64) -> i64 {
-    // 2^63 as f64; the representable range of i64 is [-2^63, 2^63).
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
     #[cfg(all(
         any(target_arch = "x86_64", target_arch = "x86"),
         target_feature = "sse4.1"
     ))]
     {
+        // 2^63 as f64; the representable range of i64 is [-2^63, 2^63).
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
         // Truncate (no INEXACT), convert the integral value exactly, then
         // step away from zero in integer arithmetic if the exact remainder is
         // at least one half. The step only happens for |x| < 2^52, so it

@@ -33,14 +33,29 @@ fn reduction(mut x: u64, mut e: u32, y: u64) -> u64 {
         }
         return x;
     }
+    // x < y from here on, so each (x << s) % y has a 64-bit quotient.
     while e > 63 {
-        x = (((x as u128) << 63) % (y as u128)) as u64;
+        x = shl_mod(x, 63, y);
         e -= 63;
     }
     if e > 0 {
-        x = (((x as u128) << e) % (y as u128)) as u64;
+        x = shl_mod(x, e, y);
     }
     x
+}
+
+/// `(x << s) % y` for `x < y`, `s <= 63`: one hardware 128/64 `div` on
+/// x86_64 (instead of the `__umodti3` library call), u128 elsewhere.
+#[inline(always)]
+fn shl_mod(x: u64, s: u32, y: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::remquo::div_shifted_wide(x, s, y).1
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (((x as u128) << s) % (y as u128)) as u64
+    }
 }
 
 #[inline(always)]

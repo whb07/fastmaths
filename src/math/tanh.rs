@@ -1,7 +1,8 @@
 //! tanh(x) implementation.
 //!
-//! Uses expm1(2|x|) to compute tanh with reduced cancellation for |x|<1, and
-//! saturates to ±1 for large inputs.
+//! Small |x|: odd polynomial; |x| < 1: t / (t + 2) with t = expm1(2|x|) and an
+//! exact double-double denominator; |x| < 22: 1 - 2 / (e^(2|x|) + 1); beyond
+//! that the result rounds to +-1.
 
 use super::exp::exp_nontiny as exp;
 use super::{expm1, fma_internal, two_sum};

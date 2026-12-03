@@ -9,8 +9,7 @@
 #![allow(
     clippy::collapsible_if,
     clippy::needless_late_init,
-    clippy::needless_range_loop,
-    dead_code
+    clippy::needless_range_loop
 )]
 
 use super::sincos_tab::SINCOS_TAB;
@@ -632,15 +631,13 @@ fn do_cos(x: f64, mut dx: f64) -> f64 {
 fn do_sin(x: f64, mut dx: f64) -> f64 {
     let sign = x.to_bits() & SIGN_BIT;
     let absx = x.abs();
-    if absx < 0.126 {
-        if sign != 0 {
-            dx = -dx;
-        }
-        let res = taylor_sin(absx * absx, absx, dx);
-        return f64::from_bits(res.to_bits() ^ sign);
-    }
+    // Work with |x|: flip the tail's sign along with x's.
     if sign != 0 {
         dx = -dx;
+    }
+    if absx < 0.126 {
+        let res = taylor_sin(absx * absx, absx, dx);
+        return f64::from_bits(res.to_bits() ^ sign);
     }
     let (tab_idx, x) = sincos_table_index_and_tail(absx);
     if tab_idx >= (SINCOS_TAB.len() >> 2) {
@@ -660,11 +657,7 @@ fn do_sin(x: f64, mut dx: f64) -> f64 {
 // ---- FMA-specialized do_sin/do_cos (for glibc-like ifunc parity) ----
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
-}
+use super::fma_hw as fma_f64;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
@@ -696,10 +689,11 @@ unsafe fn do_cos_fma(x: f64, mut dx: f64) -> f64 {
 unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
     let sign = x.to_bits() & SIGN_BIT;
     let absx = x.abs();
+    // Work with |x|: flip the tail's sign along with x's.
+    if sign != 0 {
+        dx = -dx;
+    }
     if absx < 0.126 {
-        if sign != 0 {
-            dx = -dx;
-        }
         let xx = absx * absx;
         let poly = unsafe {
             fma_f64(
@@ -711,9 +705,6 @@ unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
         let t = unsafe { fma_f64(fma_f64(poly, absx, -0.5 * dx), xx, dx) };
         let res = absx + t;
         return f64::from_bits(res.to_bits() ^ sign);
-    }
-    if sign != 0 {
-        dx = -dx;
     }
     let (tab_idx, x) = sincos_table_index_and_tail(absx);
     if tab_idx >= (SINCOS_TAB.len() >> 2) {
@@ -736,20 +727,6 @@ unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
     f64::from_bits(res.to_bits() ^ sign)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn do_cos_fma(x: f64, dx: f64) -> f64 {
-    let _ = (x, dx);
-    unreachable!()
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn do_sin_fma(x: f64, dx: f64) -> f64 {
-    let _ = (x, dx);
-    unreachable!()
-}
-
 #[inline(always)]
 fn do_sincos(a: f64, da: f64, n: i32) -> f64 {
     let mut retval = if (n & 1) != 0 {
@@ -761,16 +738,6 @@ fn do_sincos(a: f64, da: f64, n: i32) -> f64 {
         retval = -retval;
     }
     retval
-}
-
-#[inline(always)]
-fn do_sincos_kernel(a: f64, da: f64, n: i32) -> f64 {
-    match n & 3 {
-        0 => kernel_sin(a, da, 1),
-        1 => kernel_cos(a, da),
-        2 => -kernel_sin(a, da, 1),
-        _ => -kernel_cos(a, da),
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -794,7 +761,7 @@ unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
 /// kernels must not see (that once caused index panics), so fall back to
 /// fdlibm's `rem_pio2` there. `k` is the high word of |x|.
 #[inline(always)]
-fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
+pub(super) fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
     let (n, a, da) = if k < 0x4199_21fb {
         reduce_sincos(x)
     } else {
@@ -834,11 +801,11 @@ fn adjust_gor(gor: f64, k: i32) -> f64 {
     f64::from_bits(((hi as u64) << 32) | (lo as u64))
 }
 
-/// Legacy IBM-style large-argument reducer retained for reference.
-///
-/// The active public trig entry points use `rem_pio2` for huge arguments.
+/// IBM's Payne-Hanek reduction (glibc's `__branred`) for |x| >= ~1.05e8:
+/// returns the quadrant and the reduced argument as a double-double. Used by
+/// `reduce_for_sincos`.
 #[inline(always)]
-pub(super) fn branred(x: f64) -> (i32, f64, f64) {
+fn branred(x: f64) -> (i32, f64, f64) {
     let mut r = [0.0f64; 6];
     let mut sum = 0.0;
 
@@ -1053,9 +1020,6 @@ pub(super) fn cos(x: f64) -> f64 {
 #[inline(always)]
 fn sincos_generic(x: f64) -> (f64, f64) {
     let k = hi_word(x) & 0x7fff_ffff;
-    if k < 0x3e40_0000 {
-        return (x, 1.0);
-    }
     if k < 0x3e50_0000 {
         return (x, 1.0);
     }
@@ -1083,9 +1047,6 @@ fn sincos_generic(x: f64) -> (f64, f64) {
 #[target_feature(enable = "fma")]
 unsafe fn sincos_fma(x: f64) -> (f64, f64) {
     let k = hi_word(x) & 0x7fff_ffff;
-    if k < 0x3e40_0000 {
-        return (x, 1.0);
-    }
     if k < 0x3e50_0000 {
         return (x, 1.0);
     }

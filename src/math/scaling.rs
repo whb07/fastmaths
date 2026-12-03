@@ -1,8 +1,8 @@
 //! Scaling helpers: frexp/ldexp/scalbn/scalbln.
 //!
 //! Implements exponent extraction and adjustment via IEEE-754 bit fields.
-//! Subnormals are normalized by multiplying with 2^54, then re-scaling the
-//! result to avoid underflow/overflow without libm calls.
+//! Subnormals are normalized on the bits (`subnormal_times_2p54_bits`), so no
+//! floating-point operation can raise a spurious exception.
 
 use super::{f64_from_bits, f64_to_bits, scalbn_internal};
 

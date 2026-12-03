@@ -10,6 +10,21 @@ const LOG2E_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
 
 #[inline]
 pub fn log2(x: f64) -> f64 {
+    // One integer test for +-0, negatives, +inf and NaN (bits - 1 wraps for
+    // +0, and every other special value is >= +inf's pattern minus one).
+    if x.to_bits().wrapping_sub(1) >= 0x7ff0_0000_0000_0000 - 1 {
+        return log2_special(x);
+    }
+
+    let (h, l) = ln_dd(x);
+    let p = h * LOG2E_HI;
+    let e = fma_internal(h, LOG2E_HI, -p) + (h * LOG2E_LO + l * LOG2E_HI);
+    p + e
+}
+
+#[cold]
+#[inline(never)]
+fn log2_special(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
@@ -19,12 +34,5 @@ pub fn log2(x: f64) -> f64 {
     if x < 0.0 {
         return f64::NAN;
     }
-    if x.is_infinite() {
-        return f64::INFINITY;
-    }
-
-    let (h, l) = ln_dd(x);
-    let p = h * LOG2E_HI;
-    let e = fma_internal(h, LOG2E_HI, -p) + (h * LOG2E_LO + l * LOG2E_HI);
-    p + e
+    f64::INFINITY
 }

@@ -1,14 +1,12 @@
 //! Math module re-exports and shared helpers.
 //!
 //! Algorithms are drawn from fdlibm/glibc/core-math with table-driven and
-//! bit-level implementations designed for no_std. This module provides
-//! compile-time FMA selection and shared bit-manipulation helpers used across
-//! the math routines for tight error control.
+//! bit-level implementations designed for no_std. This module provides FMA
+//! selection (compile-time where the target guarantees FMA, otherwise a
+//! cached run-time check; see `fma_available`) and shared bit-manipulation
+//! helpers used across the math routines for tight error control.
 
-#![allow(non_camel_case_types)]
 #![allow(clippy::excessive_precision)]
-#![allow(clippy::unusual_byte_groupings)]
-#![allow(dead_code)]
 
 mod acos;
 mod acosh;
@@ -108,7 +106,7 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, TWO54, asdouble, fasttwosum, roundeven_finite, two_sum,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, fasttwosum, roundeven_finite, two_sum,
 };
 
 // ========= bit helpers =========
@@ -172,11 +170,6 @@ fn lo_word(x: f64) -> u32 {
 #[inline(always)]
 fn with_hi_lo(hi: u32, lo: u32) -> f64 {
     f64_from_bits(((hi as u64) << 32) | (lo as u64))
-}
-
-#[inline(always)]
-fn get_exp_bits(u: u64) -> i32 {
-    ((u >> 52) & 0x7ff) as i32
 }
 
 #[inline(always)]
