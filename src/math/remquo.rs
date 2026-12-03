@@ -214,6 +214,12 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
     // Sterbenz subtraction), so unlike a `x / y` + `rint` + `fma` approach it
     // raises no spurious INEXACT/OVERFLOW/UNDERFLOW, matching glibc.
     let eyf = (ay >> 52) as i32;
+    if eyf == 0x7ff {
+        // y = +-inf (NaN was handled above) and x is finite: the remainder is
+        // x itself. Returning early also keeps the |x| < 2^1023 bound that
+        // the gap -1 branch below relies on.
+        return (x, 0);
+    }
     if eyf != 0 {
         let d = (ax >> 52) as i32 - eyf;
         if d < -1 {
@@ -221,8 +227,9 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
             return (x, 0);
         }
         if d == -1 {
-            // |y|/4 <= |x| < |y|: quotient is 0 or 1. x + x cannot overflow
-            // (|x| < 2^1023), and |x| - |y| is exact by Sterbenz.
+            // |y|/4 <= |x| < |y|: quotient is 0 or 1. y is finite, so
+            // |x| < 2^1023 and x + x cannot overflow; |x| - |y| is exact by
+            // Sterbenz.
             let xa = f64_from_bits(ax);
             let ya = f64_from_bits(ay);
             if xa + xa > ya {
@@ -371,6 +378,13 @@ mod tests {
         // |x| just above |y|/2 (gap -1) and exactly |y|/2 (tie -> quotient 0).
         assert_eq!(remquo(1.5, 2.0), (-0.5, 1));
         assert_eq!(remquo(1.0, 2.0), (1.0, 0));
+        // Infinite divisor: remainder is x, quotient 0.
+        for x in [f64::MAX, -f64::MAX, 1e308, 1.0, -0.0, f64::MIN_POSITIVE] {
+            for y in [f64::INFINITY, f64::NEG_INFINITY] {
+                let (r, q) = remquo(x, y);
+                assert_eq!((r.to_bits(), q), (x.to_bits(), 0), "remquo({x:e}, {y})");
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -415,6 +429,9 @@ mod tests {
             (sub, tiny),
             (0.0, 1.0),
             (-0.0, tiny),
+            (f64::MAX, f64::INFINITY),
+            (-f64::MAX, f64::NEG_INFINITY),
+            (1e308, f64::INFINITY),
         ];
         let mut state = 0x0123_4567_89ab_cdefu64;
         let random = core::iter::repeat_with(move || gap_pair(&mut state)).take(10_000);

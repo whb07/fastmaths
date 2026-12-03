@@ -689,7 +689,9 @@ pub fn pow(x: f64, y: f64) -> f64 {
     if y.is_infinite() {
         let ax = x.abs();
         if ax == 1.0 {
-            return f64::NAN;
+            // Only x = -1 gets here (x = 1 returned above); C99 F.9.4.4:
+            // pow(-1, +-inf) = 1.
+            return 1.0;
         }
         if ax > 1.0 {
             return if y.is_sign_positive() {
@@ -764,4 +766,18 @@ pub fn pow(x: f64, y: f64) -> f64 {
 
     let res = pow_exp(ax, y);
     apply_sign(res, sign_neg)
+}
+
+#[cfg(test)]
+mod special_case_tests {
+    use super::pow;
+
+    #[test]
+    fn pow_minus_one_to_infinity_is_one() {
+        // C99 F.9.4.4; this used to return NaN.
+        assert_eq!(pow(-1.0, f64::INFINITY), 1.0);
+        assert_eq!(pow(-1.0, f64::NEG_INFINITY), 1.0);
+        assert_eq!(pow(1.0, f64::INFINITY), 1.0);
+        assert_eq!(pow(1.0, f64::NAN), 1.0);
+    }
 }

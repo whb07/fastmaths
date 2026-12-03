@@ -5179,6 +5179,13 @@ fn tgamma_fast(x: f64) -> Option<f64> {
         let mut cl = x * c0;
         let ch = polyddd(x, TGAMMA_SMALL_CC.len(), &TGAMMA_SMALL_CC, &mut cl);
         let mut fh = 1.0 / x;
+        if fh.is_infinite() {
+            // |x| < ~5.6e-309: Gamma(x) = 1/x - 0.577... + O(x), and the
+            // Euler-gamma term cannot affect rounding at this magnitude, so
+            // Gamma(x) overflows exactly when 1/x does. Continuing would
+            // compute inf - inf = NaN in the double-double steps below.
+            return Some(fh);
+        }
         let dh = fma_internal(fh, -x, 1.0);
         let mut fl = dh * fh;
         let mut fll = fma_internal(fl, -x, dh) * fh;
@@ -6118,4 +6125,24 @@ fn tgamma_pos_dd(x: f64) -> (f64, f64) {
     }
     let (lh, ll) = as_lgamma_accurate_dd(x);
     exp_dd_parts(lh, ll)
+}
+
+#[cfg(test)]
+mod tiny_input_tests {
+    use super::tgamma;
+
+    #[test]
+    fn tgamma_of_tiny_inputs_overflows_to_signed_infinity() {
+        let sub = f64::from_bits(1);
+        for x in [sub, 1e-310, 5.0e-309, f64::from_bits(0x0004_0000_0000_0000)] {
+            assert_eq!(tgamma(x), f64::INFINITY, "tgamma({x:e})");
+            assert_eq!(tgamma(-x), f64::NEG_INFINITY, "tgamma(-{x:e})");
+        }
+        // Just above the 1/x overflow threshold the result is finite.
+        let x = 6.0e-309;
+        assert!(
+            tgamma(x).is_finite() && tgamma(x) > 1.6e308,
+            "tgamma({x:e})"
+        );
+    }
 }

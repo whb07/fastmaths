@@ -3,7 +3,7 @@
 //! Uses expm1(2|x|) to compute tanh with reduced cancellation for |x|<1, and
 //! saturates to ±1 for large inputs.
 
-use super::{exp, expm1, fma_internal};
+use super::{exp, expm1, fma_internal, two_sum};
 
 const TINY: f64 = 2.775_557_561_562_891_4e-17; // 2^-55
 const SERIES_BOUND: f64 = 0.3;
@@ -71,8 +71,12 @@ pub fn tanh(x: f64) -> f64 {
         }
         if ax < MID {
             let t = expm1(2.0 * ax);
-            let d = t + 2.0;
-            let r = div_refine(t, d);
+            // Form the denominator 2 + t exactly as dh + dl and divide by the
+            // pair; rounding t + 2 alone pushed the error up to 1.35 ULP.
+            let (dh, dl) = two_sum(t, 2.0);
+            let r0 = t / dh;
+            let err = fma_internal(-r0, dh, t) - r0 * dl;
+            let r = r0 + err / dh;
             return if x.is_sign_negative() { -r } else { r };
         }
         let t = exp(2.0 * ax);
@@ -82,4 +86,23 @@ pub fn tanh(x: f64) -> f64 {
     }
     let r = 1.0 - TINY_INEXACT;
     if x.is_sign_negative() { -r } else { r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tanh;
+
+    #[test]
+    fn tanh_mid_range_regressions_are_correctly_rounded() {
+        // Correctly rounded values (MPFR). The old t / (t + 2) form rounded
+        // the denominator and was 1.09 and 1.35 ULP off on these inputs.
+        let cases = [
+            (0.99999999, 0x3fe8_5efa_b2d3_be3eu64),
+            (0.3575106547513281, 0x3fd5_f407_eeed_5d04u64),
+        ];
+        for (x, bits) in cases {
+            assert_eq!(tanh(x).to_bits(), bits, "tanh({x})");
+            assert_eq!(tanh(-x).to_bits(), bits | (1 << 63), "tanh(-{x})");
+        }
+    }
 }

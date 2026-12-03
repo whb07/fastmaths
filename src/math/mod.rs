@@ -251,8 +251,11 @@ pub(crate) fn floor_f64(x: f64) -> f64 {
         return x;
     } // NaN/Inf
     if e == 0 {
-        // |x| < 2^-1022
-        return if sx == 1 && (u << 1) != 0 { -1.0 } else { 0.0 };
+        // |x| < 2^-1022: +-0 are returned unchanged (floor(-0) = -0).
+        if (u << 1) == 0 {
+            return x;
+        }
+        return if sx == 1 { -1.0 } else { 0.0 };
     }
     let j0 = e - 1023;
     if j0 < 0 {
@@ -315,10 +318,15 @@ mod tests {
     fn test_floor() {
         let values = [
             0.0, -0.0, 0.1, -0.1, 0.9, -0.9, 1.0, -1.0, 1.1, -1.1, 1.9, -1.9, 2.0, -2.0, 1e15,
-            -1e15, 1e20, -1e20,
+            -1e15, 1e20, -1e20, 5e-324, -5e-324, 2.2e-308, -2.2e-308,
         ];
         for &x in &values {
-            assert_eq!(floor_f64(x), x.floor(), "floor_f64({x}) failed");
+            // Compare bits so the sign of zero is checked too.
+            assert_eq!(
+                floor_f64(x).to_bits(),
+                x.floor().to_bits(),
+                "floor_f64({x}) failed"
+            );
         }
     }
 

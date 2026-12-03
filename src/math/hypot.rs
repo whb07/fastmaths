@@ -42,11 +42,13 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     let mut ax = x.abs();
     let mut ay = y.abs();
 
-    if ax.is_nan() || ay.is_nan() {
-        return f64::NAN;
-    }
+    // C99 F.9.4.3: hypot(+-inf, y) is +inf even if y is NaN, so check
+    // infinity before NaN.
     if ax.is_infinite() || ay.is_infinite() {
         return f64::INFINITY;
+    }
+    if ax.is_nan() || ay.is_nan() {
+        return f64::NAN;
     }
 
     if ax < ay {
@@ -73,4 +75,20 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     }
 
     kernel(ax, ay)
+}
+
+#[cfg(test)]
+mod special_case_tests {
+    use super::hypot;
+
+    #[test]
+    fn hypot_infinity_beats_nan() {
+        for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(hypot(inf, f64::NAN), f64::INFINITY);
+            assert_eq!(hypot(f64::NAN, inf), f64::INFINITY);
+            assert_eq!(hypot(inf, 1.0), f64::INFINITY);
+        }
+        assert!(hypot(f64::NAN, 1.0).is_nan());
+        assert!(hypot(1.0, f64::NAN).is_nan());
+    }
 }

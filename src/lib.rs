@@ -871,6 +871,10 @@ mod tests {
         if x.is_nan() || y.is_nan() || y == 0.0 || x.is_infinite() {
             return (f64::NAN, 0);
         }
+        if y.is_infinite() {
+            // x - round(x / inf) * inf would be x - 0 * inf = NaN in MPFR.
+            return (x, 0);
+        }
         let mut q = Float::with_val(MPFR_PREC, x);
         let vy = Float::with_val(MPFR_PREC, y);
         q /= &vy;
@@ -3193,12 +3197,14 @@ mod tests {
         // but sinh(x) is still finite.
         let x = -710.475_860_073_934_f64;
         let actual = fastmaths::sinh(x);
-        let expected = sinh_reference(x);
-        assert_ulp_eq(
-            actual,
-            expected,
-            DERIVED_ULP_TOL,
-            &format_case("sinh", x, "regression"),
+        // Pin the correctly rounded value (from MPFR) rather than comparing
+        // with sinh_reference: without the mpfr feature that is the system
+        // libm, and glibc is 1.9 ULP off at this input.
+        assert_eq!(
+            actual.to_bits(),
+            0xffef_ffff_fffe_a13b,
+            "{}",
+            format_case("sinh", x, "regression")
         );
     }
 

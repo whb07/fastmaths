@@ -88,26 +88,71 @@ fn sqrt_fallback(x: f64) -> f64 {
 
 #[inline]
 pub fn sqrt(x: f64) -> f64 {
+    // SSE2 is baseline on x86_64, and `sqrtsd` is correctly rounded and
+    // implements every IEEE 754 special case itself: NaN propagation, +-0,
+    // +inf, and NaN with FE_INVALID for any negative input (including -inf).
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { sqrt_sse(x) }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        sqrt_portable(x)
+    }
+}
+
+/// Special cases plus [`sqrt_fallback`], for targets without a sqrt
+/// instruction wrapper.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline]
+fn sqrt_portable(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
     if x == 0.0 {
         return x;
     }
-    if x.is_infinite() {
-        return f64::INFINITY;
-    }
+    // Check the sign before infinity so that sqrt(-inf) is NaN, not +inf.
     if x < 0.0 {
         return f64::NAN;
     }
+    if x.is_infinite() {
+        return x;
+    }
+    sqrt_fallback(x)
+}
 
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        sqrt_sse(x)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_special_cases(f: fn(f64) -> f64, name: &str) {
+        let sub = f64::from_bits(1);
+        assert!(f(f64::NEG_INFINITY).is_nan(), "{name}(-inf) must be NaN");
+        assert!(f(-1.0).is_nan(), "{name}(-1) must be NaN");
+        assert!(f(-sub).is_nan(), "{name}(-min subnormal) must be NaN");
+        assert!(f(f64::NAN).is_nan(), "{name}(NaN) must be NaN");
+        assert_eq!(f(f64::INFINITY), f64::INFINITY, "{name}(+inf)");
+        assert_eq!(f(0.0).to_bits(), 0.0f64.to_bits(), "{name}(+0)");
+        assert_eq!(f(-0.0).to_bits(), (-0.0f64).to_bits(), "{name}(-0)");
+        assert_eq!(f(4.0), 2.0, "{name}(4)");
+        // sqrt(2^-1072) = 2^-536 (subnormal input).
+        assert_eq!(
+            f(f64::from_bits(4)),
+            f64::from_bits(487u64 << 52),
+            "{name}(2^-1072)"
+        );
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        sqrt_fallback(x)
+    #[test]
+    fn sqrt_special_cases() {
+        check_special_cases(sqrt, "sqrt");
+    }
+
+    #[test]
+    fn sqrt_portable_special_cases() {
+        check_special_cases(sqrt_portable, "sqrt_portable");
     }
 }

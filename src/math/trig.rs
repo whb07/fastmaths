@@ -283,17 +283,15 @@ fn kernel_rem_pio2(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) 
     }
     let mut q0 = e0 - 24 * (jv + 1);
 
-    let mut j = jv - jx;
     let m = jx + jk;
     let jx_us = jx as usize;
 
-    for i in 0..=(m as usize) {
+    for (j, i) in (jv - jx..).zip(0..=(m as usize)) {
         f[i] = if j < 0 {
             KR_ZERO
         } else {
             TWO_OVER_PI[j as usize] as f64
         };
-        j += 1;
     }
 
     for i in 0..=(jk as usize) {
@@ -533,15 +531,31 @@ pub(super) fn rem_pio2(x: f64) -> (i32, f64, f64) {
         }
     }
 
-    // large: Payne–Hanek core
     if ix >= 0x7ff0_0000u32 {
         return (0, f64::NAN, f64::NAN);
     }
 
+    rem_pio2_large(x, hx, ix)
+}
+
+/// Reduce finite arguments beyond the medium Cody-Waite range.
+///
+/// Keeping the array-heavy Payne-Hanek reducer out of line is important: the
+/// public sine and cosine entry points inline the common reductions, and
+/// inlining this cold path would give every ordinary call its large stack
+/// frame and several kilobytes of unreachable hot-path code.
+#[inline(never)]
+fn rem_pio2_large(x: f64, hx: i32, ix: u32) -> (i32, f64, f64) {
+    debug_assert!(ix > 0x4139_21fb);
+    debug_assert!(ix < 0x7ff0_0000);
+
     let e0 = ((ix >> 20) as i32) - 1046; // ilogb(z)-23
 
-    // set exponent so z is scaled
-    let hi = ix - ((e0 as u32) << 20);
+    // Rebias the exponent so that z = x * 2^-e0 lies in [2^23, 2^24).
+    // e0 is negative for 2^20 * pi/2 < |x| < 2^23, so do this in signed
+    // arithmetic (fdlibm relies on unsigned wraparound, which panics in debug
+    // builds). ix < 0x7ff0_0000 and -3 <= e0 <= 1000, so nothing overflows.
+    let hi = (ix as i32 - (e0 << 20)) as u32;
     let mut z = with_hi_lo(hi, lo_word(x));
 
     let mut tx = [0.0f64; 3];
@@ -562,9 +576,9 @@ pub(super) fn rem_pio2(x: f64) -> (i32, f64, f64) {
     let mut yy = [0.0f64; 2];
     let n = kernel_rem_pio2(&tx, &mut yy, e0, nx as i32, 2);
     if hx < 0 {
-        (-(n as i32), -yy[0], -yy[1])
+        (-n, -yy[0], -yy[1])
     } else {
-        (n as i32, yy[0], yy[1])
+        (n, yy[0], yy[1])
     }
 }
 
@@ -1100,6 +1114,67 @@ pub fn sincos(x: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2^20 * pi/2 < |x| < 2^23 takes the Payne-Hanek path with a negative
+    /// exponent shift; the fdlibm-style unsigned rebias overflowed there and
+    /// panicked in debug builds (which `cargo test` uses).
+    #[test]
+    fn large_reduction_negative_shift_band_is_correct() {
+        // (x, sin, cos, tan) as correctly rounded bits, from MPFR.
+        let cases: [(f64, u64, u64, u64); 6] = [
+            (
+                1700000.0,
+                0x3fe2468b4fe40abc,
+                0xbfea44969d28fe08,
+                0xbfe6437a03a84f09,
+            ),
+            (
+                -2000000.0,
+                0x3fe4fb9c969ba6ef,
+                0x3fe82908d6687144,
+                0x3febcaa1b8b65645,
+            ),
+            (
+                4000000.0,
+                0xbfefaf3b3a27faf1,
+                0x3fc1ee0f022432c4,
+                0xc01c462a5918b048,
+            ),
+            (
+                8000000.0,
+                0xbfd1c0cd9ba85507,
+                0xbfeebe84a1ce54b3,
+                0x3fd27a71171f52b9,
+            ),
+            (
+                8388607.0,
+                0x3fefc14a7f82c4ee,
+                0xbfbf9d6bdd62473d,
+                0xc02012273d4500b4,
+            ),
+            (
+                -3141590.0,
+                0x3fde01d927938938,
+                0xbfec43c18d73df8b,
+                0xbfe0fc85d87ee600,
+            ),
+        ];
+        for (x, s, c, t) in cases {
+            assert_eq!(sin(x).to_bits(), s, "sin({x})");
+            assert_eq!(cos(x).to_bits(), c, "cos({x})");
+            assert_eq!(crate::math::tan(x).to_bits(), t, "tan({x})");
+            assert_eq!(sincos(x), (sin(x), cos(x)), "sincos({x})");
+        }
+        // Sweep the whole band (including both ends) for panics.
+        let lo = f64::from_bits(0x4139_21fc_0000_0000);
+        let hi = f64::from_bits(0x415f_ffff_ffff_ffff);
+        let mut x = lo;
+        while x <= hi {
+            let (s, c) = sincos(x);
+            assert!((s * s + c * c - 1.0).abs() < 1e-15, "sincos({x})");
+            x = f64::from_bits(x.to_bits() + 0x0000_0123_4567_89ab);
+        }
+    }
 
     #[test]
     fn test_sin_cos_identity() {

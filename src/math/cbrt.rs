@@ -7,6 +7,7 @@ use super::scalbn_internal;
 
 const CBRT2: f64 = 1.259_921_049_894_873_164_8; // 2^(1/3)
 const SQR_CBRT2: f64 = 1.587_401_051_968_199_474_8; // 2^(2/3)
+const TWO_POW_1022: f64 = f64::from_bits(0x7fd0_0000_0000_0000);
 const FACTOR: [f64; 5] = [1.0 / SQR_CBRT2, 1.0 / CBRT2, 1.0, CBRT2, SQR_CBRT2];
 
 #[inline]
@@ -63,10 +64,40 @@ pub fn cbrt(x: f64) -> f64 {
         y = -y;
     }
 
+    if ax >= TWO_POW_1022 {
+        // y^3 can overflow here (y may round just above cbrt(DBL_MAX)), which
+        // turned the correction into -inf. Take the same Newton step on
+        // (x/8, y/2) and double it: power-of-two scaling is exact at this
+        // magnitude, so the result is what the unscaled step would give.
+        let h = 0.5 * y;
+        let h2 = h * h;
+        y += 2.0 * ((0.125 * x - h2 * h) / (3.0 * h2));
+        return y;
+    }
     let y2 = y * y;
     if y2 != 0.0 && y2.is_finite() {
         let y3 = y2 * y;
         y += (x - y3) / (3.0 * y2);
     }
     y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cbrt;
+
+    #[test]
+    fn cbrt_near_dbl_max_is_finite_and_signed() {
+        // cbrt(DBL_MAX) = 5.643803094122362e102 (correctly rounded, MPFR).
+        let expected = f64::from_bits(0x5544_28a2_f98d_728b);
+        assert_eq!(cbrt(f64::MAX), expected);
+        assert_eq!(cbrt(-f64::MAX), -expected);
+        let mut x = f64::MAX;
+        for _ in 0..64 {
+            let y = cbrt(x);
+            assert!(y.is_finite() && y > 0.0, "cbrt({x:e}) = {y:e}");
+            assert_eq!(cbrt(-x), -y, "cbrt(-{x:e})");
+            x = f64::from_bits(x.to_bits() - 1);
+        }
+    }
 }

@@ -4,6 +4,7 @@
 //! Carefully handles overflow thresholds and preserves symmetry cosh(x)=cosh(-x).
 
 use super::exp;
+use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
@@ -35,5 +36,34 @@ pub fn cosh(x: f64) -> f64 {
     if ax < EXP_HI {
         return 0.5 * exp(ax);
     }
+    // e^ax overflows from EXP_HI on, but 0.5 * e^ax stays finite up to
+    // SINH_OVERFLOW (~710.4759); there cosh(x) == |sinh(x)| in double precision.
+    if ax <= SINH_OVERFLOW {
+        return half_exp_near_overflow(ax);
+    }
     f64::INFINITY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cosh;
+    use crate::math::sinh::SINH_OVERFLOW;
+
+    #[test]
+    fn cosh_is_finite_up_to_the_true_overflow_threshold() {
+        // Correctly rounded values (MPFR). cosh used to return inf from
+        // ~709.78 on, although the result only overflows past ~710.4759.
+        let cases = [
+            (709.782712893385, 8.988465674320563e307),
+            (710.0, 1.1169973830808555e308),
+            (SINH_OVERFLOW, 1.7976931348621744e308),
+        ];
+        for (x, expected) in cases {
+            assert_eq!(cosh(x), expected, "cosh({x})");
+            assert_eq!(cosh(-x), expected, "cosh(-{x})");
+        }
+        let past = f64::from_bits(SINH_OVERFLOW.to_bits() + 1);
+        assert_eq!(cosh(past), f64::INFINITY);
+        assert_eq!(cosh(-past), f64::INFINITY);
+    }
 }

@@ -8,7 +8,8 @@ use super::{exp, expm1, two_sum};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
-const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
+/// Largest |x| for which sinh(x) and cosh(x) are finite.
+pub(super) const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
 const SMALL: f64 = 22.0;
 const EXP_FAST_THRESH: f64 = 3.0;
 // High-precision split used only for the near-overflow exp(|x| - ln2) path.
@@ -70,20 +71,7 @@ pub fn sinh(x: f64) -> f64 {
         return if x.is_sign_negative() { -s } else { s };
     }
     if ax <= SINH_OVERFLOW {
-        // Near overflow, different algebraically-equivalent forms can land on
-        // opposite sides of the correctly-rounded result. Compute two stable
-        // forms and pick the midpoint in ULPs.
-        let w = exp(0.5 * ax);
-        let s1 = (0.5 * w) * w;
-
-        let (hi, lo) = two_sum(ax, -LN2_HI_PRECISE);
-        let s2 = super::exp::exp_with_tail(hi, lo - LN2_LO_PRECISE);
-
-        let b1 = s1.to_bits();
-        let b2 = s2.to_bits();
-        let (lo_bits, hi_bits) = if b1 < b2 { (b1, b2) } else { (b2, b1) };
-        let mid = lo_bits + ((hi_bits - lo_bits) >> 1);
-        let s = f64::from_bits(mid);
+        let s = half_exp_near_overflow(ax);
         return if x.is_sign_negative() { -s } else { s };
     }
     if x.is_sign_negative() {
@@ -91,4 +79,16 @@ pub fn sinh(x: f64) -> f64 {
     } else {
         f64::INFINITY
     }
+}
+
+/// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows
+/// but the result does not. This equals |sinh(x)| and cosh(x) there.
+///
+/// Computed as e^(ax - ln2) with ln2 split so that ax - LN2_HI_PRECISE is
+/// exact; max error 0.505 ULP over the band (MPFR scan). An earlier version
+/// averaged this with exp(ax/2)^2/2, which pulled results up to 1.5 ULP off.
+#[inline]
+pub(super) fn half_exp_near_overflow(ax: f64) -> f64 {
+    let (hi, lo) = two_sum(ax, -LN2_HI_PRECISE);
+    super::exp::exp_with_tail(hi, lo - LN2_LO_PRECISE)
 }
