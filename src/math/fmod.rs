@@ -59,20 +59,22 @@ pub fn fmod(x: f64, y: f64) -> f64 {
         return x;
     }
 
-    if (uy & MANT_MASK) == 0 {
+    // Power-of-two divisor: x / y is exact unless it overflows, so only take
+    // this path when the exponent gap is at most 51 (|q| < 2^52). Checking the
+    // gap before dividing avoids spurious OVERFLOW|INEXACT when the gap is
+    // >= 1024 (e.g. fmod(DBL_MAX, DBL_MIN)). ux >= uy here, so no underflow.
+    if (uy & MANT_MASK) == 0 && (ux >> SIG_BITS) - (uy >> SIG_BITS) < 52 {
         let q = x / y;
-        if q.abs() < 4_503_599_627_370_496.0 {
-            let q_trunc = if q >= 0.0 {
-                floor_f64(q)
-            } else {
-                -floor_f64(-q)
-            };
-            let r = x - q_trunc * y;
-            if r == 0.0 {
-                return f64_from_bits(sx);
-            }
-            return r;
+        let q_trunc = if q >= 0.0 {
+            floor_f64(q)
+        } else {
+            -floor_f64(-q)
+        };
+        let r = x - q_trunc * y;
+        if r == 0.0 {
+            return f64_from_bits(sx);
         }
+        return r;
     }
 
     let (num, ex) = into_sig_exp(ux);
@@ -102,4 +104,65 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     let shift = ey.min(SIG_BITS - ilog);
     let bits = (rem << shift) + (((ey - shift) as u64) << SIG_BITS);
     f64_from_bits(sx + bits)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::fmod;
+    use crate::math::test_fenv::with_ieee_flags;
+    use core::hint::black_box;
+
+    /// Runs fmod with cleared status flags and returns (result, raised IEEE flags).
+    fn fmod_with_flags(x: f64, y: f64) -> (f64, u32) {
+        with_ieee_flags(|| fmod(black_box(x), black_box(y)))
+    }
+
+    #[test]
+    fn fmod_raises_no_flags_for_huge_exponent_gap_pow2_divisor() {
+        let tiny = f64::MIN_POSITIVE;
+        let cases = [
+            (f64::MAX, tiny),
+            (-f64::MAX, tiny),
+            (f64::MAX, -tiny),
+            (1e300, f64::from_bits((1023 - 1000) << 52)), // 2^-1000
+            (f64::from_bits((1023 + 1023) << 52), 0.5),   // gap 1024
+            (f64::from_bits((1023 + 1022) << 52), 0.5),   // gap 1023
+            (f64::from_bits(((1023 + 51) << 52) | 1), 1.0), // gap 51, fast path
+            (f64::from_bits(((1023 + 52) << 52) | 1), 1.0), // gap 52, slow path
+            (10.5, 2.0),
+            (f64::MAX, 3.0),
+        ];
+        for (x, y) in cases {
+            let (r, raised) = fmod_with_flags(x, y);
+            assert_eq!(
+                raised, 0,
+                "fmod({x:e}, {y:e}) = {r:e} raised MXCSR flags {raised:#08b}"
+            );
+        }
+    }
+
+    #[test]
+    fn fmod_huge_exponent_gap_pow2_divisor_values() {
+        assert_eq!(
+            fmod(f64::MAX, f64::MIN_POSITIVE).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            fmod(-f64::MAX, f64::MIN_POSITIVE).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            fmod(f64::MAX, -f64::MIN_POSITIVE).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(fmod(10.5, 2.0), 0.5);
+        assert_eq!(fmod(f64::MAX, 3.0), 2.0);
+        // gap 51 vs 52 boundary: x = 2^k + ulp(x), with ulp(x) = 2^(k-52).
+        // At gap 52, ulp(x) == y, so x is always a multiple of y.
+        assert_eq!(fmod(f64::from_bits(((1023 + 51) << 52) | 1), 1.0), 0.5);
+        assert_eq!(
+            fmod(f64::from_bits(((1023 + 52) << 52) | 1), 1.0).to_bits(),
+            0.0f64.to_bits()
+        );
+    }
 }

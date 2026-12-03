@@ -274,6 +274,39 @@ pub(crate) fn floor_f64(x: f64) -> f64 {
     f64_from_bits(ui)
 }
 
+/// Test helper: reads the x86 MXCSR status flags raised by a closure.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) mod test_fenv {
+    use core::arch::asm;
+
+    /// IEEE exception flags in MXCSR: IE, ZE, OE, UE, PE. DE is excluded,
+    /// since it is an x86-only "denormal operand" flag, not an IEEE exception.
+    pub(crate) const IEEE_FLAGS: u32 = 0b11_1101;
+
+    fn read_mxcsr() -> u32 {
+        let mut v: u32 = 0;
+        // SAFETY: stmxcsr writes 4 bytes to a valid, aligned u32.
+        unsafe { asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack)) };
+        v
+    }
+
+    fn write_mxcsr(v: u32) {
+        // SAFETY: ldmxcsr reads 4 bytes from a valid u32; only status bits change.
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &v, options(nostack)) };
+    }
+
+    /// Runs `f` with cleared status flags; returns its result and the IEEE
+    /// exception flags it raised. Pass inputs through `black_box` inside `f`.
+    pub(crate) fn with_ieee_flags<T>(f: impl FnOnce() -> T) -> (T, u32) {
+        let saved = read_mxcsr();
+        write_mxcsr(saved & !0x3f);
+        let r = core::hint::black_box(f());
+        let raised = read_mxcsr() & IEEE_FLAGS;
+        write_mxcsr(saved);
+        (r, raised)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
