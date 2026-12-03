@@ -635,6 +635,29 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     (hi, lo + poly)
 }
 
+/// ln(h + l) as a double-double, for a positive double-double argument
+/// with |l| <= ulp(h) / 2: ln_dd(h) plus the first-order correction l / h
+/// (the next term, (l/h)^2 / 2, is below 2^-106).
+#[inline(always)]
+pub(crate) fn ln_of_dd(h: f64, l: f64) -> (f64, f64) {
+    let (lh, ll) = ln_dd(h);
+    (lh, ll + l / h)
+}
+
+/// ln(a + s + err / (2 s)) as a double-double, where s = sqrt(w) rounded,
+/// err = w - s^2 (exact via fma, plus w's low part), and `a + s` is exact as
+/// `ah + ae` (from two_sum). This is ln of a double-double whose low part is
+/// ae + err / (2s); folding the square-root correction and the logarithm's
+/// l / h correction into one division keeps the cost close to a plain log
+/// (two dependent divisions made asinh/acosh slower than glibc).
+#[inline(always)]
+pub(crate) fn ln_sum_with_sqrt_corr(ah: f64, ae: f64, s: f64, err: f64) -> (f64, f64) {
+    let (lh, ll) = ln_dd(ah);
+    let two_s = 2.0 * s;
+    let c = super::fma_internal(two_s, ae, err) / (two_s * ah);
+    (lh, ll + c)
+}
+
 #[inline(always)]
 pub fn ln(x: f64) -> f64 {
     let (hi, lo) = ln_dd(x);

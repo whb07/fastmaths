@@ -23,7 +23,13 @@ mod tests {
     use std::{eprintln, format};
 
     const MAX_ULP_TOL: f64 = 1.0;
+    // With MPFR this bounds the true error (see true_ulp_error). Without it
+    // the reference is the system libm, and glibc's sinh/asinh/acosh are
+    // themselves up to ~1.6 ULP off, so allow 2 representable steps there.
+    #[cfg(feature = "mpfr")]
     const DERIVED_ULP_TOL: f64 = 1.0;
+    #[cfg(not(feature = "mpfr"))]
+    const DERIVED_ULP_TOL: f64 = 2.0;
     const PROPTEST_ULP_TOL: f64 = 1.0;
     const COMPOSED_ULP_TOL: f64 = 4.0;
     #[cfg(feature = "mpfr")]
@@ -104,6 +110,61 @@ mod tests {
         diff / ulp
     }
 
+    // ---- true ULP error against MPFR ----
+    //
+    // The mpfr_* reference helpers round MPFR's result to f64, and comparing
+    // against that rounded value can only count representable steps: one
+    // step means a true error anywhere in (0.5, 1.5) ULP, so a "1 ULP"
+    // tolerance let errors up to 1.5 ULP pass. The helpers therefore also
+    // record the exact value, keyed by the rounded bits, and assert_ulp_eq
+    // measures the true error |actual - exact| / ulp(exact) when it finds it.
+
+    #[cfg(feature = "mpfr")]
+    std::thread_local! {
+        static RECENT_EXACT: core::cell::RefCell<Vec<(u64, Float)>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Round an MPFR reference value to f64, remembering the exact value.
+    #[cfg(feature = "mpfr")]
+    fn exact_f64(v: Float) -> f64 {
+        let r = v.to_f64();
+        RECENT_EXACT.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= 8 {
+                c.remove(0);
+            }
+            c.push((r.to_bits(), v));
+        });
+        r
+    }
+
+    /// True error of `actual` in ULPs of the exact reference whose rounding
+    /// is `expected`, if that reference was recorded by `exact_f64`.
+    #[cfg(feature = "mpfr")]
+    fn true_ulp_error(actual: f64, expected: f64) -> Option<f64> {
+        if !expected.is_finite() || !actual.is_finite() {
+            return None;
+        }
+        let exact = RECENT_EXACT.with(|c| {
+            c.borrow()
+                .iter()
+                .rev()
+                .find(|(bits, _)| *bits == expected.to_bits())
+                .map(|(_, v)| v.clone())
+        })?;
+        if exact.is_zero() {
+            return Some(if actual == 0.0 { 0.0 } else { f64::INFINITY });
+        }
+        // ulp(exact) = 2^(max(floor(log2|exact|), -1022) - 52); rug's exponent
+        // e has |exact| in [2^(e-1), 2^e).
+        let e = exact.get_exp().unwrap_or(0);
+        let ulp_exp = (e - 1).max(-1022) - 52;
+        let mut diff = Float::with_val(MPFR_PREC, actual) - &exact;
+        diff.abs_mut();
+        Some((diff >> ulp_exp).to_f64())
+    }
+
     fn classify_f64(x: f64) -> &'static str {
         if x.is_nan() {
             return "nan";
@@ -147,49 +208,49 @@ mod tests {
     fn mpfr_exp_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.exp_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_exp2_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.exp2_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_expm1_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.exp_m1_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_ln_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.ln_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_log2_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.log2_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_log10_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.log10_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_log1p_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.ln_1p_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
@@ -368,42 +429,42 @@ mod tests {
     fn mpfr_sin_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.sin_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_cos_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.cos_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_tan_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.tan_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_asin_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.asin_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_acos_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.acos_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_atan_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.atan_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
@@ -411,21 +472,21 @@ mod tests {
         let mut vy = Float::with_val(MPFR_PREC, y);
         let vx = Float::with_val(MPFR_PREC, x);
         vy.atan2_mut(&vx);
-        vy.to_f64()
+        exact_f64(vy)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_sqrt_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.sqrt_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_cbrt_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.cbrt_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
@@ -433,91 +494,91 @@ mod tests {
         let mut vx = Float::with_val(MPFR_PREC, x);
         let vy = Float::with_val(MPFR_PREC, y);
         vx.hypot_mut(&vy);
-        vx.to_f64()
+        exact_f64(vx)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_pow_f64(x: f64, y: f64) -> f64 {
         let base = Float::with_val(MPFR_PREC, x);
         let exp = Float::with_val(MPFR_PREC, y);
-        base.pow(exp).to_f64()
+        exact_f64(base.pow(exp))
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_sinh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.sinh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_cosh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.cosh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_tanh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.tanh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_asinh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.asinh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_acosh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.acosh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_atanh_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.atanh_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_erf_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.erf_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_erfc_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.erfc_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_exp10_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.exp10_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_lgamma_f64(x: f64) -> f64 {
         let v = Float::with_val(MPFR_PREC, x);
         let (lg, _) = v.ln_abs_gamma();
-        lg.to_f64()
+        exact_f64(lg)
     }
 
     #[cfg(feature = "mpfr")]
     fn mpfr_tgamma_f64(x: f64) -> f64 {
         let mut v = Float::with_val(MPFR_PREC, x);
         v.gamma_mut();
-        v.to_f64()
+        exact_f64(v)
     }
 
     #[cfg(feature = "mpfr")]
@@ -1268,6 +1329,14 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "{context}: expected {expected}, got {actual}"
+            );
+            return;
+        }
+        #[cfg(feature = "mpfr")]
+        if let Some(err) = true_ulp_error(actual, expected) {
+            assert!(
+                err <= max_ulps,
+                "{context}: expected {expected}, got {actual} (true error {err:.3} ULP)"
             );
             return;
         }

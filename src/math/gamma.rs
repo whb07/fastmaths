@@ -4916,6 +4916,19 @@ fn copysign(x: f64, y: f64) -> f64 {
 
 #[inline(always)]
 fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
+    if (-650.0..=708.0).contains(&h) {
+        // e^h as a double-double (relative error ~2^-60) times e^l. Using a
+        // rounded exp(h) here left its 0.5 ULP error uncompensated (tgamma
+        // reached 1.4 ULP). l is not necessarily tiny (lgamma's split can
+        // leave |l| ~ 1e-5), so e^l - 1 needs a real expm1. |h| <= 650 keeps
+        // exp_dd's low part normal (no spurious UNDERFLOW); smaller results go
+        // through exp_dd_sum_tiny_safe.
+        let (eh, el) = super::exp::exp_dd(h);
+        let em1 = expm1(l);
+        let mut lo = 0.0;
+        let hi = fasttwosum(eh, fma_internal(eh, em1, el), &mut lo);
+        return (hi, lo);
+    }
     let eh = exp(h);
     if !eh.is_finite() || l == 0.0 {
         return (eh, 0.0);
@@ -4935,6 +4948,37 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
 /// bits); the final scaling back is exact because the result is normal.
 #[inline]
 fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
+    if (-650.0..=708.0).contains(&h) {
+        let (ph, pl) = exp_dd_parts(h, l);
+        return ph + pl;
+    }
+    if (-745.2..-650.0).contains(&h) {
+        // Result below ~5e-283: form e^(h + l) * 2^200 as a double-double
+        // (all parts normal) and scale back with a single rounding.
+        let (eh, el) = super::exp::exp_dd_scaled(h, 200);
+        let mut sl = 0.0;
+        let sh = fasttwosum(eh, fma_internal(eh, expm1(l), el), &mut sl);
+        if sh >= TWO_POW_M822 {
+            // Normal result: scaling back is exact.
+            return sh * TWO_POW_M200;
+        }
+        // Subnormal result: round sh + sl to a multiple of 2^-874 (2^-1074
+        // after scaling) once, instead of rounding sh to 53 bits and then
+        // again to the subnormal grid. In units of 2^-874 (exact scaling),
+        // nh < 2^52; rounding nh to an integer can only be wrong in an exact
+        // tie, which the sign of nl breaks.
+        let nh = sh * TWO_POW_874;
+        let nl = sl * TWO_POW_874;
+        let mut k = (nh + ROUND_INT_SHIFT) - ROUND_INT_SHIFT;
+        let d = nh - k;
+        if d == 0.5 && nl > 0.0 {
+            k += 1.0;
+        } else if d == -0.5 && nl < 0.0 {
+            k -= 1.0;
+        }
+        // k <= 2^52 is an integer, so this product is exact.
+        return k * f64::from_bits(1);
+    }
     let eh = exp(h);
     if !eh.is_finite() || l == 0.0 {
         return eh;
@@ -5188,6 +5232,11 @@ const TGAMMA_EPS_BIG2: f64 = f64::from_bits(0x3b66aad80c11872c);
 
 const TWO_POW_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
 const TWO_POW_M200: f64 = f64::from_bits(0x3370_0000_0000_0000);
+const TWO_POW_M822: f64 = f64::from_bits(0x0c90_0000_0000_0000);
+const TWO_POW_874: f64 = f64::from_bits(0x7690_0000_0000_0000);
+/// 2^52: adding and subtracting it rounds a value in [0, 2^52) to an integer
+/// (the sum lies in [2^52, 2^53), where the spacing is exactly 1).
+const ROUND_INT_SHIFT: f64 = 4_503_599_627_370_496.0;
 const TWO_POW_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 

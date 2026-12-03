@@ -1,56 +1,50 @@
 //! acosh(x) implementation.
 //!
-//! Piecewise algorithm for x>=1: near 1 uses log1p with sqrt(x-1); moderate
-//! uses log(2x) + correction; large values avoid loss of precision.
+//! acosh(x) = ln(x + sqrt(x^2 - 1)) with x^2 - 1 formed exactly as a
+//! double-double (no cancellation loss near 1), the argument kept as a
+//! double-double (near 1 as 1 + u) and the logarithm taken of it, so the
+//! result is rounded essentially once. For x >= 2^26, acosh(x) = ln(2x) to
+//! well below an ULP.
 
-use super::{fma_internal, ln, log1p, sqrt, two_sum};
+use super::log::{ln_dd, ln_sum_with_sqrt_corr};
+use super::{LN2_HI, LN2_LO, fma_internal, sqrt, two_sum};
 
 #[inline(always)]
 pub fn acosh(x: f64) -> f64 {
-    let ux = x.to_bits();
-    let e = ((ux >> 52) & 0x7ff) as i32;
-
+    if x.is_nan() {
+        return x + x;
+    }
     if x < 1.0 {
         return f64::NAN;
     }
-
-    const NEAR_ONE_CUTOFF: f64 = f64::from_bits(0x3ff1e83e425aee63);
-    if x < NEAR_ONE_CUTOFF {
-        // 1 <= x < ~1.117: log1p with compensated sqrt for best near-1 accuracy.
-        let t = x - 1.0;
-        let z = fma_internal(t, t, 2.0 * t);
-        let s = sqrt(z);
-        let sqrt_corr = if s != 0.0 {
-            fma_internal(-s, s, z) / (2.0 * s)
+    let e = ((x.to_bits() >> 52) & 0x7ff) as i32;
+    let (h, l) = if e >= 0x3ff + 26 {
+        if e == 0x7ff {
+            return x;
+        }
+        let (lh, ll) = ln_dd(x);
+        let (sh, se) = two_sum(lh, LN2_HI);
+        (sh, se + (ll + LN2_LO))
+    } else {
+        let zh = x * x;
+        let zl = fma_internal(x, x, -zh);
+        let (wh, we) = two_sum(zh, -1.0);
+        let wl = we + zl;
+        if wh == 0.0 {
+            return 0.0; // x == 1
+        }
+        // s = sqrt(wh), err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
+        let s = sqrt(wh);
+        let err = fma_internal(-s, s, wh) + wl;
+        if x < 2.0 {
+            // Argument 1 + u with u = (x - 1) + s; x - 1 is exact here.
+            let (uh, ue) = two_sum(x - 1.0, s);
+            let (ah, ae) = two_sum(1.0, uh);
+            ln_sum_with_sqrt_corr(ah, ae + ue, s, err)
         } else {
-            0.0
-        };
-        let (s_hi, s_lo) = two_sum(s, sqrt_corr);
-        let (sum_hi, sum_lo) = two_sum(t, s_hi);
-        let y = log1p(sum_hi);
-        return y + (sum_lo + s_lo) / (1.0 + sum_hi);
-    }
-    if e < 0x3ff + 1 {
-        // 1 <= x < 2: ln(x + sqrt(x^2 - 1)) with compensated sum.
-        let x2 = x * x;
-        let (wh, w_err) = two_sum(x2, -1.0);
-        let wl = fma_internal(x, x, -x2) + w_err;
-        let sh = sqrt(wh);
-        let sl = if sh != 0.0 {
-            let ish = 0.5 / wh;
-            (wl - fma_internal(sh, sh, -wh)) * (sh * ish)
-        } else {
-            0.0
-        };
-        let (th, tl0) = two_sum(x, sh);
-        let tl = tl0 + sl;
-        let (lh, ll) = super::log::ln_dd(th);
-        return lh + (ll + tl / th);
-    }
-    if e < 0x3ff + 26 {
-        // x < 2^26
-        return ln(2.0 * x - 1.0 / (x + sqrt(x * x - 1.0)));
-    }
-
-    ln(x) + core::f64::consts::LN_2
+            let (ah, ae) = two_sum(x, s);
+            ln_sum_with_sqrt_corr(ah, ae, s, err)
+        }
+    };
+    h + l
 }

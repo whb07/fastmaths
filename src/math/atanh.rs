@@ -5,14 +5,13 @@
 //! <= 1 ULP accuracy with good throughput.
 
 use super::atanh_data::{CH, CL};
-use super::{asdouble, copysign, fasttwosum, fma_internal};
-use super::{log::ln, log1p};
+use super::log::ln_of_dd;
+use super::{asdouble, copysign, fasttwosum, fma_internal, two_sum};
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
 const SMALL_BITS: u64 = 0x3fd0_0000_0000_0000; // 0x1p-2
 const ONE_BITS: u64 = 0x3ff0_0000_0000_0000;
 const INF_BITS: u64 = 0x7ff0_0000_0000_0000;
-const LOG1P_BOUND: f64 = 0.5;
 
 const SMALL_C: [f64; 9] = [
     f64::from_bits(0x3fc9_9999_9999_999a),
@@ -156,12 +155,14 @@ pub fn atanh(x: f64) -> f64 {
         return as_atanh_zero(x);
     }
 
-    if ax <= LOG1P_BOUND {
-        let y = 0.5 * (log1p(ax) - log1p(-ax));
-        return copysign(y, x);
-    }
-
-    let ratio = (1.0 + ax) / (1.0 - ax);
-    let y = 0.5 * ln(ratio);
-    copysign(y, x)
+    // 0.25 <= |x| < 1: atanh = ln((1 + |x|) / (1 - |x|)) / 2, with the
+    // numerator, denominator and quotient as double-doubles and the log taken
+    // of the double-double quotient (the previous log1p difference / single
+    // log forms reached 1.3 ULP).
+    let (nh, nl) = two_sum(1.0, ax);
+    let (dh, dl) = two_sum(1.0, -ax);
+    let qh = nh / dh;
+    let ql = (fma_internal(-qh, dh, nh) + nl - qh * dl) / dh;
+    let (lh, ll) = ln_of_dd(qh, ql);
+    copysign(0.5 * (lh + ll), x)
 }

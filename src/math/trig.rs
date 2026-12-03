@@ -1,11 +1,10 @@
 //! Shared trig range reduction and kernels.
 //!
-//! Implements rem_pio2 with fast paths for small/medium inputs and Payne–Hanek
-//! reduction for huge arguments using 2/pi tables. Kernel sin/cos polynomials
-//! (odd/even) are evaluated on |x|≤pi/4; FMA is used where available. The
-//! public medium/large `sin`/`cos`/`sincos` paths route through `rem_pio2`;
-//! `reduce_sincos` and `branred` are kept only as legacy IBM-style reducers /
-//! reference code.
+//! sin/cos/sincos reduce like glibc: the 4-part Cody-Waite `reduce_sincos`
+//! below |x| ~ 1.05e8 and IBM's `branred` above, with fdlibm's `rem_pio2`
+//! (fast paths plus Payne-Hanek via `kernel_rem_pio2`) as the fallback for
+//! non-nearest rounding modes; `tan` uses `rem_pio2`. Kernel sin/cos
+//! polynomials are evaluated on |x| <= pi/4; FMA is used where available.
 
 #![allow(
     clippy::collapsible_if,
@@ -590,21 +589,13 @@ fn taylor_sin(xx: f64, x: f64, dx: f64) -> f64 {
 }
 
 #[inline(always)]
-fn round_ties_even_nonnegative(x: f64) -> i32 {
-    let xf = floor_f64(x);
-    let mut n = xf as i32;
-    let frac = x - xf;
-    if frac > 0.5 || (frac == 0.5 && (n & 1) != 0) {
-        n += 1;
-    }
-    n
-}
-
-#[inline(always)]
 fn sincos_table_index_and_tail(absx: f64) -> (usize, f64) {
-    let k = round_ties_even_nonnegative(absx * 128.0);
-    let center = scalbn_internal(k as f64, -7);
-    (k as usize, absx - center)
+    // glibc's trick: adding 1.5 * 2^45 rounds |x| to a multiple of 1/128
+    // (ties to even, like the previous floor-based version), and the low bits
+    // of the sum are that multiple's table index. Both subtractions are exact.
+    let u = IBM_BIG + absx;
+    let k = (u.to_bits() & 0xffff_ffff) as usize;
+    (k, absx - (u - IBM_BIG))
 }
 
 #[inline(always)]
@@ -796,6 +787,26 @@ unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
     retval
 }
 
+/// Argument reduction for sin/cos/sincos (glibc's choice of reducers): the
+/// 4-part Cody-Waite `reduce_sincos` below |x| ~ 1.05e8, IBM's `branred`
+/// above. Both assume round-to-nearest; in other rounding modes the quadrant
+/// can come out off by one, leaving |a| up to ~3pi/4, which the table-driven
+/// kernels must not see (that once caused index panics), so fall back to
+/// fdlibm's `rem_pio2` there. `k` is the high word of |x|.
+#[inline(always)]
+fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
+    let (n, a, da) = if k < 0x4199_21fb {
+        reduce_sincos(x)
+    } else {
+        branred(x)
+    };
+    if a.abs() <= 0.8 {
+        (n, a, da)
+    } else {
+        rem_pio2(x)
+    }
+}
+
 #[inline(always)]
 fn reduce_sincos(x: f64) -> (i32, f64, f64) {
     let t = x * IBM_HPINV + IBM_TOINT;
@@ -944,7 +955,7 @@ fn sin_generic(x: f64) -> f64 {
         return if x.is_sign_negative() { -v } else { v };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return do_sincos(a, da, n);
     }
     x * 0.0
@@ -966,7 +977,7 @@ unsafe fn sin_fma(x: f64) -> f64 {
         return if x.is_sign_negative() { -v } else { v };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return unsafe { do_sincos_fma(a, da, n) };
     }
     x * 0.0
@@ -999,7 +1010,7 @@ fn cos_generic(x: f64) -> f64 {
         return do_sin(a, da);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return do_sincos(a, da, n + 1);
     }
     x * 0.0
@@ -1022,7 +1033,7 @@ unsafe fn cos_fma(x: f64) -> f64 {
         return unsafe { do_sin_fma(a, da) };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return unsafe { do_sincos_fma(a, da, n + 1) };
     }
     x * 0.0
@@ -1061,7 +1072,7 @@ fn sincos_generic(x: f64) -> (f64, f64) {
         return (sin_v, cos_v);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
     }
     let nan = x * 0.0;
@@ -1091,7 +1102,7 @@ unsafe fn sincos_fma(x: f64) -> (f64, f64) {
         return (sin_v, cos_v);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = rem_pio2(x);
+        let (n, a, da) = reduce_for_sincos(x, k);
         return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
             do_sincos_fma(a, da, n + 1)
         });

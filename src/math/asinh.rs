@@ -1,34 +1,48 @@
 //! asinh(x) implementation.
 //!
-//! Piecewise algorithm: |x| small -> x; medium -> log1p(x + x^2/(1+sqrt(1+x^2)));
-//! large -> log(2x). Designed to avoid cancellation and overflow.
+//! asinh(|x|) = ln(|x| + sqrt(x^2 + 1)) with the argument formed as a
+//! double-double (near 0 as 1 + u with u kept exactly) and the logarithm
+//! taken of that double-double, so the result is rounded essentially once.
+//! For |x| >= 2^26, asinh(|x|) = ln(2|x|) to well below an ULP.
 
-use super::{fma_internal, ln, log1p, sqrt, two_sum};
+use super::log::{ln_dd, ln_sum_with_sqrt_corr};
+use super::{LN2_HI, LN2_LO, fma_internal, sqrt, two_sum};
 
 #[inline(always)]
 pub fn asinh(x: f64) -> f64 {
     let ux = x.to_bits();
     let e = ((ux >> 52) & 0x7ff) as i32;
-    let sign = (ux >> 63) != 0;
-    let mut ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffffu64);
+    let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffffu64);
 
-    if e >= 0x3ff + 26 {
-        // |x| >= 2^26 or inf/nan
-        ax = ln(ax) + core::f64::consts::LN_2;
-    } else if e > 0x3ff {
-        // |x| >= 2
-        ax = ln(2.0 * ax + 1.0 / (sqrt(ax * ax + 1.0) + ax));
+    let (h, l) = if e >= 0x3ff + 26 {
+        // |x| >= 2^26, inf or NaN.
+        if e == 0x7ff {
+            return x + x;
+        }
+        let (lh, ll) = ln_dd(ax);
+        let (sh, se) = two_sum(lh, LN2_HI);
+        (sh, se + (ll + LN2_LO))
     } else if e >= 0x3ff - 26 {
-        // |x| >= 2^-26
-        let z = fma_internal(ax, ax, 0.0);
-        let s = sqrt(z + 1.0);
-        let t = z / (s + 1.0);
-        let (sum_hi, sum_lo) = two_sum(ax, t);
-        ax = log1p(sum_hi) + sum_lo / (1.0 + sum_hi);
+        // 2^-26 <= |x| < 2^26: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
+        // and err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
+        let zh = ax * ax;
+        let zl = fma_internal(ax, ax, -zh);
+        let (wh, we) = two_sum(1.0, zh);
+        let s = sqrt(wh);
+        let err = fma_internal(-s, s, wh) + (we + zl);
+        if ax < 1.0 {
+            // Argument 1 + u with u = |x| + (s - 1); s - 1 is exact.
+            let (uh, ue) = two_sum(ax, s - 1.0);
+            let (ah, ae) = two_sum(1.0, uh);
+            ln_sum_with_sqrt_corr(ah, ae + ue, s, err)
+        } else {
+            let (ah, ae) = two_sum(ax, s);
+            ln_sum_with_sqrt_corr(ah, ae, s, err)
+        }
     } else {
-        // tiny
+        // |x| < 2^-26: asinh(x) = x to within half an ULP.
         return x;
-    }
-
-    if sign { -ax } else { ax }
+    };
+    let y = h + l;
+    if ux >> 63 != 0 { -y } else { y }
 }

@@ -3,7 +3,8 @@
 //! Handles quadrants, signed zeros, and infinities explicitly, then reduces to
 //! atan(y/x) using the atan polynomial core. Matches glibc sign/edge behavior.
 
-use super::{PIO2_HI, atan, fma_internal};
+use super::atan::{AT, ATANHI, ATANLO};
+use super::{PIO2_HI, atan, fma_internal, two_sum};
 
 const PI: f64 = core::f64::consts::PI;
 const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
@@ -126,17 +127,77 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return atan2_unusual(y, x, ey, ex);
     }
 
-    let r = y / x;
-    let r_lo = fma_internal(-r, x, y) / x;
-    let z = atan(r) + r_lo / (1.0 + r * r);
+    // y / x as a double-double, atan of it as a double-double, and the
+    // quadrant shift by pi also in double-double, rounded once at the end.
+    // (Rounding atan(y/x) to a double first and then adding pi reached
+    // 1.26 ULP for x < 0.)
+    let rh = y / x;
+    let rl = fma_internal(-rh, x, y) / x;
+    let (zh, zl) = atan_dd(rh, rl);
     if x.is_sign_positive() {
-        return z;
+        return zh + zl;
     }
-    if y.is_sign_negative() {
-        (z - PI_LO) - PI
+    let (ph, pl) = if y.is_sign_negative() {
+        (-PI, -PI_LO)
     } else {
-        (z + PI_LO) + PI
-    }
+        (PI, PI_LO)
+    };
+    let (sh, se) = two_sum(ph, zh);
+    sh + (se + (pl + zl))
+}
+
+/// atan(rh + rl) as a double-double, for 2^-66 < |rh| < 2^66 with |rl| at
+/// most half an ULP of rh. Same reduction and polynomial as `atan`, but the
+/// reduced argument t = (a - c) / (1 + c a) and the final sum c' + t - t S
+/// are kept in double-double; only the small t * S term is single precision.
+#[inline(always)]
+fn atan_dd(rh: f64, rl: f64) -> (f64, f64) {
+    let neg = rh.is_sign_negative();
+    let (ah, al) = if neg { (-rh, -rl) } else { (rh, rl) };
+    let ix = (ah.to_bits() >> 32) as u32;
+
+    // Reduced argument (th, tl) and interval id (-1: no reduction).
+    let (id, th, tl) = if ix < 0x3fdc_0000 {
+        // |r| < 7/16
+        (-1, ah, al)
+    } else if ix < 0x4003_8000 {
+        // 7/16 <= |r| < 39/16: t = (a - c) / (1 + c a). a - c is exact
+        // (Sterbenz: c/2 <= a <= 2c on each interval).
+        let (id, c) = if ix < 0x3fe6_0000 {
+            (0, 0.5)
+        } else if ix < 0x3ff3_0000 {
+            (1, 1.0)
+        } else {
+            (2, 1.5)
+        };
+        let nh = ah - c;
+        let pc = c * ah;
+        let pc_err = fma_internal(c, ah, -pc);
+        let (dh, de) = two_sum(1.0, pc);
+        let dl = de + pc_err + c * al;
+        let th = nh / dh;
+        let tl = (fma_internal(-th, dh, nh) + al - th * dl) / dh;
+        (id, th, tl)
+    } else {
+        // |r| >= 39/16: t = -1 / a.
+        let q = 1.0 / ah;
+        let ql = (fma_internal(-q, ah, 1.0) - q * al) * q;
+        (3, -q, -ql)
+    };
+
+    let z = th * th;
+    let w = z * z;
+    let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
+    let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
+    // atan(t) = t - t * S with |S| < 0.07.
+    let tail = tl - th * (s1 + s2);
+    let (h, l) = if id < 0 {
+        two_sum(th, tail)
+    } else {
+        let (sh, se) = two_sum(ATANHI[id as usize], th);
+        (sh, se + (ATANLO[id as usize] + tail))
+    };
+    if neg { (-h, -l) } else { (h, l) }
 }
 
 /// atan2 for far-apart exponents or tiny y, avoiding intermediate overflow
@@ -159,14 +220,28 @@ fn atan2_unusual(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
         return if y.is_sign_negative() { -PI } else { PI };
     }
 
-    let (r, r_lo) = div_hi_lo_careful(y, x);
-    let z = atan_with_correction_careful(r, r_lo);
-    if x.is_sign_positive() {
-        return z;
+    if ex - ey > 64 {
+        // x > 0 here, and |y/x| < 2^-62: atan2 = atan(y/x) ~ y/x.
+        let (r, r_lo) = div_hi_lo_careful(y, x);
+        return atan_with_correction_careful(r, r_lo);
     }
-    if y.is_sign_negative() {
-        (z - PI_LO) - PI
-    } else {
-        (z + PI_LO) + PI
+    // Exponents within 64 but |y| < 2^-900: atan2 is invariant under scaling
+    // both operands, so scale by 2^600 (exactly, on the bits, so nothing can
+    // overflow even if speculated) into the common path's range. The scaled
+    // |y| >= 2^-474, so this branch is not reached again.
+    atan2(scale_up_600(y), scale_up_600(x))
+}
+
+/// `v * 2^600` for |v| < 2^400, computed exactly on the bits.
+#[inline(always)]
+fn scale_up_600(v: f64) -> f64 {
+    let bits = v.to_bits();
+    if bits & 0x7ff0_0000_0000_0000 == 0 {
+        if bits << 1 == 0 {
+            return v;
+        }
+        // Subnormal: normalize (times 2^54), then the remaining 2^546.
+        return f64::from_bits(super::subnormal_times_2p54_bits(bits) + (546u64 << 52));
     }
+    f64::from_bits(bits + (600u64 << 52))
 }
