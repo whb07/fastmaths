@@ -3,7 +3,7 @@
 //! Computes IEEE remainder and low bits of the quotient. Uses exponent alignment
 //! and subtractive reduction with correct tie handling, mirroring glibc behavior.
 
-use super::{f64_from_bits, fma_internal, fmod, rint};
+use super::{f64_from_bits, fmod};
 
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
@@ -76,61 +76,186 @@ fn quotient_mod8(ax_bits: u64, ay_bits: u64) -> i32 {
     (q as u8 & 0x7) as i32
 }
 
+/// Largest exponent gap `ex - ey` handled by [`remquo_small_gap`]; matches the
+/// range of the previous `|x / y| < 2^52` fast path.
+const FAST_MAX_GAP: i32 = 52;
+
+/// Gaps up to this use shift-and-subtract instead of a hardware divide.
+const BITWISE_MAX_GAP: u32 = 4;
+/// Largest shift for which `r << d` fits in a u64, given `r < 2^53`.
+const U64_MAX_SHIFT: u32 = 11;
+
+/// Returns `((r << d) / m, (r << d) % m)` for `r < m < 2^53` and
+/// `1 <= d <= 52`. The quotient is `< 2^d`, so it fits in a u64.
+#[inline(always)]
+fn div_shifted(r: u64, d: u32, m: u64) -> (u64, u64) {
+    if d <= BITWISE_MAX_GAP {
+        let mut q = 0u64;
+        let mut r = r;
+        for _ in 0..d {
+            r <<= 1;
+            let t = (r >= m) as u64;
+            r -= m & t.wrapping_neg();
+            q = (q << 1) | t;
+        }
+        (q, r)
+    } else if d <= U64_MAX_SHIFT {
+        let n = r << d;
+        (n / m, n % m)
+    } else {
+        div_shifted_wide(r, d, m)
+    }
+}
+
+/// [`div_shifted`] for `d > 11` as one 128/64 `div`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
+    let n = (r as u128) << d;
+    let (q, rem): (u64, u64);
+    // SAFETY: the high word of r << d is <= r < m, so the quotient fits in
+    // 64 bits and the `div` cannot fault (#DE); m != 0.
+    unsafe {
+        core::arch::asm!(
+            "div {m}",
+            m = in(reg) m,
+            inout("rax") n as u64 => q,
+            inout("rdx") (n >> 64) as u64 => rem,
+            options(pure, nomem, nostack),
+        );
+    }
+    (q, rem)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
+    div_shifted_chunked(r, d, m)
+}
+
+/// Portable [`div_shifted`]: bring down up to 11 bits per u64 divide.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+#[inline(always)]
+fn div_shifted_chunked(mut r: u64, mut d: u32, m: u64) -> (u64, u64) {
+    let mut q = 0u64;
+    while d > 0 {
+        let k = d.min(U64_MAX_SHIFT);
+        let n = r << k;
+        q = (q << k) | (n / m);
+        r = n % m;
+        d -= k;
+    }
+    (q, r)
+}
+
+/// Exact remquo for normal `|x| >= |y|/2` with exponent gap `d` in
+/// `0..=FAST_MAX_GAP`, by long division of the 53-bit significands.
+///
+/// `sx` is the sign bit of x and `qs` the sign bit of the quotient.
+#[inline(always)]
+fn remquo_small_gap(ax: u64, ay: u64, d: u32, sx: u64, qs: u64) -> (f64, i32) {
+    const IMPLICIT_BIT: u64 = 1u64 << 52;
+    const MANT_MASK: u64 = IMPLICIT_BIT - 1;
+    let mx = (ax & MANT_MASK) | IMPLICIT_BIT;
+    let my = (ay & MANT_MASK) | IMPLICIT_BIT;
+
+    // mx, my in [2^52, 2^53): the leading quotient digit is 0 or 1.
+    let mut q = (mx >= my) as u64;
+    let mut r = if q != 0 { mx - my } else { mx };
+    // Bring down the remaining d bits of the dividend. The full quotient is
+    // < 2^(d+1) <= 2^53, so q never overflows.
+    if d > 0 {
+        let (qd, rd) = div_shifted(r, d, my);
+        q = (q << d) | qd;
+        r = rd;
+    }
+
+    // Round the quotient to nearest, ties to even.
+    let twice_r = r << 1;
+    let round_up = twice_r > my || (twice_r == my && (q & 1) != 0);
+    let (m, neg) = if round_up {
+        q += 1;
+        (my - r, SIGN_MASK)
+    } else {
+        (r, 0)
+    };
+
+    let mut quo = (q & 7) as i32;
+    if qs != 0 {
+        quo = -quo;
+    }
+    if m == 0 {
+        return (f64_from_bits(sx), quo);
+    }
+
+    // Remainder magnitude is m * 2^(eyf - 1075) with m < 2^52: normalize m,
+    // falling back to a subnormal encoding when the exponent runs out.
+    let ey = ((ay >> 52) - 1) as u32;
+    let ilog = 63 - m.leading_zeros();
+    let shift = ey.min(52 - ilog);
+    let bits = (m << shift) + (((ey - shift) as u64) << 52);
+    (f64_from_bits(bits | (sx ^ neg)), quo)
+}
+
 #[inline(always)]
 pub fn remquo(x: f64, y: f64) -> (f64, i32) {
-    let mut hx = x.to_bits();
+    let hx = x.to_bits();
     let hy = y.to_bits();
     let sx = hx & SIGN_MASK;
     let qs = sx ^ (hy & SIGN_MASK);
-    let mut ax = hx & 0x7fff_ffff_ffff_ffffu64;
+    let ax = hx & 0x7fff_ffff_ffff_ffffu64;
     let ay = hy & 0x7fff_ffff_ffff_ffffu64;
-    let ax0 = ax;
-    let ay0 = ay;
 
     if ay == 0 || ax >= EXP_MASK || ay > EXP_MASK {
         return (f64::NAN, 0);
     }
 
-    if ax != 0 && ay != 0 {
-        let sign_y = if (hy & SIGN_MASK) != 0 { -1i64 } else { 1i64 };
-        let ay_f = f64_from_bits(ay);
-        let t = x / y;
-        if t.is_finite() && t.abs() < 4_503_599_627_370_496.0 {
-            let n = rint(t);
-            let mut n_i = n as i64;
-            let mut r = fma_internal(-n, y, x);
-            let ayh = 0.5 * ay_f;
-            if r > ayh {
-                r -= (sign_y as f64) * y;
-                n_i += sign_y;
-            } else if r < -ayh {
-                r += (sign_y as f64) * y;
-                n_i -= sign_y;
+    // Fast path for normal y. Everything here is exact (integer arithmetic or
+    // Sterbenz subtraction), so unlike a `x / y` + `rint` + `fma` approach it
+    // raises no spurious INEXACT/OVERFLOW/UNDERFLOW, matching glibc.
+    let eyf = (ay >> 52) as i32;
+    if eyf != 0 {
+        let d = (ax >> 52) as i32 - eyf;
+        if d < -1 {
+            // |x| < 2^(ex-1022) <= 2^(ey-1024) <= |y|/2: remainder is x itself.
+            return (x, 0);
+        }
+        if d == -1 {
+            // |y|/4 <= |x| < |y|: quotient is 0 or 1. x + x cannot overflow
+            // (|x| < 2^1023), and |x| - |y| is exact by Sterbenz.
+            let xa = f64_from_bits(ax);
+            let ya = f64_from_bits(ay);
+            if xa + xa > ya {
+                let r = f64_from_bits((xa - ya).to_bits() ^ sx);
+                return (r, if qs != 0 { -1 } else { 1 });
             }
-            if r == ayh || r == -ayh {
-                let want_odd = (quotient_mod8(ax0, ay0) & 1) != 0;
-                let is_odd = (n_i.abs() & 1) != 0;
-                if want_odd != is_odd {
-                    let delta = if r > 0.0 { sign_y } else { -sign_y };
-                    r -= (delta as f64) * y;
-                    n_i += delta;
-                }
-            }
-            let mut q = (n_i.abs() & 0x7) as i32;
-            if n_i < 0 {
-                q = -q;
-            }
-            if r == 0.0 {
-                r = if sx != 0 { -0.0 } else { 0.0 };
-            }
-            return (r, q);
+            return (x, 0);
+        }
+        if d <= FAST_MAX_GAP {
+            return remquo_small_gap(ax, ay, d as u32, sx, qs);
         }
     }
 
+    remquo_via_fmod(x, y)
+}
+
+/// General exact remquo (glibc's algorithm): reduce with `fmod(x, 8y)`, then
+/// finish with exact subtractions. Used for subnormal y and exponent gaps
+/// above [`FAST_MAX_GAP`]. Expects finite x and finite nonzero y.
+#[cold]
+#[inline(never)]
+fn remquo_via_fmod(x: f64, y: f64) -> (f64, i32) {
+    let hy = y.to_bits();
+    let sx = x.to_bits() & SIGN_MASK;
+    let qs = sx ^ (hy & SIGN_MASK);
+    let ax0 = x.to_bits() & 0x7fff_ffff_ffff_ffffu64;
+    let ay = hy & 0x7fff_ffff_ffff_ffffu64;
+    let ay0 = ay;
+    let mut ax = ax0;
+
     if ay <= 0x7fbf_ffff_ffff_ffffu64 {
         let r = fmod(x, 8.0 * y);
-        hx = r.to_bits();
-        ax = hx & 0x7fff_ffff_ffff_ffffu64;
+        ax = r.to_bits() & 0x7fff_ffff_ffff_ffffu64;
     }
 
     if ax == ay {
@@ -175,4 +300,130 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
         xr = -xr;
     }
     (xr, quo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Random finite x and normal y with exponent gap in -3..=60, so the fast
+    /// path, its boundaries and the fmod fallback are all exercised.
+    fn gap_pair(state: &mut u64) -> (f64, f64) {
+        let ey = 1 + xorshift(state) % 2045;
+        let gap = (xorshift(state) % 64) as i64 - 3;
+        let ex = (ey as i64 + gap).clamp(0, 2046) as u64;
+        let mant = |v: u64| v & ((1u64 << 52) - 1);
+        let x = f64::from_bits(mant(xorshift(state)) | (ex << 52) | (xorshift(state) & SIGN_MASK));
+        let y = f64::from_bits(mant(xorshift(state)) | (ey << 52) | (xorshift(state) & SIGN_MASK));
+        (x, y)
+    }
+
+    #[test]
+    fn remquo_fast_path_matches_fmod_path() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..200_000 {
+            let (x, y) = gap_pair(&mut state);
+            let (r, q) = remquo(x, y);
+            let (r_ref, q_ref) = remquo_via_fmod(x, y);
+            assert_eq!(
+                (r.to_bits(), q),
+                (r_ref.to_bits(), q_ref),
+                "remquo({x:e}, {y:e}): fast ({r:e}, {q}) vs fmod path ({r_ref:e}, {q_ref})"
+            );
+        }
+    }
+
+    #[test]
+    fn remquo_ties_round_to_even_quotient() {
+        // x = (k + 0.5) * y: remainder is +-y/2, quotient rounds to even k.
+        for k in 0..64u32 {
+            let y = 3.0;
+            let x = (k as f64 + 0.5) * y;
+            let even = if k % 2 == 0 { k } else { k + 1 };
+            let (r, q) = remquo(x, y);
+            assert_eq!(r, x - even as f64 * y, "remquo({x}, {y})");
+            assert_eq!(q, (even & 7) as i32, "remquo({x}, {y}) quotient");
+            let (rn, qn) = remquo(-x, y);
+            assert_eq!(rn, -r, "remquo({}, {y})", -x);
+            assert_eq!(qn, -((even & 7) as i32), "remquo({}, {y}) quotient", -x);
+        }
+    }
+
+    #[test]
+    fn remquo_huge_and_tiny_ratio_values() {
+        assert_eq!(remquo(f64::MAX, f64::MIN_POSITIVE), (0.0, 0));
+        let (r, q) = remquo(-f64::MAX, f64::MIN_POSITIVE);
+        assert_eq!((r.to_bits(), q), ((-0.0f64).to_bits(), 0));
+        assert_eq!(remquo(1e-300, 1e300), (1e-300, 0));
+        assert_eq!(remquo(-1e-300, 1e300).0.to_bits(), (-1e-300f64).to_bits());
+        assert_eq!(remquo(5.3, 2.1).1, 3);
+        assert_eq!(remquo(1e6, 3.0), (1.0, 5));
+        assert_eq!(remquo(7.0, 2.0), (-1.0, 4));
+        assert_eq!(remquo(-7.0, 2.0), (1.0, -4));
+        assert_eq!(remquo(7.0, -2.0), (-1.0, -4));
+        // |x| just above |y|/2 (gap -1) and exactly |y|/2 (tie -> quotient 0).
+        assert_eq!(remquo(1.5, 2.0), (-0.5, 1));
+        assert_eq!(remquo(1.0, 2.0), (1.0, 0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn div_shifted_matches_chunked_division() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for d in 1..=FAST_MAX_GAP as u32 {
+            for _ in 0..2_000 {
+                let m = (xorshift(&mut state) & ((1u64 << 52) - 1)) | (1u64 << 52);
+                let r = xorshift(&mut state) % m;
+                assert_eq!(
+                    div_shifted(r, d, m),
+                    div_shifted_chunked(r, d, m),
+                    "r={r} d={d} m={m}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn remquo_raises_no_ieee_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        let tiny = f64::MIN_POSITIVE;
+        let sub = f64::from_bits(1);
+        let fixed = [
+            (5.3, 2.1),
+            (7.0, 2.0),
+            (1e6, 3.0),
+            (1.5, 2.0),
+            (f64::MAX, tiny),
+            (-f64::MAX, tiny),
+            (f64::MAX, -tiny),
+            (1e300, 1e-300),
+            (1e-300, 1e300),
+            (f64::MAX, 3.0),
+            (f64::MAX, f64::MAX),
+            (1.0, sub),
+            (3.0 * sub, 2.0 * sub),
+            (sub, tiny),
+            (0.0, 1.0),
+            (-0.0, tiny),
+        ];
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let random = core::iter::repeat_with(move || gap_pair(&mut state)).take(10_000);
+        for (x, y) in fixed.into_iter().chain(random) {
+            let ((r, q), raised) = with_ieee_flags(|| remquo(black_box(x), black_box(y)));
+            assert_eq!(
+                raised, 0,
+                "remquo({x:e}, {y:e}) = ({r:e}, {q}) raised MXCSR flags {raised:#08b}"
+            );
+        }
+    }
 }
