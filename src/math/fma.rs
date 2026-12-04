@@ -62,7 +62,8 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
             // when a negative product underflows to -0.)
             return x * y;
         }
-        return z;
+        // z is inf (the result) or NaN (returned quieted).
+        return z + z;
     }
 
     // r = x * y (exact, 128 bits).

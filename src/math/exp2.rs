@@ -62,7 +62,7 @@ fn exp2_generic(x: f64) -> f64 {
             return 1.0 + x;
         }
         if x.is_nan() {
-            return f64::NAN;
+            return x + x;
         }
         if x.is_infinite() {
             return if x.is_sign_positive() {
@@ -117,7 +117,7 @@ unsafe fn exp2_fma(x: f64) -> f64 {
             return 1.0 + x;
         }
         if x.is_nan() {
-            return f64::NAN;
+            return x + x;
         }
         if x.is_infinite() {
             return if x.is_sign_positive() {

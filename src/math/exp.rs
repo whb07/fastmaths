@@ -354,7 +354,7 @@ fn exp_generic<const CHECK_TINY: bool>(x: f64) -> f64 {
             return 1.0 + x;
         }
         if is_nan_bits(ux) {
-            return x;
+            return x + x;
         }
         if is_inf_bits(ux) {
             return if x.is_sign_negative() {
@@ -466,7 +466,7 @@ unsafe fn exp_fma<const CHECK_TINY: bool>(x: f64) -> f64 {
             return 1.0 + x;
         }
         if is_nan_bits(ux) {
-            return x;
+            return x + x;
         }
         if is_inf_bits(ux) {
             return if x.is_sign_negative() {

@@ -125,9 +125,24 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, fasttwosum, mla, mul_err, residual,
-    roundeven_finite, two_sum,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, domain_nan, domain_nan2, fasttwosum,
+    mla, mul_err, residual, roundeven_finite, two_sum,
 };
+
+// For tests: the rounding-mode reader and the bit-level nearbyint, which
+// x86 builds reach only without SSE4.1.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use arch::{Rounding, rounding_mode};
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use rounding::nearbyint_bits;
 
 // ========= bit helpers =========
 

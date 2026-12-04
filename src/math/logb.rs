@@ -15,7 +15,7 @@ pub fn logb(x: f64) -> f64 {
     }
     if (ux & EXP_MASK) == EXP_MASK {
         return if (ux & MANT_MASK) != 0 {
-            f64::NAN
+            x + x
         } else {
             f64::INFINITY
         };

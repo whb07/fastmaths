@@ -4,23 +4,29 @@
 extern crate std;
 
 mod math;
+#[cfg(test)]
+mod worst_cases;
 
 pub use self::math::*;
 
 #[cfg(test)]
 mod tests {
     use crate as fastmaths;
+    #[cfg(not(target_family = "wasm"))]
     use libloading::Library;
     #[cfg(feature = "mpfr")]
     use rug::{Float, ops::Pow};
+    #[cfg(not(target_family = "wasm"))]
+    use std::eprintln;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
+    use std::format;
+    #[cfg(not(target_family = "wasm"))]
     use std::path::Path;
     use std::string::String;
-    #[cfg(not(feature = "mpfr"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     use std::sync::OnceLock;
     use std::vec;
     use std::vec::Vec;
-    use std::{eprintln, format};
 
     const MAX_ULP_TOL: f64 = 1.0;
     // With MPFR this bounds the true error (see true_ulp_error). Without it
@@ -46,12 +52,17 @@ mod tests {
     const MPFR_TRIG_LIMIT: f64 = 1.0e6;
     const ROUNDTRIP_EXP_MIN_ABS: f64 = 0.5;
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     unsafe extern "C" {
         fn fegetround() -> i32;
         fn fesetround(round: i32) -> i32;
     }
 
+    // glibc's <fenv.h> values: the MXCSR/x87 rounding-control bits on x86_64,
+    // FPCR's RMode bits on aarch64.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     const FE_TONEAREST: i32 = 0x0000;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -60,11 +71,25 @@ mod tests {
     const FE_UPWARD: i32 = 0x0800;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     const FE_TOWARDZERO: i32 = 0x0c00;
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    const FE_TONEAREST: i32 = 0x0000;
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    const FE_UPWARD: i32 = 0x40_0000;
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    const FE_DOWNWARD: i32 = 0x80_0000;
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    const FE_TOWARDZERO: i32 = 0xc0_0000;
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     struct RoundingModeGuard(i32);
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     impl Drop for RoundingModeGuard {
         fn drop(&mut self) {
             unsafe {
@@ -73,13 +98,18 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn with_rounding_mode<T>(mode: i32, f: impl FnOnce() -> T) -> T {
         unsafe {
             let old = fegetround();
             assert_eq!(fesetround(mode), 0, "failed to set rounding mode {mode:#x}");
             let _guard = RoundingModeGuard(old);
-            let out = f();
+            // black_box: LLVM assumes the default rounding mode and could
+            // otherwise compute f's (pure) result after the mode is restored.
+            let out = core::hint::black_box(f());
             assert_eq!(fegetround(), mode, "rounding mode changed during test");
             out
         }
@@ -346,7 +376,7 @@ mod tests {
             if x < i64::MIN as f64 {
                 return i64::MIN;
             }
-            return x as i64;
+            x as i64
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
         {
@@ -2295,6 +2325,7 @@ mod tests {
         ]
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn glibc_libm_path() -> Option<String> {
         if std::env::var("FASTMATHS_GLIBC_TEST").is_err() {
             return None;
@@ -2308,6 +2339,7 @@ mod tests {
         Some(path)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn glibc_libm_path_dist() -> Option<String> {
         if std::env::var("FASTMATHS_GLIBC_DIST").is_err() {
             return None;
@@ -2321,7 +2353,7 @@ mod tests {
         Some(path)
     }
 
-    #[cfg(not(feature = "mpfr"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     fn glibc_lib_any() -> Option<&'static Library> {
         static LIB: OnceLock<Option<Library>> = OnceLock::new();
         LIB.get_or_init(|| {
@@ -2347,7 +2379,7 @@ mod tests {
         .as_ref()
     }
 
-    #[cfg(not(feature = "mpfr"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     fn glibc_sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
         let lib = glibc_lib_any()?;
         unsafe {
@@ -2357,7 +2389,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "mpfr"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     fn glibc_sym_f64_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
         let lib = glibc_lib_any()?;
         unsafe {
@@ -2367,7 +2399,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "mpfr"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     fn glibc_sym_i64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
         let lib = glibc_lib_any()?;
         unsafe {
@@ -2377,6 +2409,49 @@ mod tests {
         }
     }
 
+    // On wasm the system libm is wasi-libc's (musl), linked in directly. Rust
+    // std's own asinh/acosh/atanh are too inaccurate near the domain edges to
+    // be references.
+    #[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
+    mod wasi_libm {
+        unsafe extern "C" {
+            pub fn rint(x: f64) -> f64;
+            pub fn nearbyint(x: f64) -> f64;
+            pub fn tanh(x: f64) -> f64;
+            pub fn asinh(x: f64) -> f64;
+            pub fn acosh(x: f64) -> f64;
+            pub fn atanh(x: f64) -> f64;
+            pub fn remainder(x: f64, y: f64) -> f64;
+        }
+    }
+
+    #[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
+    fn glibc_sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
+        use wasi_libm::*;
+        match name {
+            b"rint" => Some(rint),
+            b"nearbyint" => Some(nearbyint),
+            b"tanh" => Some(tanh),
+            b"asinh" => Some(asinh),
+            b"acosh" => Some(acosh),
+            b"atanh" => Some(atanh),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
+    fn glibc_sym_f64_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
+        (name == b"remainder").then_some(wasi_libm::remainder as _)
+    }
+
+    // musl's lrint family returns other out-of-range values than glibc's
+    // (which fastmaths follows): the std-based references encode glibc's.
+    #[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
+    fn glibc_sym_i64(_: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
+        None
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn assert_ulp_eq_glibc(actual: f64, expected: f64, max_ulps: f64, context: &str) {
         if actual == 0.0 && expected == 0.0 {
             assert_eq!(
@@ -2389,6 +2464,7 @@ mod tests {
         assert_ulp_eq(actual, expected, max_ulps, context);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rand_u64(state: &mut u64) -> u64 {
         const A: u64 = 6364136223846793005;
         const C: u64 = 1442695040888963407;
@@ -2396,15 +2472,18 @@ mod tests {
         *state
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rand_f64_unit(state: &mut u64) -> f64 {
         let bits = rand_u64(state) >> 11;
         (bits as f64) / ((1u64 << 53) as f64)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rand_range(state: &mut u64, min: f64, max: f64) -> f64 {
         min + (max - min) * rand_f64_unit(state)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn rand_f64_pos(state: &mut u64) -> f64 {
         let exp = (rand_u64(state) % 0x7fe) + 1;
         let mant = rand_u64(state) & 0x000f_ffff_ffff_ffff;
@@ -3037,7 +3116,10 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn trig_rounding_mode_regressions_match_report() {
         with_rounding_mode(FE_UPWARD, || {
@@ -3073,6 +3155,1086 @@ mod tests {
         unsafe {
             assert_eq!(fegetround(), FE_TONEAREST, "rounding mode was not restored");
         }
+    }
+
+    /// Every function in the three directed rounding modes against MPFR, over
+    /// its whole domain (log-uniform where it spans many binades). The bound
+    /// is the true error in ULP: below 1 for most functions; above it where
+    /// the result is not computed with extra precision and the directed final
+    /// rounding adds a full ULP (glibc's errors in these modes are listed for
+    /// comparison; sin/cos/tan/tgamma there compute in round-to-nearest).
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn directed_rounding_all_functions_against_mpfr() {
+        use core::hint::black_box;
+        // (lo, hi, log-uniform, both signs)
+        type Dist = (f64, f64, bool, bool);
+        type Unary = (&'static str, fn(f64) -> f64, fn(f64) -> f64, Dist, f64);
+        const N: usize = 1500;
+        let unary: [Unary; 32] = [
+            // name, f, MPFR reference, inputs, bound (// glibc's max error in
+            // these modes, where above 1). Unmarked bounds of 1.0 hold.
+            (
+                "exp",
+                fastmaths::exp,
+                mpfr_exp_f64,
+                (-745.0, 709.7, false, false),
+                1.15,
+            ), // glibc 1.18
+            (
+                "exp2",
+                fastmaths::exp2,
+                mpfr_exp2_f64,
+                (-1074.0, 1023.9, false, false),
+                1.2,
+            ), // glibc 1.21
+            (
+                "exp10",
+                fastmaths::exp10,
+                mpfr_exp10_f64,
+                (-323.0, 308.2, false, false),
+                1.15,
+            ), // glibc 1.13
+            (
+                "expm1",
+                fastmaths::expm1,
+                mpfr_expm1_f64,
+                (1e-20, 709.0, true, true),
+                1.0,
+            ),
+            (
+                "expm1",
+                fastmaths::expm1,
+                mpfr_expm1_f64,
+                (-50.0, 2.0, false, false),
+                1.0,
+            ),
+            (
+                "ln",
+                fastmaths::ln,
+                mpfr_ln_f64,
+                (1e-307, 1e308, true, false),
+                1.001,
+            ), // glibc 1.00
+            (
+                "log2",
+                fastmaths::log2,
+                mpfr_log2_f64,
+                (1e-307, 1e308, true, false),
+                1.0,
+            ),
+            (
+                "log10",
+                fastmaths::log10,
+                mpfr_log10_f64,
+                (1e-307, 1e308, true, false),
+                1.01,
+            ), // glibc 2.38
+            (
+                "log1p",
+                fastmaths::log1p,
+                mpfr_log1p_f64,
+                (1e-20, 1e300, true, false),
+                1.2,
+            ), // glibc 1.16
+            (
+                "log1p",
+                fastmaths::log1p,
+                mpfr_log1p_f64,
+                (-0.999, 0.0, false, false),
+                1.2,
+            ), // glibc 1.16
+            (
+                "sin",
+                fastmaths::sin,
+                mpfr_sin_f64,
+                (1e-10, 1e6, true, true),
+                1.03,
+            ), // glibc 0.51
+            (
+                "cos",
+                fastmaths::cos,
+                mpfr_cos_f64,
+                (1e-10, 1e6, true, true),
+                1.01,
+            ), // glibc 0.51
+            (
+                "tan",
+                fastmaths::tan,
+                mpfr_tan_f64,
+                (1e-10, 1e6, true, true),
+                1.01,
+            ), // glibc 0.54
+            (
+                "asin",
+                fastmaths::asin,
+                mpfr_asin_f64,
+                (-1.0, 1.0, false, false),
+                1.0,
+            ),
+            (
+                "acos",
+                fastmaths::acos,
+                mpfr_acos_f64,
+                (-1.0, 1.0, false, false),
+                1.0,
+            ),
+            (
+                "atan",
+                fastmaths::atan,
+                mpfr_atan_f64,
+                (1e-20, 1e20, true, true),
+                1.0,
+            ),
+            (
+                "sinh",
+                fastmaths::sinh,
+                mpfr_sinh_f64,
+                (1e-10, 709.0, true, true),
+                1.12,
+            ), // glibc 2.70
+            (
+                "cosh",
+                fastmaths::cosh,
+                mpfr_cosh_f64,
+                (1e-10, 709.0, true, true),
+                1.11,
+            ), // glibc 2.11
+            (
+                "tanh",
+                fastmaths::tanh,
+                mpfr_tanh_f64,
+                (1e-20, 20.0, true, true),
+                1.0,
+            ),
+            (
+                "asinh",
+                fastmaths::asinh,
+                mpfr_asinh_f64,
+                (1e-20, 1e300, true, true),
+                1.0,
+            ),
+            (
+                "acosh",
+                fastmaths::acosh,
+                mpfr_acosh_f64,
+                (1.0, 1e300, true, false),
+                1.0,
+            ),
+            (
+                "atanh",
+                fastmaths::atanh,
+                mpfr_atanh_f64,
+                (-1.0, 1.0, false, false),
+                1.01,
+            ), // glibc 2.75
+            (
+                "erf",
+                fastmaths::erf,
+                mpfr_erf_f64,
+                (1e-20, 6.0, true, true),
+                1.0,
+            ),
+            (
+                "erfc",
+                fastmaths::erfc,
+                mpfr_erfc_f64,
+                (-6.0, 27.0, false, false),
+                1.0,
+            ),
+            (
+                "cbrt",
+                fastmaths::cbrt,
+                mpfr_cbrt_f64,
+                (1e-300, 1e300, true, true),
+                1.0,
+            ),
+            (
+                "sqrt",
+                fastmaths::sqrt,
+                mpfr_sqrt_f64,
+                (1e-300, 1e300, true, false),
+                1.0,
+            ),
+            (
+                "lgamma",
+                fastmaths::lgamma,
+                mpfr_lgamma_f64,
+                (-50.0, 100.0, false, false),
+                1.0,
+            ),
+            (
+                "tgamma",
+                fastmaths::tgamma,
+                mpfr_tgamma_f64,
+                (-50.0, 171.0, false, false),
+                1.15,
+            ), // glibc 4.53
+            (
+                "atan2",
+                |x| fastmaths::atan2(x, 0.75),
+                |x| mpfr_atan2_f64(x, 0.75),
+                (1e-20, 1e20, true, true),
+                1.0,
+            ),
+            (
+                "hypot",
+                |x| fastmaths::hypot(x, 3.5),
+                |x| mpfr_hypot_f64(x, 3.5),
+                (1e-20, 1e20, true, true),
+                1.03,
+            ), // glibc 1.00
+            (
+                "pow",
+                |y| fastmaths::pow(2.75, y),
+                |y| mpfr_pow_f64(2.75, y),
+                (-600.0, 600.0, false, false),
+                1.17,
+            ), // glibc 1.21
+            (
+                "pow",
+                |x| fastmaths::pow(x, -3.3),
+                |x| mpfr_pow_f64(x, -3.3),
+                (1e-80, 1e80, true, false),
+                1.17,
+            ), // glibc 1.21
+        ];
+        let mut state = 0x5eed_d1ec_7ed0_0001u64;
+        let mut draw = |(lo, hi, log, signed): Dist| {
+            let u = rand_f64_unit(&mut state);
+            let v = if log {
+                (lo.ln() + u * (hi.ln() - lo.ln())).exp()
+            } else {
+                lo + u * (hi - lo)
+            };
+            if signed && rand_f64_unit(&mut state) < 0.5 {
+                -v
+            } else {
+                v
+            }
+        };
+        let mut report = Vec::new();
+        let mut failed = false;
+        for (name, f, mp, dist, bound) in unary {
+            let mut max = 0f64;
+            let mut at = (0.0, 0);
+            for _ in 0..N {
+                let x = draw(dist);
+                let want = mp(x);
+                if !want.is_finite() {
+                    continue;
+                }
+                for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                    let got = with_rounding_mode(mode, || f(black_box(x)));
+                    let err = true_ulp_error(got, want).unwrap_or_else(|| ulp_error(got, want));
+                    if err > max {
+                        max = err;
+                        at = (x, mode);
+                    }
+                }
+            }
+            let bad = max > bound;
+            failed |= bad;
+            report.push(format!(
+                "{}{name:7} max {max:.4} ULP (bound {bound}) at {:e} mode {:#x}",
+                if bad { "FAIL " } else { "     " },
+                at.0,
+                at.1
+            ));
+        }
+        assert!(!failed, "directed rounding errors:\n{}", report.join("\n"));
+    }
+
+    /// Functions whose result depends on the rounding mode by definition, or
+    /// must not: rint, nearbyint, lrint and llrint round in the current
+    /// direction (nearbyint without raising INEXACT); sqrt and fma are
+    /// correctly rounded in it (compared with the hardware's); exact
+    /// operations give the same bits in every mode.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn rounding_mode_semantics() {
+        use core::hint::black_box;
+        let mut xs = vec![
+            0.5,
+            1.5,
+            2.5,
+            -0.5,
+            -1.5,
+            -2.5,
+            0.3,
+            -0.3,
+            1.2,
+            -1.2,
+            3.7,
+            -3.7,
+            1e-300,
+            -1e-300,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            2.0f64.powi(52),
+            1e300,
+            0.0,
+            -0.0,
+        ];
+        let mut state = 0x0bad_5eed_0000_0001u64;
+        for _ in 0..2000 {
+            xs.push(rand_range(&mut state, -1e6, 1e6));
+            xs.push(rand_range(&mut state, -4.0, 4.0));
+        }
+        // round half to even: the reference for round-to-nearest.
+        let roundeven = |x: f64| {
+            let r = x.round();
+            if (r - x).abs() == 0.5 {
+                2.0 * (x / 2.0).round()
+            } else {
+                r
+            }
+        };
+        type ModeRef = (i32, fn(f64) -> f64);
+        let modes: [ModeRef; 4] = [
+            (FE_TONEAREST, roundeven),
+            (FE_DOWNWARD, f64::floor),
+            (FE_UPWARD, f64::ceil),
+            (FE_TOWARDZERO, f64::trunc),
+        ];
+        for (mode, want) in modes {
+            for &x in &xs {
+                let w = want(x);
+                let (r, n, l, ll) = with_rounding_mode(mode, || {
+                    (
+                        fastmaths::rint(black_box(x)),
+                        fastmaths::nearbyint(black_box(x)),
+                        fastmaths::lrint(black_box(x)),
+                        fastmaths::llrint(black_box(x)),
+                    )
+                });
+                assert_eq!(r.to_bits(), w.to_bits(), "rint({x:e}) in mode {mode:#x}");
+                assert_eq!(
+                    n.to_bits(),
+                    w.to_bits(),
+                    "nearbyint({x:e}) in mode {mode:#x}"
+                );
+                // (Out of range the result is unspecified: glibc's is checked
+                // elsewhere.)
+                if w.abs() < 9.2e18 {
+                    assert_eq!(l, w as i64, "lrint({x:e}) in mode {mode:#x}");
+                    assert_eq!(ll, w as i64, "llrint({x:e}) in mode {mode:#x}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let (_, flags) = with_rounding_mode(mode, || {
+                        crate::math::test_fenv::with_ieee_flags(|| {
+                            fastmaths::nearbyint(black_box(x))
+                        })
+                    });
+                    assert_eq!(
+                        flags, 0,
+                        "nearbyint({x:e}) raised {flags:#x} in mode {mode:#x}"
+                    );
+                }
+            }
+        }
+        for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for i in 0..xs.len() - 2 {
+                let (x, y, z) = (xs[i], xs[i + 1] + 0.75, xs[i + 2] * 1e-3);
+                let exact = |f: &dyn Fn() -> f64| {
+                    let near = f();
+                    (near.to_bits(), with_rounding_mode(mode, f).to_bits())
+                };
+                for (name, (near, got)) in [
+                    ("fmod", exact(&|| fastmaths::fmod(black_box(x), y))),
+                    (
+                        "remainder",
+                        exact(&|| fastmaths::remainder(black_box(x), y)),
+                    ),
+                    ("remquo", exact(&|| fastmaths::remquo(black_box(x), y).0)),
+                    ("ldexp", exact(&|| fastmaths::ldexp(black_box(x), 3))),
+                    ("frexp", exact(&|| fastmaths::frexp(black_box(x)).0)),
+                    ("modf", exact(&|| fastmaths::modf(black_box(x)).0)),
+                    (
+                        "nextafter",
+                        exact(&|| fastmaths::nextafter(black_box(x), y)),
+                    ),
+                    ("floor", exact(&|| fastmaths::floor(black_box(x)))),
+                    ("ceil", exact(&|| fastmaths::ceil(black_box(x)))),
+                    ("trunc", exact(&|| fastmaths::trunc(black_box(x)))),
+                    ("round", exact(&|| fastmaths::round(black_box(x)))),
+                ] {
+                    assert_eq!(got, near, "{name}({x:e}, {y:e}) in mode {mode:#x}");
+                }
+                let (s, f, hs, hf) = with_rounding_mode(mode, || {
+                    let a = x.abs() + 1e-3;
+                    (
+                        fastmaths::sqrt(black_box(a)),
+                        fastmaths::fma(black_box(x), y, z),
+                        black_box(a).sqrt(),
+                        black_box(x).mul_add(y, z),
+                    )
+                });
+                assert_eq!(s.to_bits(), hs.to_bits(), "sqrt({x:e}) in mode {mode:#x}");
+                assert_eq!(
+                    f.to_bits(),
+                    hf.to_bits(),
+                    "fma({x:e}, {y:e}, {z:e}) in mode {mode:#x}"
+                );
+            }
+        }
+    }
+
+    /// Exact results raise no exception flags (glibc raises none for these;
+    /// it does raise INEXACT for some other exact cases, e.g. cbrt(27) or
+    /// pow(2, 10), which fastmaths may match).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn exact_results_raise_no_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        type Case = (&'static str, f64, f64, fn(f64, f64) -> f64, f64);
+        let cases: [Case; 31] = [
+            ("sqrt", 4.0, 0.0, |x, _| fastmaths::sqrt(x), 2.0),
+            ("exp", 0.0, 0.0, |x, _| fastmaths::exp(x), 1.0),
+            ("exp2", 10.0, 0.0, |x, _| fastmaths::exp2(x), 1024.0),
+            ("exp2", -3.0, 0.0, |x, _| fastmaths::exp2(x), 0.125),
+            ("expm1", 0.0, 0.0, |x, _| fastmaths::expm1(x), 0.0),
+            ("ln", 1.0, 0.0, |x, _| fastmaths::ln(x), 0.0),
+            ("log10", 1.0, 0.0, |x, _| fastmaths::log10(x), 0.0),
+            ("log1p", 0.0, 0.0, |x, _| fastmaths::log1p(x), 0.0),
+            ("sin", 0.0, 0.0, |x, _| fastmaths::sin(x), 0.0),
+            ("cos", 0.0, 0.0, |x, _| fastmaths::cos(x), 1.0),
+            ("tan", 0.0, 0.0, |x, _| fastmaths::tan(x), 0.0),
+            ("asin", 0.0, 0.0, |x, _| fastmaths::asin(x), 0.0),
+            ("acos", 1.0, 0.0, |x, _| fastmaths::acos(x), 0.0),
+            ("atan", 0.0, 0.0, |x, _| fastmaths::atan(x), 0.0),
+            ("sinh", 0.0, 0.0, |x, _| fastmaths::sinh(x), 0.0),
+            ("cosh", 0.0, 0.0, |x, _| fastmaths::cosh(x), 1.0),
+            ("tanh", 0.0, 0.0, |x, _| fastmaths::tanh(x), 0.0),
+            ("asinh", 0.0, 0.0, |x, _| fastmaths::asinh(x), 0.0),
+            ("acosh", 1.0, 0.0, |x, _| fastmaths::acosh(x), 0.0),
+            ("atanh", 0.0, 0.0, |x, _| fastmaths::atanh(x), 0.0),
+            ("erf", 0.0, 0.0, |x, _| fastmaths::erf(x), 0.0),
+            ("erfc", 0.0, 0.0, |x, _| fastmaths::erfc(x), 1.0),
+            ("tgamma", 1.0, 0.0, |x, _| fastmaths::tgamma(x), 1.0),
+            ("lgamma", 1.0, 0.0, |x, _| fastmaths::lgamma(x), 0.0),
+            ("lgamma", 2.0, 0.0, |x, _| fastmaths::lgamma(x), 0.0),
+            ("pow", 7.0, 0.0, fastmaths::pow, 1.0),
+            ("hypot", 3.0, 4.0, fastmaths::hypot, 5.0),
+            ("hypot", 5.0, 12.0, fastmaths::hypot, 13.0),
+            ("atan2", 0.0, 1.0, fastmaths::atan2, 0.0),
+            ("fmod", 7.5, 2.0, fastmaths::fmod, 1.5),
+            ("remainder", 7.5, 2.0, fastmaths::remainder, -0.5),
+        ];
+        for (name, x, y, f, want) in cases {
+            let (got, flags) = with_ieee_flags(|| f(black_box(x), black_box(y)));
+            assert_eq!(got, want, "{name}({x}, {y})");
+            assert_eq!(flags, 0, "{name}({x}, {y}) raised {flags:#x}");
+        }
+    }
+
+    /// The exception flags fastmaths raises never go beyond glibc's: no
+    /// INVALID, DIVBYZERO, OVERFLOW or UNDERFLOW glibc does not raise, and no
+    /// INEXACT from the exact functions (rounding, scaling, remainders, ...)
+    /// where glibc raises none. (Missing flags are allowed; see the flags
+    /// policy.) Opt-in: needs the glibc libm (FASTMATHS_GLIBC_DIST).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn fp_flags_within_glibc() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        let Some(path) = glibc_libm_path_dist() else {
+            return;
+        };
+        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
+        type CFn = unsafe extern "C" fn(f64) -> f64;
+        type CFn2 = unsafe extern "C" fn(f64, f64) -> f64;
+        let get1 = |n: &[u8]| -> CFn { unsafe { *lib.get::<CFn>(n).unwrap() } };
+        let get2 = |n: &[u8]| -> CFn2 { unsafe { *lib.get::<CFn2>(n).unwrap() } };
+
+        let sub = f64::from_bits(1);
+        let mut vals = vec![
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            1.5,
+            2.5,
+            -2.5,
+            2.0,
+            -2.0,
+            3.0,
+            0.1,
+            -0.1,
+            sub,
+            -sub,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            1e300,
+            -1e300,
+            1e-300,
+            710.0,
+            -745.0,
+            800.0,
+            -800.0,
+            1e22,
+            4_503_599_627_370_495.5,
+            9.2e18,
+            -9.3e18,
+            1e-310,
+            0.75,
+            1.0 + f64::EPSILON,
+            1.0 - f64::EPSILON / 2.0,
+            -170.5,
+            171.7,
+            1e-20,
+            0.99999999,
+            1.00000001,
+            -1e-20,
+            PI,
+            f64::from_bits(0x7ff0_0000_0000_0001), // signaling NaNs
+            f64::from_bits(0xfff4_0000_0000_0000),
+        ];
+        let specials = vals.len();
+        let mut state = 0xdead_beef_cafe_f00du64;
+        for _ in 0..3000 {
+            // Any exponent, any mantissa, either sign.
+            let r = rand_u64(&mut state);
+            vals.push(f64::from_bits(
+                r & !(0x7ffu64 << 52) | ((r >> 7) % 0x7ff) << 52,
+            ));
+        }
+        for _ in 0..2000 {
+            vals.push(
+                rand_range(&mut state, -0.5, 0.5)
+                    * 2f64.powi((rand_u64(&mut state) % 24) as i32 - 4),
+            );
+        }
+        let mut pairs = Vec::new();
+        for &a in &vals[..specials] {
+            for &b in &vals[..specials] {
+                pairs.push((a, b));
+            }
+        }
+        for _ in 0..4000 {
+            let i = (rand_u64(&mut state) % vals.len() as u64) as usize;
+            let j = (rand_u64(&mut state) % vals.len() as u64) as usize;
+            pairs.push((vals[i], vals[j]));
+        }
+
+        const HARD: u32 = 0b1_1101; // INVALID, DIVBYZERO, OVERFLOW, UNDERFLOW
+        const INEXACT: u32 = 0b10_0000;
+        let mut bad = Vec::new();
+        let mut cmp = |name: &str, exact: bool, args: String, ours: u32, theirs: u32| {
+            let extra_hard = ours & HARD & !theirs;
+            let extra_inexact = exact && ours & INEXACT != 0 && theirs & INEXACT == 0;
+            if (extra_hard != 0 || extra_inexact) && bad.len() < 40 {
+                bad.push(format!("{name}({args}): ours {ours:#x}, glibc {theirs:#x}"));
+            }
+        };
+        type Unary = (&'static str, &'static [u8], fn(f64) -> f64, bool);
+        let unary: [Unary; 34] = [
+            ("exp", b"exp", fastmaths::exp, false),
+            ("exp2", b"exp2", fastmaths::exp2, false),
+            ("exp10", b"exp10", fastmaths::exp10, false),
+            ("expm1", b"expm1", fastmaths::expm1, false),
+            ("ln", b"log", fastmaths::ln, false),
+            ("log2", b"log2", fastmaths::log2, false),
+            ("log10", b"log10", fastmaths::log10, false),
+            ("log1p", b"log1p", fastmaths::log1p, false),
+            ("sin", b"sin", fastmaths::sin, false),
+            ("cos", b"cos", fastmaths::cos, false),
+            ("tan", b"tan", fastmaths::tan, false),
+            ("asin", b"asin", fastmaths::asin, false),
+            ("acos", b"acos", fastmaths::acos, false),
+            ("atan", b"atan", fastmaths::atan, false),
+            ("sinh", b"sinh", fastmaths::sinh, false),
+            ("cosh", b"cosh", fastmaths::cosh, false),
+            ("tanh", b"tanh", fastmaths::tanh, false),
+            ("asinh", b"asinh", fastmaths::asinh, false),
+            ("acosh", b"acosh", fastmaths::acosh, false),
+            ("atanh", b"atanh", fastmaths::atanh, false),
+            ("cbrt", b"cbrt", fastmaths::cbrt, false),
+            ("sqrt", b"sqrt", fastmaths::sqrt, false),
+            ("erf", b"erf", fastmaths::erf, false),
+            ("erfc", b"erfc", fastmaths::erfc, false),
+            ("tgamma", b"tgamma", fastmaths::tgamma, false),
+            ("lgamma", b"lgamma", fastmaths::lgamma, false),
+            ("logb", b"logb", fastmaths::logb, true),
+            ("floor", b"floor", fastmaths::floor, true),
+            ("ceil", b"ceil", fastmaths::ceil, true),
+            ("trunc", b"trunc", fastmaths::trunc, true),
+            ("round", b"round", fastmaths::round, true),
+            ("rint", b"rint", fastmaths::rint, true),
+            ("nearbyint", b"nearbyint", fastmaths::nearbyint, true),
+            ("sincos.sin", b"sin", |x| fastmaths::sincos(x).0, false),
+        ];
+        for (name, sym, f, exact) in unary {
+            let g = get1(sym);
+            for &x in &vals {
+                let (_, ours) = with_ieee_flags(|| f(black_box(x)));
+                let (_, theirs) = with_ieee_flags(|| unsafe { g(black_box(x)) });
+                cmp(name, exact, format!("{x:e}"), ours, theirs);
+            }
+        }
+        type Binary = (&'static str, &'static [u8], fn(f64, f64) -> f64, bool);
+        let binary: [Binary; 9] = [
+            ("pow", b"pow", fastmaths::pow, false),
+            ("atan2", b"atan2", fastmaths::atan2, false),
+            ("hypot", b"hypot", fastmaths::hypot, false),
+            ("fmod", b"fmod", fastmaths::fmod, true),
+            ("remainder", b"remainder", fastmaths::remainder, true),
+            ("fdim", b"fdim", fastmaths::fdim, false),
+            ("fmax", b"fmax", fastmaths::fmax, true),
+            ("fmin", b"fmin", fastmaths::fmin, true),
+            ("nextafter", b"nextafter", fastmaths::nextafter, true),
+        ];
+        for (name, sym, f, exact) in binary {
+            let g = get2(sym);
+            for &(x, y) in &pairs {
+                let (_, ours) = with_ieee_flags(|| f(black_box(x), black_box(y)));
+                let (_, theirs) = with_ieee_flags(|| unsafe { g(black_box(x), black_box(y)) });
+                cmp(name, exact, format!("{x:e}, {y:e}"), ours, theirs);
+            }
+        }
+        assert!(bad.is_empty(), "flags beyond glibc's:\n{}", bad.join("\n"));
+    }
+
+    /// Monotonic functions never step backwards between adjacent inputs, and
+    /// odd/even functions are exactly symmetric, checked around every power
+    /// of two, the implementations' branch points and random points (where a
+    /// switch of table, polynomial or path most easily breaks either).
+    #[test]
+    fn monotonic_and_symmetric() {
+        let step = |x: f64, k: i64| f64::from_bits((x.to_bits() as i64 + k) as u64);
+        // (name, f, domain lo, hi, +1 increasing / -1 decreasing, odd/even)
+        type Case = (&'static str, fn(f64) -> f64, f64, f64, i32, Option<bool>);
+        let cases: [Case; 26] = [
+            ("exp", fastmaths::exp, -745.0, 709.0, 1, None),
+            ("exp2", fastmaths::exp2, -1074.0, 1023.0, 1, None),
+            ("exp10", fastmaths::exp10, -323.0, 308.0, 1, None),
+            ("expm1", fastmaths::expm1, -50.0, 709.0, 1, None),
+            ("ln", fastmaths::ln, 1e-300, 1e300, 1, None),
+            ("log2", fastmaths::log2, 1e-300, 1e300, 1, None),
+            ("log10", fastmaths::log10, 1e-300, 1e300, 1, None),
+            ("log1p", fastmaths::log1p, -0.999, 1e300, 1, None),
+            ("sin", fastmaths::sin, -1.57, 1.57, 1, Some(true)),
+            ("cos", fastmaths::cos, 0.0, 3.1, -1, Some(false)),
+            ("tan", fastmaths::tan, -1.57, 1.57, 1, Some(true)),
+            ("asin", fastmaths::asin, -1.0, 1.0, 1, Some(true)),
+            ("acos", fastmaths::acos, -1.0, 1.0, -1, None),
+            ("atan", fastmaths::atan, -1e300, 1e300, 1, Some(true)),
+            ("sinh", fastmaths::sinh, -709.0, 709.0, 1, Some(true)),
+            ("cosh", fastmaths::cosh, 0.0, 709.0, 1, Some(false)),
+            ("tanh", fastmaths::tanh, -30.0, 30.0, 1, Some(true)),
+            ("asinh", fastmaths::asinh, -1e300, 1e300, 1, Some(true)),
+            ("acosh", fastmaths::acosh, 1.0, 1e300, 1, None),
+            ("atanh", fastmaths::atanh, -1.0, 1.0, 1, Some(true)),
+            ("erf", fastmaths::erf, -7.0, 7.0, 1, Some(true)),
+            ("erfc", fastmaths::erfc, -7.0, 28.0, -1, None),
+            ("cbrt", fastmaths::cbrt, -1e300, 1e300, 1, Some(true)),
+            ("sqrt", fastmaths::sqrt, 0.0, 1e300, 1, None),
+            // Gamma increases right of its minimum at 1.4616...
+            (
+                "tgamma",
+                fastmaths::tgamma,
+                1.4616321449683623,
+                171.0,
+                1,
+                None,
+            ),
+            (
+                "lgamma",
+                fastmaths::lgamma,
+                1.4616321449683623,
+                1e300,
+                1,
+                None,
+            ),
+        ];
+        let mut centers: Vec<f64> = (-60..=12).map(|e| 2f64.powi(e)).collect();
+        // Branch points: table and polynomial switches, path thresholds.
+        centers.extend([
+            0.126,
+            0.855_469,
+            0.25,
+            0.75,
+            1.0 / 128.0,
+            1.0 / 64.0,
+            128.0,
+            38.816,
+            0.414_213_562,
+            0.292_893_219,
+            19.061_546_540,
+            0.921_875,
+            0.843_75,
+            1.25,
+            2.857,
+            5.9,
+            6.0,
+            27.2,
+            0.984_375,
+            core::f64::consts::LN_2,
+            2.426_265,
+            3.0,
+            22.0,
+            709.78,
+            708.39,
+            744.4,
+            2f64.powi(66),
+        ]);
+        let mut state = 0x6d6f_6e6f_746f_6e65u64;
+        for _ in 0..100 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            centers.push((state >> 11) as f64 / (1u64 << 53) as f64 * 40.0);
+        }
+        let points: Vec<f64> = centers.iter().flat_map(|&c| [c, -c]).collect();
+        let mut bad = Vec::new();
+        for (name, f, lo, hi, dir, parity) in cases {
+            for &c in &points {
+                for k in -64..64 {
+                    let (a, b) = (step(c, k), step(c, k + 1));
+                    if !(lo <= a && a < b && b <= hi) {
+                        continue;
+                    }
+                    let (fa, fb) = (f(a), f(b));
+                    if (dir > 0 && fb < fa) || (dir < 0 && fb > fa) {
+                        bad.push(format!("{name}: f({a:e}) = {fa:e}, f({b:e}) = {fb:e}"));
+                    }
+                }
+                if let Some(odd) = parity {
+                    let x = c.abs();
+                    if x == 0.0 || x > hi {
+                        continue;
+                    }
+                    let (p, m) = (f(x), f(-x));
+                    let want = if odd { (-p).to_bits() } else { p.to_bits() };
+                    if m.to_bits() != want {
+                        bad.push(format!("{name}: f({x:e}) = {p:e}, f(-x) = {m:e}"));
+                    }
+                }
+            }
+        }
+        bad.truncate(20);
+        assert!(bad.is_empty(), "monotonicity/symmetry:\n{}", bad.join("\n"));
+    }
+
+    /// The hardest-to-round inputs known for each function (CORE-MATH's
+    /// worst-case lists; see worst_cases.rs). The correctly rounded functions
+    /// must return the correctly rounded result exactly; the others at most
+    /// one step from it, and (with MPFR) within their worst-case true error.
+    #[test]
+    fn worst_case_inputs() {
+        let eval = |name: &str, x: f64, y: f64| -> f64 {
+            match name {
+                "cbrt" => fastmaths::cbrt(x),
+                "asin" => fastmaths::asin(x),
+                "acos" => fastmaths::acos(x),
+                "atan" => fastmaths::atan(x),
+                "atan2" => fastmaths::atan2(x, y),
+                "expm1" => fastmaths::expm1(x),
+                "hypot" => fastmaths::hypot(x, y),
+                "tanh" => fastmaths::tanh(x),
+                "atanh" => fastmaths::atanh(x),
+                "erf" => fastmaths::erf(x),
+                "erfc" => fastmaths::erfc(x),
+                "exp" => fastmaths::exp(x),
+                "exp2" => fastmaths::exp2(x),
+                "exp10" => fastmaths::exp10(x),
+                "log" => fastmaths::ln(x),
+                "log2" => fastmaths::log2(x),
+                "log10" => fastmaths::log10(x),
+                "log1p" => fastmaths::log1p(x),
+                "sinh" => fastmaths::sinh(x),
+                "cosh" => fastmaths::cosh(x),
+                "asinh" => fastmaths::asinh(x),
+                "acosh" => fastmaths::acosh(x),
+                "lgamma" => fastmaths::lgamma(x),
+                "tgamma" => fastmaths::tgamma(x),
+                "pow" => fastmaths::pow(x, y),
+                "sin" => fastmaths::sin(x),
+                "cos" => fastmaths::cos(x),
+                "tan" => fastmaths::tan(x),
+                _ => panic!("no function {name}"),
+            }
+        };
+        let key = |v: f64| {
+            let u = v.to_bits() as i64;
+            if u < 0 { i64::MIN - u } else { u }
+        };
+        let mut bad = Vec::new();
+        for &(name, xb, yb, wb) in crate::worst_cases::WORST_CASES {
+            let (x, y, want) = (f64::from_bits(xb), f64::from_bits(yb), f64::from_bits(wb));
+            let got = eval(name, x, y);
+            let steps = (i128::from(key(got)) - i128::from(key(want))).unsigned_abs();
+            let exact = matches!(name, "cbrt" | "erf" | "erfc");
+            if steps > u128::from(!exact) {
+                bad.push(format!(
+                    "{name}({x:e}, {y:e}) = {got:e}, correctly rounded {want:e}"
+                ));
+            }
+            #[cfg(feature = "mpfr")]
+            {
+                let mp = match name {
+                    "cbrt" => mpfr_cbrt_f64(x),
+                    "asin" => mpfr_asin_f64(x),
+                    "acos" => mpfr_acos_f64(x),
+                    "atan" => mpfr_atan_f64(x),
+                    "atan2" => mpfr_atan2_f64(x, y),
+                    "expm1" => mpfr_expm1_f64(x),
+                    "hypot" => mpfr_hypot_f64(x, y),
+                    "tanh" => mpfr_tanh_f64(x),
+                    "atanh" => mpfr_atanh_f64(x),
+                    "erf" => mpfr_erf_f64(x),
+                    "erfc" => mpfr_erfc_f64(x),
+                    "exp" => mpfr_exp_f64(x),
+                    "exp2" => mpfr_exp2_f64(x),
+                    "exp10" => mpfr_exp10_f64(x),
+                    "log" => mpfr_ln_f64(x),
+                    "log2" => mpfr_log2_f64(x),
+                    "log10" => mpfr_log10_f64(x),
+                    "log1p" => mpfr_log1p_f64(x),
+                    "sinh" => mpfr_sinh_f64(x),
+                    "cosh" => mpfr_cosh_f64(x),
+                    "asinh" => mpfr_asinh_f64(x),
+                    "acosh" => mpfr_acosh_f64(x),
+                    "lgamma" => mpfr_lgamma_f64(x),
+                    "tgamma" => mpfr_tgamma_f64(x),
+                    "pow" => mpfr_pow_f64(x, y),
+                    "sin" => mpfr_sin_f64(x),
+                    "cos" => mpfr_cos_f64(x),
+                    _ => mpfr_tan_f64(x),
+                };
+                assert_eq!(mp.to_bits(), wb, "{name}({x:e}, {y:e}): stored result");
+                // Worst-case true errors over the full CORE-MATH lists: about
+                // 1/2 ULP (correctly rounded but for the hardest cases) except
+                // for these.
+                let bound = match name {
+                    "log1p" => 0.71,
+                    "log10" => 0.64,
+                    "cos" => 0.57,
+                    "acosh" => 0.52,
+                    _ => 0.502,
+                };
+                let err = true_ulp_error(got, mp).unwrap_or_else(|| ulp_error(got, mp));
+                if err > bound {
+                    bad.push(format!(
+                        "{name}({x:e}, {y:e}): error {err:.4} ULP > {bound}"
+                    ));
+                }
+            }
+        }
+        bad.truncate(20);
+        assert!(bad.is_empty(), "worst cases:\n{}", bad.join("\n"));
+    }
+
+    /// The control-register rounding-mode reader (used where no instruction
+    /// rounds in the current mode, e.g. cbrt's hard cases) and the bit-level
+    /// nearbyint built on it, which x86 reaches only without SSE4.1.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn rounding_mode_reader_and_bit_level_nearbyint() {
+        use crate::math::{Rounding, nearbyint_bits, rounding_mode};
+        use core::hint::black_box;
+        let modes = [
+            (FE_TONEAREST, Rounding::Nearest, 2.0, -2.0, 4.0),
+            (FE_DOWNWARD, Rounding::Down, 2.0, -3.0, 3.0),
+            (FE_UPWARD, Rounding::Up, 3.0, -2.0, 4.0),
+            (FE_TOWARDZERO, Rounding::TowardZero, 2.0, -2.0, 3.0),
+        ];
+        for (mode, want, a, b, c) in modes {
+            let (got, ra, rb, rc, z) = with_rounding_mode(mode, || {
+                (
+                    rounding_mode(),
+                    nearbyint_bits(black_box(2.5)),
+                    nearbyint_bits(black_box(-2.5)),
+                    nearbyint_bits(black_box(3.5)),
+                    nearbyint_bits(black_box(-0.25)),
+                )
+            });
+            assert_eq!(got, want, "rounding_mode() in mode {mode:#x}");
+            assert_eq!((ra, rb, rc), (a, b, c), "nearbyint_bits in mode {mode:#x}");
+            let zw = if mode == FE_DOWNWARD { -1.0f64 } else { -0.0 };
+            assert_eq!(
+                z.to_bits(),
+                zw.to_bits(),
+                "nearbyint_bits(-0.25) in mode {mode:#x}"
+            );
+        }
+    }
+
+    /// A NaN argument comes back as that NaN, quieted: payload and sign kept
+    /// (what glibc returns), and a signaling NaN never passed through as is
+    /// (bit operations aside). With two NaN arguments the result is one of
+    /// them, quieted.
+    #[test]
+    fn nan_arguments_propagate_quieted() {
+        use core::hint::black_box;
+        const QUIET: u64 = 0x0008_0000_0000_0000;
+        let nans = [
+            0x7ff8_0000_0000_1234u64,
+            0xfff8_0000_0000_1234,
+            0x7ff0_0000_0000_1234,
+            0xfff0_0000_0000_1234,
+        ];
+        let other = 0x7ff8_0000_0000_9999u64;
+        type Unary = (&'static str, fn(f64) -> f64);
+        type Binary = (&'static str, fn(f64, f64) -> f64);
+        let unary: [Unary; 34] = [
+            ("acos", fastmaths::acos),
+            ("acosh", fastmaths::acosh),
+            ("asin", fastmaths::asin),
+            ("asinh", fastmaths::asinh),
+            ("atan", fastmaths::atan),
+            ("atanh", fastmaths::atanh),
+            ("cbrt", fastmaths::cbrt),
+            ("ceil", fastmaths::ceil),
+            ("cos", fastmaths::cos),
+            ("cosh", fastmaths::cosh),
+            ("erf", fastmaths::erf),
+            ("erfc", fastmaths::erfc),
+            ("exp", fastmaths::exp),
+            ("exp10", fastmaths::exp10),
+            ("exp2", fastmaths::exp2),
+            ("expm1", fastmaths::expm1),
+            ("fabs", |x| fastmaths::copysign(fastmaths::fabs(x), x)),
+            ("floor", fastmaths::floor),
+            ("lgamma", fastmaths::lgamma),
+            ("ln", fastmaths::ln),
+            ("log10", fastmaths::log10),
+            ("log1p", fastmaths::log1p),
+            ("log2", fastmaths::log2),
+            ("logb", fastmaths::logb),
+            ("nearbyint", fastmaths::nearbyint),
+            ("rint", fastmaths::rint),
+            ("round", fastmaths::round),
+            ("sin", fastmaths::sin),
+            ("sinh", fastmaths::sinh),
+            ("sqrt", fastmaths::sqrt),
+            ("tan", fastmaths::tan),
+            ("tanh", fastmaths::tanh),
+            ("tgamma", fastmaths::tgamma),
+            ("trunc", fastmaths::trunc),
+        ];
+        let binary: [Binary; 7] = [
+            ("atan2", fastmaths::atan2),
+            ("fdim", fastmaths::fdim),
+            ("fmod", fastmaths::fmod),
+            ("hypot", fastmaths::hypot),
+            ("nextafter", fastmaths::nextafter),
+            ("pow", fastmaths::pow),
+            ("remainder", fastmaths::remainder),
+        ];
+        let mut bad = Vec::new();
+        // wasm leaves NaN payloads of arithmetic results unspecified (an
+        // engine may return the canonical NaN): only a quiet NaN is required.
+        let payloads = !cfg!(target_family = "wasm");
+        let mut check = |name: &str, args: String, got: f64, want: &[u64]| {
+            let quiet_nan = got.to_bits() & 0x7ff8_0000_0000_0000 == 0x7ff8_0000_0000_0000;
+            let ok = if payloads {
+                want.contains(&got.to_bits())
+            } else {
+                quiet_nan || want.contains(&got.to_bits())
+            };
+            if !ok {
+                bad.push(format!("{name}({args}) = {:#x}", got.to_bits()));
+            }
+        };
+        for &b in &nans {
+            let x = f64::from_bits(b);
+            let q = b | QUIET;
+            for (name, f) in unary {
+                // Bit operations (fabs; ceil, floor and trunc in glibc) may
+                // pass a signaling NaN through unchanged. The fabs entry
+                // restores the sign, which fabs itself clears.
+                let passes = matches!(name, "fabs" | "ceil" | "floor" | "trunc");
+                let want: &[u64] = if passes { &[q, b] } else { &[q] };
+                check(name, format!("{b:#x}"), f(black_box(x)), want);
+            }
+            for (name, f) in binary {
+                let y = f64::from_bits(other);
+                check(name, format!("{b:#x}, 2"), f(black_box(x), 2.0), &[q]);
+                check(name, format!("2, {b:#x}"), f(2.0, black_box(x)), &[q]);
+                check(
+                    name,
+                    format!("{b:#x}, nan"),
+                    f(black_box(x), y),
+                    &[q, other],
+                );
+                check(
+                    name,
+                    format!("nan, {b:#x}"),
+                    f(y, black_box(x)),
+                    &[q, other],
+                );
+            }
+            for (i, args) in [(x, 2.0, 3.0), (2.0, x, 3.0), (2.0, 3.0, x)]
+                .iter()
+                .enumerate()
+            {
+                let got = fastmaths::fma(black_box(args.0), args.1, args.2);
+                check("fma", format!("{b:#x} at {i}"), got, &[q]);
+            }
+            check(
+                "ldexp",
+                format!("{b:#x}, 3"),
+                fastmaths::ldexp(black_box(x), 3),
+                &[q],
+            );
+            check(
+                "scalbn",
+                format!("{b:#x}, 3"),
+                fastmaths::scalbn(black_box(x), 3),
+                &[q],
+            );
+            check(
+                "scalbln",
+                format!("{b:#x}, 3"),
+                fastmaths::scalbln(black_box(x), 3),
+                &[q],
+            );
+            check(
+                "frexp",
+                format!("{b:#x}"),
+                fastmaths::frexp(black_box(x)).0,
+                &[q],
+            );
+            let (fr, ip) = fastmaths::modf(black_box(x));
+            check("modf.frac", format!("{b:#x}"), fr, &[q]);
+            check("modf.int", format!("{b:#x}"), ip, &[q]);
+            let (sn, cs) = fastmaths::sincos(black_box(x));
+            check("sincos.sin", format!("{b:#x}"), sn, &[q]);
+            check("sincos.cos", format!("{b:#x}"), cs, &[q]);
+            check(
+                "remquo",
+                format!("{b:#x}, 2"),
+                fastmaths::remquo(black_box(x), 2.0).0,
+                &[q],
+            );
+            check(
+                "remquo",
+                format!("2, {b:#x}"),
+                fastmaths::remquo(2.0, black_box(x)).0,
+                &[q],
+            );
+        }
+        assert!(bad.is_empty(), "NaN not propagated:\n{}", bad.join("\n"));
     }
 
     /// True error below 1 ULP in the directed rounding modes (MPFR), where
@@ -3124,7 +4286,10 @@ mod tests {
     /// most one step. The table-index and reduction-count tricks in atan,
     /// atan2 and expm1 once picked a far-off point there for small
     /// arguments, losing up to all bits (expm1(2^-54) was ~7e13 ULP off).
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn directed_rounding_within_one_step_of_nearest() {
         use core::hint::black_box;
@@ -4043,6 +5208,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn exp_matches_glibc_ulps() {
         let Some(path) = glibc_libm_path() else {
@@ -4060,6 +5226,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn ln_matches_glibc_ulps() {
         let Some(path) = glibc_libm_path() else {
@@ -4077,6 +5244,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn sin_cos_match_glibc_ulps() {
         let Some(path) = glibc_libm_path() else {
@@ -4108,6 +5276,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn compare_glibc_fastmaths() {
         let Some(path) = glibc_libm_path() else {
@@ -4162,6 +5331,7 @@ mod tests {
     /// close to it as `g`: results may differ from glibc where they are
     /// closer to MPFR (glibc's lgamma, tgamma, cbrt, tanh, ... err by more
     /// than 1 ULP). Without MPFR there is no reference to say which is off.
+    #[cfg(not(target_family = "wasm"))]
     macro_rules! assert_glibc_parity {
         ($f:expr, $g:expr, $mp:expr, $ctx:expr) => {{
             let (f, g): (f64, f64) = ($f, $g);
@@ -4183,6 +5353,7 @@ mod tests {
         }};
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn glibc_distribution_ulps() {
         let Some(path) = glibc_libm_path_dist() else {
@@ -4542,6 +5713,7 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn glibc_distribution_accuracy() {
         let Some(path) = glibc_libm_path_dist() else {
@@ -4856,6 +6028,251 @@ mod tests {
             cmp.add("cbrt", format_args!("{x}"), f, g, mp);
         }
 
+        // The same functions over their whole domains, log-uniform (the
+        // uniform samples above mostly have the range's largest exponents).
+        type Logged = (
+            &'static str,
+            &'static [u8],
+            fn(f64) -> f64,
+            fn(f64) -> f64,
+            f64,
+            f64,
+            bool,
+        );
+        let logged: [Logged; 24] = [
+            (
+                "exp",
+                b"exp",
+                fastmaths::exp,
+                mpfr_exp_f64,
+                1e-20,
+                709.0,
+                true,
+            ),
+            (
+                "exp2",
+                b"exp2",
+                fastmaths::exp2,
+                mpfr_exp2_f64,
+                1e-20,
+                1023.0,
+                true,
+            ),
+            (
+                "exp10",
+                b"exp10",
+                fastmaths::exp10,
+                mpfr_exp10_f64,
+                1e-20,
+                308.0,
+                true,
+            ),
+            (
+                "expm1",
+                b"expm1",
+                fastmaths::expm1,
+                mpfr_expm1_f64,
+                1e-20,
+                709.0,
+                true,
+            ),
+            (
+                "ln",
+                b"log",
+                fastmaths::ln,
+                mpfr_ln_f64,
+                1e-307,
+                1e308,
+                false,
+            ),
+            (
+                "log1p",
+                b"log1p",
+                fastmaths::log1p,
+                mpfr_log1p_f64,
+                1e-20,
+                1e300,
+                false,
+            ),
+            (
+                "sin",
+                b"sin",
+                fastmaths::sin,
+                mpfr_sin_f64,
+                1e-20,
+                1e6,
+                true,
+            ),
+            (
+                "cos",
+                b"cos",
+                fastmaths::cos,
+                mpfr_cos_f64,
+                1e-20,
+                1e6,
+                true,
+            ),
+            (
+                "tan",
+                b"tan",
+                fastmaths::tan,
+                mpfr_tan_f64,
+                1e-20,
+                1e6,
+                true,
+            ),
+            (
+                "asin",
+                b"asin",
+                fastmaths::asin,
+                mpfr_asin_f64,
+                1e-20,
+                1.0,
+                true,
+            ),
+            (
+                "acos",
+                b"acos",
+                fastmaths::acos,
+                mpfr_acos_f64,
+                1e-20,
+                1.0,
+                true,
+            ),
+            (
+                "atan",
+                b"atan",
+                fastmaths::atan,
+                mpfr_atan_f64,
+                1e-20,
+                1e20,
+                true,
+            ),
+            (
+                "sinh",
+                b"sinh",
+                fastmaths::sinh,
+                mpfr_sinh_f64,
+                1e-20,
+                709.0,
+                true,
+            ),
+            (
+                "cosh",
+                b"cosh",
+                fastmaths::cosh,
+                mpfr_cosh_f64,
+                1e-20,
+                709.0,
+                true,
+            ),
+            (
+                "tanh",
+                b"tanh",
+                fastmaths::tanh,
+                mpfr_tanh_f64,
+                1e-20,
+                20.0,
+                true,
+            ),
+            (
+                "asinh",
+                b"asinh",
+                fastmaths::asinh,
+                mpfr_asinh_f64,
+                1e-20,
+                1e300,
+                true,
+            ),
+            (
+                "acosh",
+                b"acosh",
+                fastmaths::acosh,
+                mpfr_acosh_f64,
+                1.0,
+                1e300,
+                false,
+            ),
+            (
+                "atanh",
+                b"atanh",
+                fastmaths::atanh,
+                mpfr_atanh_f64,
+                1e-20,
+                1.0,
+                true,
+            ),
+            (
+                "erf",
+                b"erf",
+                fastmaths::erf,
+                mpfr_erf_f64,
+                1e-20,
+                6.0,
+                true,
+            ),
+            (
+                "erfc",
+                b"erfc",
+                fastmaths::erfc,
+                mpfr_erfc_f64,
+                1e-20,
+                27.0,
+                true,
+            ),
+            (
+                "cbrt",
+                b"cbrt",
+                fastmaths::cbrt,
+                mpfr_cbrt_f64,
+                1e-300,
+                1e300,
+                true,
+            ),
+            (
+                "sqrt",
+                b"sqrt",
+                fastmaths::sqrt,
+                mpfr_sqrt_f64,
+                1e-300,
+                1e300,
+                false,
+            ),
+            (
+                "lgamma",
+                b"lgamma",
+                fastmaths::lgamma,
+                mpfr_lgamma_f64,
+                1e-20,
+                1e300,
+                true,
+            ),
+            (
+                "tgamma",
+                b"tgamma",
+                fastmaths::tgamma,
+                mpfr_tgamma_f64,
+                1e-20,
+                171.0,
+                true,
+            ),
+        ];
+        for (name, sym, f, mp, lo, hi, signed) in logged {
+            let g: libloading::Symbol<CFn> = unsafe { lib.get(sym).unwrap() };
+            for _ in 0..samples {
+                let u = rand_f64_unit(&mut state);
+                let mut x = (lo.ln() + u * (hi.ln() - lo.ln())).exp().min(hi);
+                if signed && rand_f64_unit(&mut state) < 0.5 {
+                    x = -x;
+                }
+                let m = mp(x);
+                if !m.is_finite() || (x <= 0.0 && x == x.floor() && name.ends_with("gamma")) {
+                    continue;
+                }
+                let g = unsafe { g(x) };
+                cmp.add(name, format_args!("{x}"), f(x), g, m);
+            }
+        }
         cmp.finish();
     }
 

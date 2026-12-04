@@ -160,7 +160,8 @@ fn tan_table<const USE_FMA: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
 fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
     let xb = x.to_bits();
     if (xb & EXP_MASK) == EXP_MASK {
-        return f64::NAN;
+        // NaN (returned quieted) or inf (NaN, INVALID).
+        return super::domain_nan(x);
     }
 
     let sign = (xb & SIGN_MASK) != 0;

@@ -34,7 +34,7 @@ pub fn sinh(x: f64) -> f64 {
     let ux = x.to_bits();
     let ax_bits = ux & !SIGN_MASK;
     if ax_bits >= EXP_MASK {
-        return if ax_bits > EXP_MASK { f64::NAN } else { x };
+        return if ax_bits > EXP_MASK { x + x } else { x };
     }
     let ax = f64::from_bits(ax_bits);
     if ax < TINY {

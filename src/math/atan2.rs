@@ -68,7 +68,8 @@ fn atan_with_correction_careful(r: f64, r_lo: f64) -> f64 {
 #[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
-        return f64::NAN;
+        // A NaN argument, quieted.
+        return x + y;
     }
 
     if x.is_infinite() {

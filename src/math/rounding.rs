@@ -4,6 +4,7 @@
 //! with correct ties-to-even behavior. Integer forms clamp and handle NaN/Inf
 //! per glibc semantics.
 
+use super::arch::{Rounding, rounding_mode};
 #[cfg(not(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse4.1"
@@ -96,28 +97,24 @@ pub fn ceil(x: f64) -> f64 {
 
 #[inline(always)]
 pub fn round(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
     let ax = x.abs();
-    if ax >= TOINT {
-        return x;
+    if ax < TOINT {
+        let t = trunc_bits(x);
+        let frac = x - t;
+        let afrac = frac.abs();
+        let mut y = if afrac < 0.5 { t } else { t + copysign(1.0, x) };
+        if y == 0.0 {
+            y = copysign(0.0, x);
+        }
+        return y;
     }
-    let t = trunc_bits(x);
-    let frac = x - t;
-    let afrac = frac.abs();
-    let mut y = if afrac < 0.5 { t } else { t + copysign(1.0, x) };
-    if y == 0.0 {
-        y = copysign(0.0, x);
-    }
-    y
+    // Already an integer or inf, returned as is; a NaN, quieted. (Not
+    // x + 0.0: LLVM folds that to x, not counting the quieting.)
+    if x.is_nan() { x + x } else { x }
 }
 
 #[inline(always)]
 pub fn rint(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
     let ax = x.abs();
     if ax < TOINT {
         let t = x + copysign(TOINT, x);
@@ -127,13 +124,15 @@ pub fn rint(x: f64) -> f64 {
         }
         return t;
     }
-    x
+    // Already an integer or inf, returned as is; a NaN, quieted. (Not
+    // x + 0.0: LLVM folds that to x, not counting the quieting.)
+    if x.is_nan() { x + x } else { x }
 }
 
-/// Round to the nearest integer in the current rounding mode without raising
-/// INEXACT (C requires this of nearbyint, unlike rint). Uses SSE4.1 `roundsd`
-/// when available; the fallback works on the bits and assumes
-/// round-to-nearest, like the rest of this crate.
+/// Round to an integer in the current rounding mode without raising INEXACT
+/// (C requires this of nearbyint, unlike rint). Uses SSE4.1 `roundsd` when
+/// available; the fallback works on the bits, with the rounding mode read
+/// from the control register.
 #[inline(always)]
 pub fn nearbyint(x: f64) -> f64 {
     #[cfg(all(
@@ -145,13 +144,40 @@ pub fn nearbyint(x: f64) -> f64 {
         // suppressed is exactly nearbyint (and also honors the rounding mode).
         roundsd::<{ ROUND_CUR_DIRECTION | ROUND_NO_EXC }>(x)
     }
-    #[cfg(not(all(
+    #[cfg(all(
         any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    )))]
+        not(target_feature = "sse4.1")
+    ))]
+    {
+        // Every CPU with FMA, and most since 2008, has SSE4.1: reading the
+        // rounding mode for the bit-level fallback is far slower.
+        if super::arch::sse41_detected() {
+            // SAFETY: SSE4.1 is available.
+            return unsafe { nearbyint_sse41(x) };
+        }
+        nearbyint_bits(x)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     {
         nearbyint_bits(x)
     }
+}
+
+/// `roundsd` in the current rounding mode without INEXACT, for builds that
+/// detect SSE4.1 at run time.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    not(target_feature = "sse4.1")
+))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn nearbyint_sse41(x: f64) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
+    // 4: the current rounding direction (MXCSR); 8: no precision exception.
+    let v = _mm_set_sd(x);
+    _mm_cvtsd_f64(_mm_round_sd::<12>(v, v))
 }
 
 #[cfg(all(
@@ -199,8 +225,7 @@ pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
     }
 }
 
-/// nearbyint in integer arithmetic on the bits (round-to-nearest only), for
-/// targets without SSE4.1.
+/// nearbyint in integer arithmetic on the bits, for targets without SSE4.1.
 #[cfg_attr(
     all(
         any(target_arch = "x86_64", target_arch = "x86"),
@@ -209,26 +234,33 @@ pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
     allow(dead_code)
 )]
 #[inline(always)]
-fn nearbyint_bits(x: f64) -> f64 {
+pub(crate) fn nearbyint_bits(x: f64) -> f64 {
     let ux = f64_to_bits(x);
     let e = ((ux >> 52) & 0x7ff) as i32 - 1023;
-    if e >= 52 {
-        // Already an integer, or inf/NaN.
-        return x;
+    if e >= 52 || ux << 1 == 0 {
+        // Already an integer (or +-0), or inf/NaN: x + x quiets a NaN.
+        return if e == 1024 { x + x } else { x };
     }
-    if e < -1 {
-        // |x| < 0.5
-        return copysign(0.0, x);
-    }
-    // 0.5 <= |x| < 2^52: f = 52 - e fraction bits (1..=53).
-    let f = (52 - e) as u32;
-    let m = (ux & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
-    let q = m >> f;
-    let rem = m & ((1u64 << f) - 1);
-    let half = 1u64 << (f - 1);
-    let q = q + (rem > half || (rem == half && (q & 1) != 0)) as u64;
-    // q < 2^53, so the conversion is exact.
-    copysign(q as f64, x)
+    // x = (q + rem / 2^f) with the integer part q and the fraction rem,
+    // compared with half = 2^(f - 1). For 0 < |x| < 1/2 only rem < half
+    // matters: q = 0, rem = 1, half = 2.
+    let (q, rem, half) = if e < -1 {
+        (0, 1, 2)
+    } else {
+        // 1/2 <= |x| < 2^52: f = 52 - e fraction bits (1..=53).
+        let f = (52 - e) as u32;
+        let m = (ux & 0x000f_ffff_ffff_ffff) | (1u64 << 52);
+        (m >> f, m & ((1u64 << f) - 1), 1u64 << (f - 1))
+    };
+    let neg = ux >> 63 != 0;
+    let up = match rounding_mode() {
+        Rounding::Nearest => rem > half || (rem == half && (q & 1) != 0),
+        Rounding::TowardZero => false,
+        Rounding::Up => rem != 0 && !neg,
+        Rounding::Down => rem != 0 && neg,
+    };
+    // q + 1 <= 2^52, so the conversion is exact; the sign is kept for 0.
+    copysign((q + up as u64) as f64, x)
 }
 
 #[inline(always)]

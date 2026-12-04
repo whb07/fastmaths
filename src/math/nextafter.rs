@@ -9,7 +9,8 @@ const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 #[inline(always)]
 pub fn nextafter(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
-        return f64::NAN;
+        // A NaN argument, quieted.
+        return x + y;
     }
     if x == y {
         return y;

@@ -27,6 +27,17 @@ This crate aims to implement **fast, correct** replacements for glibc `libm` rou
 - `cargo clippy --all-targets --all-features`: Lint for correctness/performance issues.
 - `cargo doc --no-deps`: Generate local API docs.
 
+### Build configurations
+
+Plain `cargo` builds are generic x86-64 (FMA detected at run time), which is what downstream crates get; the repo sets no `target-cpu`. Code paths differ by CPU feature, so validate numeric changes in all of:
+
+- generic: `cargo test --release --features mpfr`
+- FMA assumed: `RUSTFLAGS="-C target-cpu=native" cargo test --release --features mpfr` (or `x86-64-v3`)
+- no FMA: `cargo test --release --features mpfr,soft-fma`
+- wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=." cargo test --target wasm32-wasip1`
+
+CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glibc using `RUSTFLAGS="-C target-cpu=native" taskset -c 2 cargo bench --bench vs_glibc` (throughput and latency per call, through function pointers; inlined calls in a benchmark loop distort results, and glibc must be loaded with dlopen because the Rust toolchain bundles its own `cbrt`, which a plain `extern "C"` declaration links instead).
+
 ## Benchmarking & glibc Inspection Tools
 
 - Use **Criterion** to validate wins and catch regressions: compare `fastmaths::*` against `f64::{exp,ln,sin,cos}`.

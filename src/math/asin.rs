@@ -122,7 +122,8 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
             // term instead of x PIO2_LO rounds -pi/2 the wrong way).
             return x * PIO2_HI + x * PIO2_LO;
         }
-        return f64::NAN;
+        // NaN (returned quieted, payload kept) or |x| > 1 (INVALID).
+        return super::domain_nan(x);
     }
     if ix < 0x3e50_0000 {
         // |x| < 2^-26: asin(x) = x + x^3/6 rounds to x.

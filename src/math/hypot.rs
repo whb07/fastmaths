@@ -65,7 +65,8 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         return f64::INFINITY;
     }
     if ax.is_nan() || ay.is_nan() {
-        return f64::NAN;
+        // A NaN argument, quieted.
+        return x + y;
     }
 
     if ax < ay {

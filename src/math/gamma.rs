@@ -5966,7 +5966,7 @@ pub fn lgamma(x: f64) -> f64 {
 #[inline(always)]
 fn tgamma_slow(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return x + x;
     }
     if x == 0.0 {
         return if x.is_sign_negative() {
@@ -6034,7 +6034,7 @@ fn tgamma_slow(x: f64) -> f64 {
 #[inline(always)]
 pub fn tgamma(x: f64) -> f64 {
     if x.is_nan() {
-        return x;
+        return x + x;
     }
     if x == 0.5 {
         return f64::from_bits(0x3ffc5bf891b4ef6a);

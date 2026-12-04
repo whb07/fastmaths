@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y m4
+      - run: rustup component add rustfmt clippy && rustup target add wasm32-wasip1 aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --target wasm32-wasip1 --lib --tests -- -D warnings
+      - run: cargo clippy --target aarch64-apple-darwin --lib --tests -- -D warnings
+      - run: cargo clippy --target aarch64-apple-darwin --lib --tests --features soft-fma -- -D warnings
+      - run: rustup target add aarch64-unknown-linux-gnu && cargo clippy --target aarch64-unknown-linux-gnu --lib --tests -- -D warnings
+
+  # The code users get (generic x86-64, FMA detected at run time), builds
+  # that assume FMA (native, x86-64-v3), and the no-FMA paths (soft-fma).
+  x86_64:
+    name: x86_64 (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: generic
+            rustflags: ""
+            features: mpfr
+            glibc: true
+          - name: native
+            rustflags: "-C target-cpu=native"
+            features: mpfr
+          - name: x86-64-v3
+            rustflags: "-C target-cpu=x86-64-v3"
+            features: mpfr
+          - name: soft-fma
+            rustflags: ""
+            features: mpfr,soft-fma
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y m4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Tests (debug, system libm references)
+        run: cargo test
+      - name: Tests (release, MPFR references)
+        run: cargo test --release --features ${{ matrix.features }}
+      - name: MPFR proptest loop
+        run: PROPTEST_CASES=20000 scripts/run_mpfr_proptest_loop.sh 2
+        env:
+          MODE: release
+      - name: glibc comparisons (opt-in tests)
+        if: matrix.glibc
+        run: cargo test --release --features ${{ matrix.features }} glibc
+        env:
+          FASTMATHS_GLIBC_TEST: "1"
+          FASTMATHS_GLIBC_DIST: "1"
+          FASTMATHS_GLIBC_LIBM: /usr/lib/x86_64-linux-gnu/libm.so.6
+
+  aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y m4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo test --release --features mpfr
+      - run: cargo test --release --features mpfr,soft-fma
+
+  wasm32:
+    runs-on: ubuntu-latest
+    env:
+      WASMTIME_VERSION: v36.0.2
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=.
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-wasip1
+      - name: Install wasmtime
+        run: |
+          curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/wasmtime-${WASMTIME_VERSION}-x86_64-linux.tar.xz" | tar -xJ
+          echo "$PWD/wasmtime-${WASMTIME_VERSION}-x86_64-linux" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --target wasm32-wasip1
+      - run: cargo test --target wasm32-wasip1 --release

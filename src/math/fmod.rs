@@ -67,7 +67,8 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     let x_nan_or_inf = (ux & EXP_MASK) == EXP_MASK;
     let y_nan_or_zero = (uy.wrapping_sub(1) & EXP_MASK) == EXP_MASK;
     if x_nan_or_inf || y_nan_or_zero {
-        return f64::NAN;
+        // A NaN argument (quieted), or x infinite or y zero (NaN, INVALID).
+        return super::domain_nan2(x, y);
     }
 
     if ux < uy {

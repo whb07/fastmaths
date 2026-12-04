@@ -37,7 +37,8 @@ fn acos_impl<const HW: bool>(x: f64) -> f64 {
                 0.0
             };
         }
-        return f64::NAN;
+        // NaN (returned quieted, payload kept) or |x| > 1 (INVALID).
+        return super::domain_nan(x);
     }
     if ix <= 0x3c60_0000 {
         // |x| <= 2^-57: acos(x) = pi/2 - x rounds to pi/2.

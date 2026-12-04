@@ -13,3 +13,23 @@ pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
     }
     out
 }
+
+/// The rounding direction in FPCR (bits 22-23).
+#[inline(always)]
+pub(crate) fn rounding_mode() -> super::Rounding {
+    let fpcr: u64;
+    // SAFETY: reading FPCR has no side effects.
+    unsafe {
+        core::arch::asm!(
+            "mrs {r}, fpcr",
+            r = out(reg) fpcr,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    match (fpcr >> 22) & 3 {
+        0 => super::Rounding::Nearest,
+        1 => super::Rounding::Up,
+        2 => super::Rounding::Down,
+        _ => super::Rounding::TowardZero,
+    }
+}

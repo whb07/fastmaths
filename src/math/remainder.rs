@@ -19,7 +19,8 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     let ay_bits = hy & !SIGN_MASK;
 
     if ax_bits >= EXP_MASK || ay_bits > EXP_MASK || ay_bits == 0 {
-        return f64::NAN;
+        // A NaN argument (quieted), or x infinite or y zero (NaN, INVALID).
+        return super::domain_nan2(x, y);
     }
 
     // |x| <= |y|/2: the remainder is x. Compare 2|x| with |y| on the bits:

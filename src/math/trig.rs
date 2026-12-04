@@ -594,7 +594,28 @@ fn sincos_table_index_and_tail(absx: f64) -> (usize, f64) {
     // of the sum are that multiple's table index. Both subtractions are exact.
     let u = IBM_BIG + absx;
     let k = (u.to_bits() & 0xffff_ffff) as usize;
-    (k, absx - (u - IBM_BIG))
+    let tail = absx - (u - IBM_BIG);
+    // In a directed rounding mode the sum can round to a neighbour of the
+    // nearest multiple, leaving |tail| up to 1/128: beyond the kernels'
+    // polynomials (sin reached 5 ULP rounding upward). Step back.
+    if tail.abs() > 1.0 / 256.0 {
+        return nearest_table_point(k, tail);
+    }
+    (k, tail)
+}
+
+/// The table point one step from k towards x = point k + tail (exact: the
+/// new tail is smaller than the old one and a multiple of its ULP). Only a
+/// directed rounding mode leads here; as a branch the check adds no latency
+/// to the common path.
+#[cold]
+#[inline(always)]
+fn nearest_table_point(k: usize, tail: f64) -> (usize, f64) {
+    if tail > 0.0 {
+        (k + 1, tail - 1.0 / 128.0)
+    } else {
+        (k.saturating_sub(1), tail + 1.0 / 128.0)
+    }
 }
 
 #[inline(always)]
@@ -762,17 +783,25 @@ unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
 /// fdlibm's `rem_pio2` there. `k` is the high word of |x|.
 #[inline(always)]
 pub(super) fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
-    let (n, a, da) = if k < 0x4199_21fb {
+    let cody_waite = k < 0x4199_21fb;
+    let (n, a, da) = if cody_waite {
         reduce_sincos(x)
     } else {
         branred(x)
     };
-    if a.abs() <= 0.8 {
+    // branred's error is absolute (~2^-93): next to a multiple of pi/2, where
+    // the reduced argument is tiny, it is a large relative error (sin, cos
+    // and tan were 1e5 ULP off for x near CORE-MATH's hardest cases, as in
+    // glibc). rem_pio2's Payne-Hanek keeps full relative precision there;
+    // only about one random huge argument in a million needs it.
+    if a.abs() <= 0.8 && (cody_waite || a.abs() >= TWO_POW_M20) {
         (n, a, da)
     } else {
         rem_pio2(x)
     }
 }
+
+const TWO_POW_M20: f64 = f64::from_bits(0x3eb0_0000_0000_0000);
 
 #[inline(always)]
 fn reduce_sincos(x: f64) -> (i32, f64, f64) {

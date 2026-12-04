@@ -694,7 +694,16 @@ fn log_special(ix: u64) -> (u64, Option<f64>) {
         return (ix, Some(f64::INFINITY));
     }
     if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
-        return (ix, Some(f64::NAN));
+        let x = f64::from_bits(ix);
+        // A NaN (returned quieted), or x < 0 (NaN, INVALID).
+        return (
+            ix,
+            Some(if x.is_nan() {
+                x + x
+            } else {
+                super::domain_nan(x)
+            }),
+        );
     }
     // Positive subnormal: normalize on the bits (an FP `x * 2^52` here could be
     // speculated ahead of the checks above and raise OVERFLOW for huge x).

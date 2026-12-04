@@ -21,9 +21,13 @@ mpfr = ["rug"]
 soft-fma = []
 
 [dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
+# Benchmarks and the glibc comparisons (which load the system libm) do not
+# build for wasm; the rest of the test suite runs there under wasmtime.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = "0.5"
 libloading = "0.8"
-proptest = "1.6"
 
 [[bench]]
 name = "bench_exp"
@@ -247,6 +251,10 @@ harness = false
 
 [[bench]]
 name = "bench_tgamma"
+harness = false
+
+[[bench]]
+name = "vs_glibc"
 harness = false
 
 [profile.bench]

@@ -12,7 +12,8 @@ pub fn modf(x: f64) -> (f64, f64) {
 
     if e == 0x7ff {
         if (ux & 0x000f_ffff_ffff_ffffu64) != 0 {
-            return (f64::NAN, f64::NAN);
+            // NaN, quieted, in both parts.
+            return (x + x, x + x);
         }
         return (f64::from_bits(ux & SIGN_MASK), x);
     }

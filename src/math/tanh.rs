@@ -74,7 +74,7 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
             return mla::<HW>(x * z, mla::<HW>(z, 2.0 / 15.0, -1.0 / 3.0), x);
         }
         return if ax_bits > INF_BITS {
-            f64::NAN
+            x + x
         } else {
             copysign(1.0, x)
         };

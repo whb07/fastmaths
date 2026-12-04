@@ -209,7 +209,8 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
     let ay = hy & 0x7fff_ffff_ffff_ffffu64;
 
     if ay == 0 || ax >= EXP_MASK || ay > EXP_MASK {
-        return (f64::NAN, 0);
+        // A NaN argument (quieted), or x infinite or y zero (NaN, INVALID).
+        return (super::domain_nan2(x, y), 0);
     }
 
     // Fast path for normal y. Everything here is exact (integer arithmetic or

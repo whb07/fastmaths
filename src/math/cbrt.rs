@@ -1,101 +1,186 @@
-//! cbrt(x) implementation.
+//! cbrt(x): CORE-MATH's correctly rounded cube root.
 //!
-//! Splits exponent by 3, uses a polynomial for the mantissa, and refines with
-//! Newton iterations. This mirrors glibc/core-math style for accuracy and speed.
+//! SPDX-License-Identifier: MIT. Origin: core-math/src/binary64/cbrt/cbrt.c,
+//! Copyright (c) 2021-2022 Alexei Sibidanov; via the Rust port in rust-lang
+//! libm by Trevor Gross (2025). Adapted here: the products' rounding errors
+//! use the crate's per-build FMA dispatch, and the rounding mode is read
+//! only in the rare hard-case path (the fast path's rounding test checks the
+//! boundaries of every mode at once).
+//!
+//! x = zz 2^(3 et) with 1 <= |zz| < 8; a cubic polynomial and a cubic
+//! Newton step give cbrt(zz) to ~50 bits, a second (linear) step in
+//! double-double to ~100 bits as y1 + dy, and y1 is the rounded result
+//! unless dy is within 2^-75 of a rounding boundary (then a further step,
+//! and a short list of exceptional cases).
 
-use super::scalbn_internal;
+use super::arch::{Rounding, rounding_mode};
+use super::mul_err;
 
-const CBRT2: f64 = 1.259_921_049_894_873_164_8; // 2^(1/3)
-const SQR_CBRT2: f64 = 1.587_401_051_968_199_474_8; // 2^(2/3)
-const TWO_POW_1022: f64 = f64::from_bits(0x7fd0_0000_0000_0000);
-const TWO_POW_M1020: f64 = f64::from_bits(0x0030_0000_0000_0000);
-const TWO_POW_M18: f64 = f64::from_bits(0x3ed0_0000_0000_0000);
-const FACTOR: [f64; 5] = [1.0 / SQR_CBRT2, 1.0 / CBRT2, 1.0, CBRT2, SQR_CBRT2];
-
-#[inline]
-fn frexp(x: f64) -> (f64, i32) {
-    let mut ux = x.to_bits();
-    let mut exp = ((ux >> 52) & 0x7ff) as i32;
-    if exp == 0 {
-        if x == 0.0 {
-            return (x, 0);
-        }
-        ux = super::subnormal_times_2p54_bits(ux);
-        exp = ((ux >> 52) & 0x7ff) as i32 - 54;
-    }
-    let exp_out = exp - 1022;
-    let mant = f64::from_bits((ux & 0x000f_ffff_ffff_ffffu64) | (1022u64 << 52));
-    (mant, exp_out)
-}
-
-#[inline(always)]
-fn div_rem_3(x: i32) -> (i32, i32) {
-    // Truncating division by 3 via reciprocal multiply.
-    let sign = x >> 31;
-    let ux = ((x ^ sign) as u32).wrapping_sub(sign as u32);
-    let uq = ((ux as u64 * 0xaaaa_aaab_u64) >> 33) as i32;
-    let q = (uq ^ sign) - sign;
-    let r = x - q * 3;
-    (q, r)
-}
+const ESCALE: [f64; 3] = [
+    1.0,
+    f64::from_bits(0x3ff4_28a2_f98d_728b), // 2^(1/3)
+    f64::from_bits(0x3ff9_65fe_a53d_6e3d), // 2^(2/3)
+];
+// c0 + c1 z + c2 z^2 + c3 z^3 approximates z^(1/3) on [1, 2] (error < 9.2e-5).
+const C: [f64; 4] = [
+    f64::from_bits(0x3fe1_b0ba_bccf_ef9c),
+    f64::from_bits(0x3fe2_c9a3_e94d_1da5),
+    f64::from_bits(0xbfc4_dc30_b1a1_ddba),
+    f64::from_bits(0x3f97_a8d3_e4ec_9b07),
+];
+const U0: f64 = f64::from_bits(0x3fd5_5555_5555_5555); // 1/3
+const U1: f64 = f64::from_bits(0x3fcc_71c7_1c71_c71c); // 2/9
+const RSC: [f64; 6] = [1.0, -1.0, 0.5, -0.5, 0.25, -0.25];
+const TWO_M52: f64 = f64::from_bits(0x3cb0_0000_0000_0000);
+const TWO_M53: f64 = f64::from_bits(0x3ca0_0000_0000_0000);
+const TWO_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
+const TWO_M75: f64 = f64::from_bits(0x3b40_0000_0000_0000);
+const TWO_M98: f64 = f64::from_bits(0x39d0_0000_0000_0000);
+const SIG_MASK: u64 = (1 << 52) - 1;
 
 #[inline]
 pub fn cbrt(x: f64) -> f64 {
-    if x.is_nan() || x.is_infinite() || x == 0.0 {
-        return x;
+    dispatch_fma!(cbrt_impl, cbrt_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn cbrt_fma(x: f64) -> f64 {
+    cbrt_impl::<true>(x)
+}
+
+#[inline(always)]
+fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
+    let hx = x.to_bits();
+    let mut mant = hx & SIG_MASK;
+    let sign = hx >> 63;
+    let mut e = (hx >> 52) as u32 & 0x7ff;
+
+    if ((e + 1) & 0x7ff) < 2 {
+        let ix = hx & !(1 << 63);
+        if e == 0x7ff || ix == 0 {
+            // inf, NaN (quieted) or +-0.
+            return x + x;
+        }
+        // Subnormal: normalize the mantissa.
+        let nz = ix.leading_zeros() - 11;
+        mant <<= nz;
+        mant &= SIG_MASK;
+        e = e.wrapping_sub(nz - 1);
     }
 
-    let ax = x.abs();
-    let (xm, xe) = frexp(ax);
+    e = e.wrapping_add(3072);
+    let cvt1 = mant | (0x3ff << 52);
+    let et = e / 3;
+    let it = e % 3;
+    // zz = x 2^-(3 et') in [1, 8) with x's sign: 2^it times z in [1, 2).
+    let zz = f64::from_bits((cvt1 + (u64::from(it) << 52)) | (sign << 63));
+    let isc = f64::from_bits(ESCALE[it as usize].to_bits() | (sign << 63));
+    let z = f64::from_bits(cvt1);
 
-    let u = 0.354_895_765_043_919_86
-        + xm * (1.508_191_937_815_849
-            + xm * (-2.114_994_941_673_712_9
-                + xm * (2.446_931_225_635_344_3
-                    + xm * (-1.834_692_774_836_130_9
-                        + xm * (0.784_932_344_976_639_3 - 0.145_263_899_385_486_38 * xm)))));
+    // y ~ z^(1/3), then a cubic Newton step on f(y) = 1 - z/y^3.
+    let r = 1.0 / z;
+    let rr = r * RSC[((it as usize) << 1) | sign as usize];
+    let z2 = z * z;
+    let c0 = C[0] + z * C[1];
+    let c2 = C[2] + z * C[3];
+    let mut y = c0 + z2 * c2;
+    let mut y2 = y * y;
+    let mut h = y2 * (y * r) - 1.0;
+    y -= (h * y) * (U0 - U1 * h);
+    // y ~ zz^(1/3) and rr ~ 1/zz: a linear Newton step with y^3 in
+    // double-double (about 106 bits).
+    y *= isc;
+    y2 = y * y;
+    let y2l = mul_err::<HW>(y, y, y2);
+    let y3 = y2 * y;
+    let y3l = mul_err::<HW>(y, y2, y3) + y * y2l;
+    h = ((y3 - zz) + y3l) * rr;
+    let mut dy = h * (y * U0);
+    let mut y1 = y - dy;
+    dy = (y - y1) - dy;
 
-    let (q, r) = div_rem_3(xe);
-    let idx = (2 + r) as usize;
-    let t2 = u * u * u;
-    let ym = u * (t2 + 2.0 * xm) / (2.0 * t2 + xm) * FACTOR[idx];
-
-    let mut y = scalbn_internal(ym, q);
-    if x.is_sign_negative() {
-        y = -y;
+    // zz^(1/3) ~ y1 + dy: y1 is correctly rounded unless dy is close to a
+    // rounding boundary, 1/2 or 3/2 ULP(1) when rounding to nearest, 0 or
+    // 1 ULP(1) in the directed modes. All four are checked, so the mode is
+    // read only past this rare test.
+    let ady = dy.abs();
+    if (ady - TWO_M53).abs() < TWO_M75
+        || (ady - (TWO_M52 + TWO_M53)).abs() < TWO_M75
+        || ady < TWO_M75
+        || (ady - TWO_M52).abs() < TWO_M75
+    {
+        (y1, dy) = cbrt_hard_case::<HW>(y1, zz, rr, sign);
     }
 
-    if ax >= TWO_POW_1022 {
-        // y^3 can overflow here (y may round just above cbrt(DBL_MAX)), which
-        // turned the correction into -inf. Take the same Newton step on
-        // (x/8, y/2) and double it: power-of-two scaling is exact at this
-        // magnitude, so the result is what the unscaled step would give.
-        let h = 0.5 * y;
-        let h2 = h * h;
-        y += 2.0 * ((0.125 * x - h2 * h) / (3.0 * h2));
-        return y;
+    let mut cvt3 = y1.to_bits();
+    cvt3 = cvt3.wrapping_add((et.wrapping_sub(342).wrapping_sub(1023) as u64) << 52);
+    let m0 = cvt3 << 30;
+    let m1 = m0 >> 63;
+    if (m0 ^ m1) <= (1 << 30) {
+        // y1 may be an exact cube root carrying a rounding error: snap it.
+        let cvt4 = (y1.to_bits() + (164 << 15)) & 0xffff_ffff_ffff_0000;
+        if ((f64::from_bits(cvt4) - y1) - dy).abs() < TWO_M60 || zz.abs() == 1.0 {
+            cvt3 = (cvt3 + (1 << 15)) & 0xffff_ffff_ffff_0000;
+        }
     }
-    if ax < TWO_POW_M1020 {
-        // y^3 ~ x would be (nearly) subnormal: rounding it loses precision
-        // and raises a spurious UNDERFLOW. Take the step on (x * 2^54,
-        // y * 2^18) instead; both rescalings are done on the bits, exactly.
-        let ux = x.to_bits();
-        let xs = if (ux >> 52) & 0x7ff == 0 {
-            f64::from_bits(super::subnormal_times_2p54_bits(ux))
-        } else {
-            f64::from_bits(ux + (54u64 << 52))
-        };
-        let ys = f64::from_bits(y.to_bits() + (18u64 << 52));
-        let ys2 = ys * ys;
-        let c = (xs - ys2 * ys) / (3.0 * ys2);
-        return y + c * TWO_POW_M18;
+    f64::from_bits(cvt3)
+}
+
+/// One more Newton step, and the exceptional cases where even that is too
+/// close to a rounding boundary (for the current rounding mode).
+#[cold]
+#[inline(never)]
+fn cbrt_hard_case<const HW: bool>(y1: f64, zz: f64, rr: f64, sign: u64) -> (f64, f64) {
+    let mode = rounding_mode();
+    let off = if mode == Rounding::Nearest {
+        TWO_M53
+    } else {
+        0.0
+    };
+    let y2 = y1 * y1;
+    let y2l = mul_err::<HW>(y1, y1, y2);
+    let y3 = y2 * y1;
+    let y3l = mul_err::<HW>(y1, y2, y3) + y1 * y2l;
+    let h = ((y3 - zz) + y3l) * rr;
+    let mut dy = h * (y1 * U0);
+    let y = y1 - dy;
+    dy = (y1 - y) - dy;
+    let mut y1 = y;
+    let ady = dy.abs();
+    let ady0 = (ady - off).abs();
+    let ady1 = (ady - (TWO_M52 + off)).abs();
+    if ady0 < TWO_M98 || ady1 < TWO_M98 {
+        let azz = zz.abs();
+        // Cube roots this close to a rounding boundary, with the result.
+        if azz == f64::from_bits(0x4009_b782_23aa_307c) {
+            y1 = f64::from_bits(0x3ff7_9d15_d0e8_d59c).copysign(zz);
+        }
+        if azz == f64::from_bits(0x401a_202b_fc89_ddff) {
+            y1 = f64::from_bits(0x3ffd_e87a_a837_820f).copysign(zz);
+        }
+        if mode != Rounding::Nearest {
+            // Cube roots just above b (by under 2^-100): b rounded towards
+            // zero, b + ULP rounded away from it.
+            const WLIST: [(u64, u64); 7] = [
+                (0x3ff3_a9cc_d7f0_22db, 0x3ff1_2361_60ba_9b93),
+                (0x3ff7_845d_2faa_c6fe, 0x3ff2_3115_e657_e49c),
+                (0x3ffd_1ef8_1cbb_be71, 0x3ff3_88fb_44cd_cf5a),
+                (0x4000_a201_4f62_987c, 0x3ff4_6bcb_f47d_c1e8),
+                (0x400f_e18a_044a_5501, 0x3ff9_5dec_fec9_c904),
+                (0x401a_6bb8_c803_147b, 0x3ffe_0533_5a64_01de),
+                (0x401a_c853_8a03_1cbd, 0x3ffe_281d_8709_8de8),
+            ];
+            let away = (mode == Rounding::Up && sign == 0) || (mode == Rounding::Down && sign == 1);
+            for (a, b) in WLIST {
+                if azz == f64::from_bits(a) {
+                    let tmp = if away { TWO_M52 } else { 0.0 };
+                    y1 = (f64::from_bits(b) + tmp).copysign(zz);
+                }
+            }
+        }
     }
-    let y2 = y * y;
-    if y2 != 0.0 && y2.is_finite() {
-        let y3 = y2 * y;
-        y += (x - y3) / (3.0 * y2);
-    }
-    y
+    (y1, dy)
 }
 
 #[cfg(test)]

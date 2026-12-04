@@ -19,8 +19,12 @@ pub fn log10(x: f64) -> f64 {
     if ax == 0 {
         return f64::NEG_INFINITY;
     }
+    if ax > 0x7ff0_0000_0000_0000 {
+        return x + x;
+    }
     if (ux >> 63) != 0 {
-        return f64::NAN;
+        // x < 0: NaN, raising INVALID.
+        return super::domain_nan(x);
     }
     if ax >= 0x7ff0_0000_0000_0000 {
         return x + x;

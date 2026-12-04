@@ -62,3 +62,64 @@ pub(crate) fn fma_detected() -> bool {
         }
     }
 }
+
+/// Run-time SSE4.1 detection (for `roundsd`), cached like `fma_detected`.
+#[cfg(not(target_feature = "sse4.1"))]
+#[inline]
+pub(crate) fn sse41_detected() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    const UNKNOWN: u8 = 0;
+    const NO: u8 = 1;
+    const YES: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+    match STATE.load(Ordering::Relaxed) {
+        YES => true,
+        NO => false,
+        _ => {
+            let found = detect_sse41();
+            STATE.store(if found { YES } else { NO }, Ordering::Relaxed);
+            found
+        }
+    }
+}
+
+#[cfg(not(target_feature = "sse4.1"))]
+#[cold]
+fn detect_sse41() -> bool {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{__cpuid, has_cpuid};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::__cpuid;
+
+    #[cfg(target_arch = "x86")]
+    if !has_cpuid() {
+        return false;
+    }
+    // SAFETY: CPUID is available (always on x86_64, checked above on x86).
+    #[allow(unused_unsafe)]
+    let leaf1 = unsafe { __cpuid(1) };
+    leaf1.ecx & (1 << 19) != 0
+}
+
+/// The rounding direction in MXCSR (bits 13-14), which governs SSE
+/// arithmetic.
+#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn rounding_mode() -> super::Rounding {
+    let mut csr: u32 = 0;
+    // SAFETY: STMXCSR only stores MXCSR to the given address (SSE is
+    // available per the cfg).
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{p}]",
+            p = in(reg) &mut csr as *mut u32,
+            options(nostack, preserves_flags)
+        );
+    }
+    match (csr >> 13) & 3 {
+        0 => super::Rounding::Nearest,
+        1 => super::Rounding::Down,
+        2 => super::Rounding::Up,
+        _ => super::Rounding::TowardZero,
+    }
+}

@@ -688,7 +688,8 @@ pub fn pow(x: f64, y: f64) -> f64 {
         return 1.0;
     }
     if x.is_nan() || y.is_nan() {
-        return f64::NAN;
+        // A NaN argument, quieted.
+        return x + y;
     }
     if y.is_infinite() {
         let ax = x.abs();

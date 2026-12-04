@@ -30,7 +30,12 @@ pub fn log1p(x: f64) -> f64 {
             if x == -1.0 {
                 return f64::NEG_INFINITY;
             }
-            return f64::NAN;
+            // A negative NaN (returned quieted), or x < -1 (NaN, INVALID).
+            return if x.is_nan() {
+                x + x
+            } else {
+                super::domain_nan(x)
+            };
         }
         if ax < 0x3e20_0000 {
             let _ = TWO54 + x;

@@ -20,11 +20,7 @@ const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 pub fn cosh(x: f64) -> f64 {
     let ux = x.to_bits() & !SIGN_MASK;
     if ux >= EXP_MASK {
-        return if ux > EXP_MASK {
-            f64::NAN
-        } else {
-            f64::INFINITY
-        };
+        return if ux > EXP_MASK { x + x } else { f64::INFINITY };
     }
     if ux < TINY_BITS {
         // x*x/2 < 2^-111 below 2^-55: return 1 directly (as glibc does) so

@@ -82,12 +82,46 @@ fn split(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
+/// x rounded to an integer r with |x - r| <= 1/2 in every rounding mode
+/// (ties to even when rounding to nearest), for finite x.
+///
+/// `rint` rounds in the current mode, so a directed mode can return a
+/// neighbour up to 1 away, outside the reduced range callers' polynomials
+/// cover (tgamma was 10^15 ULP off rounding upward); that is stepped back.
 #[inline(always)]
 pub(crate) fn roundeven_finite(x: f64) -> f64 {
-    rint(x)
+    let r = rint(x);
+    if (x - r).abs() > 0.5 {
+        return nearest_integer_from(x, r);
+    }
+    r
+}
+
+/// The integer one step from r towards x. Only a directed rounding mode
+/// leads here; as a branch the check adds no latency to the common path.
+#[cold]
+#[inline(always)]
+fn nearest_integer_from(x: f64, r: f64) -> f64 {
+    if x > r { r + 1.0 } else { r - 1.0 }
 }
 
 #[inline(always)]
 pub(crate) fn asdouble(x: u64) -> f64 {
     f64::from_bits(x)
+}
+
+/// The NaN of a domain error, raising INVALID: super::domain_nan(x) is 0/0 for
+/// finite x and NaN from inf - inf otherwise; a NaN x comes back quieted.
+#[allow(clippy::eq_op)]
+#[inline(always)]
+pub(crate) fn domain_nan(x: f64) -> f64 {
+    (x - x) / (x - x)
+}
+
+/// domain_nan for two arguments (fmod, remainder): (x y) / (x y) is NaN,
+/// raising INVALID, for x infinite or y zero, and a NaN argument quieted.
+#[allow(clippy::eq_op)]
+#[inline(always)]
+pub(crate) fn domain_nan2(x: f64, y: f64) -> f64 {
+    (x * y) / (x * y)
 }

@@ -34,7 +34,7 @@ pub fn exp10(x: f64) -> f64 {
     if abstop.wrapping_sub(0x3c7) >= 0x407 - 0x3c7 {
         if !x.is_finite() {
             return if x.is_nan() {
-                f64::NAN
+                x + x
             } else if x.is_sign_positive() {
                 f64::INFINITY
             } else {
