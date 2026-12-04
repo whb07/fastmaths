@@ -1,9 +1,10 @@
 //! hypot(x,y) implementation.
 //!
 //! Scales inputs to avoid overflow/underflow, orders by magnitude, then computes
-//! sqrt(x^2+y^2) with guarded squaring. This follows fdlibm-style stable formulas.
+//! sqrt(x^2+y^2) with a correction for the rounding of the sum of squares:
+//! exact (double-double) with FMA, glibc's correction terms without.
 
-use super::{fma_available, fma_internal, sqrt};
+use super::{mul_err, residual, sqrt, two_sum};
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
 const LARGE_VAL: f64 = f64::from_bits(0x5fe0_0000_0000_0000); // 2^511
@@ -11,16 +12,21 @@ const TINY_VAL: f64 = f64::from_bits(0x2340_0000_0000_0000); // 2^-459
 const EPS: f64 = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
 
 #[inline(always)]
-fn kernel(ax: f64, ay: f64) -> f64 {
-    if fma_available() {
-        let t1 = ay + ay;
-        let t2 = ax - ay;
-        if t1 >= ax {
-            return sqrt(fma_internal(t1, ax, t2 * t2));
-        }
-        return sqrt(fma_internal(ax, ax, ay * ay));
+fn kernel<const HW: bool>(ax: f64, ay: f64) -> f64 {
+    if HW {
+        // ax^2 + ay^2 exactly as sh + sl (FMA recovers the products'
+        // errors), h = sqrt(sh), and the first-order correction from the
+        // exact residual sh - h^2: the result is rounded essentially once.
+        // (sqrt(fma(ax, ax, ay * ay)) alone misrounded ~13% of inputs.)
+        let p = ax * ax;
+        let q = ay * ay;
+        let (sh, se) = two_sum(p, q);
+        let sl = se + (mul_err::<HW>(ax, ax, p) + mul_err::<HW>(ay, ay, q));
+        let h = sqrt(sh);
+        return h + (residual::<HW>(h, h, sh) + sl) / (h + h);
     }
 
+    // glibc's correction for the rounding of ax^2 + ay^2 without FMA.
     let mut h = sqrt(ax * ax + ay * ay);
     let (t1, t2) = if h <= 2.0 * ay {
         let delta = h - ay;
@@ -39,6 +45,17 @@ fn kernel(ax: f64, ay: f64) -> f64 {
 
 #[inline]
 pub fn hypot(x: f64, y: f64) -> f64 {
+    dispatch_fma!(hypot_impl, hypot_fma, x, y)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn hypot_fma(x: f64, y: f64) -> f64 {
+    hypot_impl::<true>(x, y)
+}
+
+#[inline(always)]
+fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
     let mut ax = x.abs();
     let mut ay = y.abs();
 
@@ -61,20 +78,20 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         if ay <= ax * EPS {
             return ax + ay;
         }
-        return kernel(ax * SCALE, ay * SCALE) / SCALE;
+        return kernel::<HW>(ax * SCALE, ay * SCALE) / SCALE;
     }
     if ay < TINY_VAL {
         if ax >= ay / EPS {
             return ax + ay;
         }
-        let res = kernel(ax / SCALE, ay / SCALE) * SCALE;
+        let res = kernel::<HW>(ax / SCALE, ay / SCALE) * SCALE;
         return res;
     }
     if ay <= ax * EPS {
         return ax + ay;
     }
 
-    kernel(ax, ay)
+    kernel::<HW>(ax, ay)
 }
 
 #[cfg(test)]

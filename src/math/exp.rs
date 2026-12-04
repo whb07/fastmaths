@@ -275,10 +275,10 @@ pub(super) const EXP_TAB_U64: [u64; 256] = [
 
 const EXP_TABLE_BITS: u32 = 7;
 const N: u64 = 1u64 << EXP_TABLE_BITS;
-const INV_LN2_N: f64 = f64::from_bits(0x3ff71547652b82fe) * 128.0;
-const NEG_LN2_HI_N: f64 = f64::from_bits(0xbf762e42fefa0000);
-const NEG_LN2_LO_N: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
-const SHIFT: f64 = f64::from_bits(0x4338000000000000);
+pub(super) const INV_LN2_N: f64 = f64::from_bits(0x3ff71547652b82fe) * 128.0;
+pub(super) const NEG_LN2_HI_N: f64 = f64::from_bits(0xbf762e42fefa0000);
+pub(super) const NEG_LN2_LO_N: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
+pub(super) const SHIFT: f64 = f64::from_bits(0x4338000000000000);
 
 const EXP_C2: f64 = f64::from_bits(0x3fdffffffffffdbd);
 const EXP_C3: f64 = f64::from_bits(0x3fc555555555543c);

@@ -8,6 +8,24 @@
 
 #![allow(clippy::excessive_precision)]
 
+/// Calls `$impl::<true>` when hardware FMA may be used (through a
+/// `#[target_feature(enable = "fma")]` wrapper on x86) and `$impl::<false>`
+/// otherwise.
+macro_rules! dispatch_fma {
+    ($impl:ident, $fma:ident, $($arg:expr),*) => {{
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if super::fma_available() {
+            // SAFETY: fma_available() checked that the CPU supports FMA.
+            return unsafe { $fma($($arg),*) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if super::fma_available() {
+            return $impl::<true>($($arg),*);
+        }
+        $impl::<false>($($arg),*)
+    }};
+}
+
 mod acos;
 mod acosh;
 mod arch;
@@ -37,6 +55,7 @@ mod fmod;
 mod gamma;
 mod hypot;
 mod ilogb;
+mod invtrig_data;
 mod log;
 mod log10;
 mod log1p;
@@ -106,7 +125,8 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, fasttwosum, roundeven_finite, two_sum,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, fasttwosum, mla, mul_err, residual,
+    roundeven_finite, two_sum,
 };
 
 // ========= bit helpers =========
@@ -139,7 +159,9 @@ fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
 /// built with the `fma` target feature, e.g. `-C target-cpu=native` or
 /// `x86-64-v3`). On other x86 builds it is detected at run time, so a generic
 /// build no longer executes FMA instructions (SIGILL) on CPUs without them.
-/// The `soft-fma` feature forces the software paths.
+/// The `soft-fma` feature forces the software paths. Other targets have no
+/// hardware FMA path, so there is nothing to ask.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
 #[inline(always)]
 fn fma_available() -> bool {
     if cfg!(feature = "soft-fma") {
@@ -152,10 +174,6 @@ fn fma_available() -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         cfg!(target_feature = "fma") || arch::fma_detected()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
-    {
-        false
     }
 }
 

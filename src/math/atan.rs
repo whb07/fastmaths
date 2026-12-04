@@ -1,116 +1,137 @@
-//! atan(x) implementation.
+//! atan(x) implementation, and the double-double core shared with atan2.
 //!
-//! Uses argument reduction: atan(x) = pi/2 - atan(1/x) for large |x| and odd
-//! polynomial approximation on a small interval. Coefficients are fdlibm-derived
-//! minimax fits.
+//! Table-driven reduction in double-double: a = |x| (or 1/|x|) is reduced
+//! against a nearby table point c, atan(a) = atan(c) + atan(t) with
+//! t = (a - c) / (1 + a c) and |t| <= 1/128, so atan(t) needs only a short
+//! odd polynomial. t and the final sum are kept in double-double and atan(c)
+//! comes from a double-double table, so the result is rounded essentially
+//! once (correctly rounded except in rare hard cases).
+//! - |x| <= 1: c = i/64.
+//! - 1 < |x| <= 128: c = |x| rounded to 5 fraction bits (the index comes from
+//!   the bits, so no division is needed to pick it).
+//! - |x| > 128: atan(|x|) = pi/2 - atan(1/|x|) with c = 0.
 
-use super::hi_word;
-use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+use super::invtrig_data::{ACOT_I64, ATAN_GRID, ATAN_I64};
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, two_sum};
 
-pub(super) const ATANHI: [f64; 4] = [
-    4.636_476_090_008_060_935_15e-01,
-    FRAC_PI_4,
-    9.827_937_232_473_290_540_82e-01,
-    FRAC_PI_2,
-];
+const C3: f64 = 1.0 / 3.0;
+const C5: f64 = 1.0 / 5.0;
+const C7: f64 = 1.0 / 7.0;
+const C9: f64 = 1.0 / 9.0;
+const TWO46: f64 = 70_368_744_177_664.0;
 
-pub(super) const ATANLO: [f64; 4] = [
-    2.269_877_745_296_168_709_24e-17,
-    3.061_616_997_868_383_017_93e-17,
-    1.390_331_103_123_099_845_16e-17,
-    6.123_233_995_736_766_035_87e-17,
-];
-
-pub(super) const AT: [f64; 11] = [
-    3.333_333_333_333_293_180_27e-01,
-    -1.999_999_999_987_648_324_76e-01,
-    1.428_571_427_250_346_637_11e-01,
-    -1.111_111_040_546_235_578_80e-01,
-    9.090_887_133_436_506_561_96e-02,
-    -7.691_876_205_044_829_994_95e-02,
-    6.661_073_137_387_531_206_69e-02,
-    -5.833_570_133_790_573_486_45e-02,
-    4.976_877_994_615_932_360_17e-02,
-    -3.653_157_274_421_691_552_70e-02,
-    1.628_582_011_536_578_236_23e-02,
-];
-
+/// atan(p / q) for 0 <= p <= q (both double-doubles, q > 0), or with `swap`,
+/// pi/2 - atan(p / q) = atan(q / p), as an unevaluated sum (h, l).
+///
+/// `ratio` is any approximation of p / q in [0, 1]; it only picks the table
+/// point c = i/64, and the result stays accurate if c is a neighbour of the
+/// nearest point (as it can be in directed rounding modes).
+///
+/// The caller keeps p and q away from the underflow range: p / q >= 2^-70
+/// or p = 0, and q in [2^-70, 2^70].
 #[inline(always)]
-fn mul_add_fast(a: f64, b: f64, c: f64) -> f64 {
-    a * b + c
+pub(super) fn atan_frac_dd<const HW: bool>(
+    ph: f64,
+    pl: f64,
+    qh: f64,
+    ql: f64,
+    ratio: f64,
+    swap: bool,
+) -> (f64, f64) {
+    // c = ratio rounded to a multiple of 1/64: adding 2^46 (ULP 2^-6) rounds
+    // it, in any rounding mode to a neighbour, so c is in [0, 1] and the
+    // index i = 64 c (the low mantissa bits of s) is in 0..=64.
+    let s = ratio + TWO46;
+    let c = s - TWO46;
+    let i = (s.to_bits() & 0x7f) as usize;
+    let (th, tail) = atan_reduced::<HW>(ph, pl, qh, ql, c);
+    if swap {
+        sum_dd(ACOT_I64[i.min(64)], -th, -tail)
+    } else {
+        sum_dd(ATAN_I64[i.min(64)], th, tail)
+    }
+}
+
+/// atan(t) for t = (p - c q) / (q + c p), as th + tail with th the leading
+/// term, for |t| <= ~1/128.
+#[inline(always)]
+fn atan_reduced<const HW: bool>(ph: f64, pl: f64, qh: f64, ql: f64, c: f64) -> (f64, f64) {
+    // Numerator and denominator as double-doubles (the products' rounding
+    // errors recovered exactly). Only the denominator's high part is on the
+    // critical path to the division.
+    let cp = c * ph;
+    let (dh, de) = two_sum(qh, cp);
+    let inv = 1.0 / dh;
+    let dl = de + (ql + mul_err::<HW>(c, ph, cp) + c * pl);
+    let cq = c * qh;
+    let (nh, ne) = two_sum(ph, -cq);
+    let nl = ne + (pl - mul_err::<HW>(c, qh, cq) - c * ql);
+    let th = nh * inv;
+    let tl = (residual::<HW>(th, dh, nh) + nl - th * dl) * inv;
+    // atan(t) = t - t z (1/3 - z/5 + z^2/7 - z^3/9) with z = t^2; the next
+    // term is below 2^-70 relative for |t| <= 1/128. Estrin form for a
+    // shorter dependency chain.
+    let z = th * th;
+    let z2 = z * z;
+    let poly = mla::<HW>(z2, mla::<HW>(-z, C9, C7), mla::<HW>(-z, C5, C3));
+    (th, mla::<HW>(-th * z, poly, tl))
+}
+
+/// (bh + bl) + (th + tail) as an unevaluated sum, for |bh| >= |th| or
+/// bh = 0 (table values are at least 1/64 > |t| unless 0), so the fast
+/// two-sum is exact.
+#[inline(always)]
+fn sum_dd((bh, bl): (f64, f64), th: f64, tail: f64) -> (f64, f64) {
+    let mut e = 0.0;
+    let h = fasttwosum(bh, th, &mut e);
+    (h, e + (bl + tail))
 }
 
 #[inline]
 pub fn atan(x: f64) -> f64 {
-    let hx = hi_word(x) as i32;
-    let ix = hx & 0x7fff_ffff;
+    dispatch_fma!(atan_impl, atan_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn atan_fma(x: f64) -> f64 {
+    atan_impl::<true>(x)
+}
+
+#[inline(always)]
+fn atan_impl<const HW: bool>(x: f64) -> f64 {
+    let ux = x.to_bits();
+    let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffff);
+    let ix = (ax.to_bits() >> 32) as u32;
 
     if ix >= 0x4410_0000 {
-        if ix > 0x7ff0_0000 {
+        // |x| >= 2^66, inf or NaN: atan is pi/2 rounded (or NaN).
+        if ax.is_nan() {
             return x + x;
         }
-        return if hx > 0 {
-            ATANHI[3] + ATANLO[3]
-        } else {
-            -ATANHI[3] - ATANLO[3]
-        };
+        let r = PIO2_HI + PIO2_LO;
+        return if ux >> 63 != 0 { -r } else { r };
     }
-
     if ix < 0x3e40_0000 {
+        // |x| < 2^-27: atan(x) = x - x^3/3 rounds to x.
         return x;
     }
 
-    let mut id: i32 = -1;
-    let mut ax = x.abs();
-    if ix >= 0x3fdc_0000 {
-        if ix < 0x3ff3_0000 {
-            if ix < 0x3fe6_0000 {
-                id = 0;
-                ax = (2.0 * ax - 1.0) / (2.0 + ax);
-            } else {
-                id = 1;
-                ax = (ax - 1.0) / (ax + 1.0);
-            }
-        } else if ix < 0x4003_8000 {
-            id = 2;
-            ax = (ax - 1.5) / (1.0 + 1.5 * ax);
-        } else {
-            id = 3;
-            ax = -1.0 / ax;
-        }
-    }
-
-    let z = ax * ax;
-    let w = z * z;
-    let s1 = z * mul_add_fast(
-        w,
-        mul_add_fast(
-            w,
-            mul_add_fast(
-                w,
-                mul_add_fast(w, mul_add_fast(w, AT[10], AT[8]), AT[6]),
-                AT[4],
-            ),
-            AT[2],
-        ),
-        AT[0],
-    );
-    let s2 = w * mul_add_fast(
-        w,
-        mul_add_fast(
-            w,
-            mul_add_fast(w, mul_add_fast(w, AT[9], AT[7]), AT[5]),
-            AT[3],
-        ),
-        AT[1],
-    );
-
-    let res = if id < 0 {
-        ax - ax * (s1 + s2)
+    let (h, l) = if ax <= 1.0 {
+        atan_frac_dd::<HW>(ax, 0.0, 1.0, 0.0, ax, false)
+    } else if ax <= 128.0 {
+        // c = |x| rounded to 5 fraction bits (on the bits), atan(|x|) =
+        // atan(c) + atan((|x| - c) / (1 + |x| c)), with |t| <= 1/128 since
+        // |x - c| <= c / 64. |x| - c is exact.
+        let cb = (ax.to_bits() + (1 << 46)) & !((1u64 << 47) - 1);
+        let k = ((cb >> 47) - (0x3ff << 5)) as usize;
+        let (th, tail) = atan_reduced::<HW>(ax, 0.0, 1.0, 0.0, f64::from_bits(cb));
+        sum_dd(ATAN_GRID[k.min(224)], th, tail)
     } else {
-        let t = mul_add_fast(ax, s1 + s2, -ATANLO[id as usize]);
-        ATANHI[id as usize] - (t - ax)
+        // atan(|x|) = pi/2 - atan(1/|x|), with 1/|x| < 1/128 used directly.
+        atan_frac_dd::<HW>(1.0, 0.0, ax, 0.0, 0.0, true)
     };
-
-    if hx < 0 { -res } else { res }
+    // Apply the sign of x on the bits: a branch here mispredicts on mixed
+    // signs.
+    f64::from_bits((h + l).to_bits() | (ux & 0x8000_0000_0000_0000))
 }

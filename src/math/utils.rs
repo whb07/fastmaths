@@ -29,6 +29,59 @@ pub(crate) fn fasttwosum(x: f64, y: f64, e: &mut f64) -> f64 {
     s
 }
 
+// Double-double kernels specialised on whether a hardware FMA may be used
+// (`HW`), so that code built without the `fma` target feature dispatches once
+// per call (see `fma_available`) instead of once per operation, and without
+// FMA uses Dekker's exact product rather than the slow software FMA.
+// `HW = true` may only be instantiated when `fma_available()` holds.
+
+/// a * b + c: one fused operation when `HW`, else a multiply and an add. For
+/// polynomial terms, where last-bit differences stay below the final rounding.
+#[inline(always)]
+pub(crate) fn mla<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    if HW {
+        // SAFETY: HW is only true when the CPU supports FMA (see above).
+        return unsafe { super::fma_hw(a, b, c) };
+    }
+    a * b + c
+}
+
+/// The exact rounding error a * b - p of p = RN(a * b): one FMA when `HW`,
+/// else Dekker's product (for |a|, |b| < 2^995 and a * b far from underflow).
+#[inline(always)]
+pub(crate) fn mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    if HW {
+        // SAFETY: HW is only true when the CPU supports FMA (see above).
+        return unsafe { super::fma_hw(a, b, -p) };
+    }
+    let (ah, al) = split(a);
+    let (bh, bl) = split(b);
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
+/// c - a * b, exactly when the result is representable and c - RN(a * b)
+/// is exact (a division or square-root residual): one FMA when `HW`.
+#[inline(always)]
+pub(crate) fn residual<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    if HW {
+        // SAFETY: HW is only true when the CPU supports FMA (see above).
+        return unsafe { super::fma_hw(-a, b, c) };
+    }
+    let p = a * b;
+    (c - p) - mul_err::<false>(a, b, p)
+}
+
+/// Veltkamp split of a into 26- and 27-bit halves, a = hi + lo exactly.
+#[inline(always)]
+fn split(a: f64) -> (f64, f64) {
+    let t = SPLIT * a;
+    let hi = t - (t - a);
+    (hi, a - hi)
+}
+
 #[inline(always)]
 pub(crate) fn roundeven_finite(x: f64) -> f64 {
     rint(x)

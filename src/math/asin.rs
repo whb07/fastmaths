@@ -1,56 +1,123 @@
-//! asin(x) implementation.
+//! asin(x) implementation, and the double-double core shared with acos.
 //!
-//! Uses a rational approximation r(z)=P(z)/Q(z) for |x|≤0.5 and transforms
-//! asin(x)=pi/2-2*asin(sqrt((1-|x|)/2)) for |x|>0.5. Polynomial degrees and
-//! constants are fdlibm-style.
+//! asin(s) = s g(s^2) with g(w) = asin(sqrt(w)) / sqrt(w), which is smooth
+//! on [0, 1/4]: a degree-8 Taylor polynomial around the nearest w_j = j/64
+//! (|w - w_j| <= 1/128) with the leading two terms in double-double.
+//! - |x| < 1/2: asin(x) = x g(x^2), with no division or square root.
+//! - |x| >= 1/2: asin(|x|) = pi/2 - 2 asin(s), s = sqrt(z), z = (1 - |x|)/2
+//!   exact; g(z) is evaluated while the square root is in flight.
+//!
+//! The products and final sums are double-double, so the result is rounded
+//! essentially once (correctly rounded except in rare hard cases).
 
-use super::{PIO2_HI, PIO2_LO, hi_word, lo_word, sqrt, with_hi_lo};
+use super::invtrig_data::ASIN_G;
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt, two_sum};
 
-const P_S0: f64 = 1.666_666_666_666_666_574_15e-01;
-const P_S1: f64 = -3.255_658_186_224_009_154_05e-01;
-const P_S2: f64 = 2.012_125_321_348_629_258_81e-01;
-const P_S3: f64 = -4.005_553_450_067_941_140_27e-02;
-const P_S4: f64 = 7.915_349_942_898_145_321_76e-04;
-const P_S5: f64 = 3.479_331_075_960_211_675_70e-05;
-const Q_S1: f64 = -2.403_394_911_734_414_218_78e+00;
-const Q_S2: f64 = 2.020_945_760_233_505_694_71e+00;
-const Q_S3: f64 = -6.882_839_716_054_532_930_30e-01;
-const Q_S4: f64 = 7.703_815_055_590_193_527_91e-02;
+const TWO46: f64 = 70_368_744_177_664.0;
 
-#[inline]
-fn comp_r(z: f64) -> f64 {
-    let p = z * (P_S0 + z * (P_S1 + z * (P_S2 + z * (P_S3 + z * (P_S4 + z * P_S5)))));
-    let q = 1.0 + z * (Q_S1 + z * (Q_S2 + z * (Q_S3 + z * Q_S4)));
-    p / q
+/// g(w) = asin(sqrt(w)) / sqrt(w) for w = wh + wl in [0, 1/4] (|wl| <=
+/// ULP(wh)), as an unevaluated sum (h, l) with h in [1, 2 pi / 6].
+///
+/// `s` is wh + 2^46 rounded (the caller may fold the addition into an
+/// earlier operation): with ULP(2^46) = 2^-6 it rounds wh to c, a multiple
+/// of 1/64 (in any rounding mode to a neighbour of the nearest one), and its
+/// low mantissa bits are the table index j = 64 c in 0..=16.
+#[inline(always)]
+fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
+    let c = s - TWO46;
+    let g = &ASIN_G[((s.to_bits() & 0x1f) as usize).min(16)];
+    // d = wh - c is exact for the nearest c (Sterbenz); the two-sum keeps
+    // it exact in directed rounding modes too.
+    let (d, de) = two_sum(wh, -c);
+    let d2 = d * d;
+    let d4 = d2 * d2;
+    // G2 + G3 d + ... + G8 d^6 (Estrin).
+    let q = mla::<HW>(
+        d4,
+        mla::<HW>(d2, g[10], mla::<HW>(d, g[9], g[8])),
+        mla::<HW>(d2, mla::<HW>(d, g[7], g[6]), mla::<HW>(d, g[5], g[4])),
+    );
+    // G0 + G1 d in double-double (G0 >= 1 > |G1 d|, so the fast two-sum is
+    // exact); wl and de enter through the derivative G1 + 2 G2 d. The low
+    // terms not depending on q are summed first, so only one operation
+    // follows the polynomial.
+    let p1 = g[2] * d;
+    let low = (wl + de) * (g[2] + 2.0 * g[4] * d);
+    let mut e = 0.0;
+    let hi = fasttwosum(g[0], p1, &mut e);
+    let early = e + (g[1] + (mul_err::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
+    (hi, mla::<HW>(d2, q, early))
+}
+
+/// asin(a) for 2^-60 <= a < 1/2 as an unevaluated sum: a g(a^2).
+#[inline(always)]
+pub(super) fn asin_small_dd<const HW: bool>(a: f64) -> (f64, f64) {
+    let p = a * a;
+    let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(a, a, p), mla::<HW>(a, a, TWO46));
+    let h = a * gh;
+    (h, mla::<HW>(a, gl, mul_err::<HW>(a, gh, h)))
+}
+
+/// asin(s) for s = sqrt((1 - a) / 2), 1/2 <= a < 1, as an unevaluated sum.
+/// asin(a) = pi/2 - 2 asin(s) and acos(a) = 2 asin(s).
+#[inline(always)]
+pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
+    // z = (1 - a) / 2 is exact (Sterbenz, then halving); z + 2^46 is formed
+    // from a directly (one rounding of the same exact value). sqrt(z) =
+    // sh + sl with z - sh^2 exact, and asin(s) = s g(z) in double-double.
+    let z = (1.0 - a) * 0.5;
+    let (gh, gl) = asin_g_dd::<HW>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO46));
+    let sh = sqrt(z);
+    let sl = residual::<HW>(sh, sh, z) / (sh + sh);
+    let h = sh * gh;
+    (h, mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h) + sl * gh))
 }
 
 #[inline]
-pub fn asin(mut x: f64) -> f64 {
-    let hx = hi_word(x);
-    let ix = hx & 0x7fff_ffff;
+pub fn asin(x: f64) -> f64 {
+    dispatch_fma!(asin_impl, asin_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn asin_fma(x: f64) -> f64 {
+    asin_impl::<true>(x)
+}
+
+#[inline(always)]
+fn asin_impl<const HW: bool>(x: f64) -> f64 {
+    let ux = x.to_bits();
+    let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffff);
+    let ix = (ax.to_bits() >> 32) as u32;
     if ix >= 0x3ff0_0000 {
-        let lx = lo_word(x);
-        if ((ix - 0x3ff0_0000) | lx) == 0 {
+        if ax == 1.0 {
             return x * PIO2_HI + f64::from_bits(0x3870_0000_0000_0000);
         }
         return f64::NAN;
     }
-    if ix < 0x3fe0_0000 {
-        if ix < 0x3e50_0000 {
-            return x;
+    if ix < 0x3e50_0000 {
+        // |x| < 2^-26: asin(x) = x + x^3/6 rounds to x.
+        return x;
+    }
+    let r = if ax < 0.5 {
+        // a g(a^2) rounded once: a gh + a gl in one fused operation, or
+        // with the product's error added explicitly.
+        let p = ax * ax;
+        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(ax, ax, p), mla::<HW>(ax, ax, TWO46));
+        if HW {
+            mla::<HW>(ax, gh, ax * gl)
+        } else {
+            let h = ax * gh;
+            h + mla::<HW>(ax, gl, mul_err::<HW>(ax, gh, h))
         }
-        return x + x * comp_r(x * x);
-    }
-
-    let z = (1.0 - x.abs()) * 0.5;
-    let s = sqrt(z);
-    let r = comp_r(z);
-    if ix >= 0x3fef_3333 {
-        x = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
     } else {
-        let f = with_hi_lo(hi_word(s), 0);
-        let c = (z - f * f) / (s + f);
-        x = 0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f));
-    }
-    if (hx >> 31) != 0 { -x } else { x }
+        // pi/2 - 2 asin(s); 2 asin(s) <= pi/3 < pi/2, so the fast two-sum is
+        // exact.
+        let (h, l) = asin_half_angle_dd::<HW>(ax);
+        let mut e = 0.0;
+        let rh = fasttwosum(PIO2_HI, -2.0 * h, &mut e);
+        rh + mla::<HW>(-2.0, l, e + PIO2_LO)
+    };
+    // Sign of x on the bits: a branch here mispredicts on mixed signs.
+    f64::from_bits(r.to_bits() | (ux & 0x8000_0000_0000_0000))
 }

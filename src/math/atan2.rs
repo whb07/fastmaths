@@ -1,10 +1,11 @@
 //! atan2(y,x) implementation.
 //!
 //! Handles quadrants, signed zeros, and infinities explicitly, then reduces to
-//! atan(y/x) using the atan polynomial core. Matches glibc sign/edge behavior.
+//! atan(|y|/|x|) using atan's double-double core. Matches glibc sign/edge
+//! behavior.
 
-use super::atan::{AT, ATANHI, ATANLO};
-use super::{PIO2_HI, atan, fma_internal, two_sum};
+use super::atan::atan_frac_dd;
+use super::{PIO2_HI, atan, fasttwosum, fma_internal};
 
 const PI: f64 = core::f64::consts::PI;
 const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
@@ -127,77 +128,43 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return atan2_unusual(y, x, ey, ex);
     }
 
-    // y / x as a double-double, atan of it as a double-double, and the
+    dispatch_fma!(atan2_common, atan2_common_fma, y, x, ex)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn atan2_common_fma(y: f64, x: f64, ex: i32) -> f64 {
+    atan2_common::<true>(y, x, ex)
+}
+
+/// atan2 for nonzero finite y, x with exponents within 64 of each other and
+/// |y| >= 2^-900; `ex` is x's biased exponent.
+#[inline(always)]
+fn atan2_common<const HW: bool>(y: f64, x: f64, ex: i32) -> f64 {
+    // atan2 is invariant under scaling both operands by a power of two:
+    // scale (exactly, on the bits) so |x| is in [1, 2) and |y| in
+    // [2^-64, 2^66). Then theta = atan(|y| / |x|) in double-double, with the
     // quadrant shift by pi also in double-double, rounded once at the end.
     // (Rounding atan(y/x) to a double first and then adding pi reached
     // 1.26 ULP for x < 0.)
-    let rh = y / x;
-    let rl = fma_internal(-rh, x, y) / x;
-    let (zh, zl) = atan_dd(rh, rl);
-    if x.is_sign_positive() {
-        return zh + zl;
-    }
-    let (ph, pl) = if y.is_sign_negative() {
-        (-PI, -PI_LO)
+    let shift = ((ex - 0x3ff) as i64) << 52;
+    let ay = f64::from_bits((y.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_sub(shift as u64));
+    let ax = f64::from_bits((x.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_sub(shift as u64));
+    let (h, l) = if ay <= ax {
+        atan_frac_dd::<HW>(ay, 0.0, ax, 0.0, ay / ax, false)
     } else {
-        (PI, PI_LO)
+        atan_frac_dd::<HW>(ax, 0.0, ay, 0.0, ax / ay, true)
     };
-    let (sh, se) = two_sum(ph, zh);
-    sh + (se + (pl + zl))
-}
-
-/// atan(rh + rl) as a double-double, for 2^-66 < |rh| < 2^66 with |rl| at
-/// most half an ULP of rh. Same reduction and polynomial as `atan`, but the
-/// reduced argument t = (a - c) / (1 + c a) and the final sum c' + t - t S
-/// are kept in double-double; only the small t * S term is single precision.
-#[inline(always)]
-fn atan_dd(rh: f64, rl: f64) -> (f64, f64) {
-    let neg = rh.is_sign_negative();
-    let (ah, al) = if neg { (-rh, -rl) } else { (rh, rl) };
-    let ix = (ah.to_bits() >> 32) as u32;
-
-    // Reduced argument (th, tl) and interval id (-1: no reduction).
-    let (id, th, tl) = if ix < 0x3fdc_0000 {
-        // |r| < 7/16
-        (-1, ah, al)
-    } else if ix < 0x4003_8000 {
-        // 7/16 <= |r| < 39/16: t = (a - c) / (1 + c a). a - c is exact
-        // (Sterbenz: c/2 <= a <= 2c on each interval).
-        let (id, c) = if ix < 0x3fe6_0000 {
-            (0, 0.5)
-        } else if ix < 0x3ff3_0000 {
-            (1, 1.0)
-        } else {
-            (2, 1.5)
-        };
-        let nh = ah - c;
-        let pc = c * ah;
-        let pc_err = fma_internal(c, ah, -pc);
-        let (dh, de) = two_sum(1.0, pc);
-        let dl = de + pc_err + c * al;
-        let th = nh / dh;
-        let tl = (fma_internal(-th, dh, nh) + al - th * dl) / dh;
-        (id, th, tl)
+    // pi - theta for x < 0. (A branch-free select of 0 or pi measured
+    // slower here, even with random signs.)
+    let r = if x.is_sign_positive() {
+        h + l
     } else {
-        // |r| >= 39/16: t = -1 / a.
-        let q = 1.0 / ah;
-        let ql = (fma_internal(-q, ah, 1.0) - q * al) * q;
-        (3, -q, -ql)
+        let mut e = 0.0;
+        let sh = fasttwosum(PI, -h, &mut e);
+        sh + (e + (PI_LO - l))
     };
-
-    let z = th * th;
-    let w = z * z;
-    let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
-    let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
-    // atan(t) = t - t * S with |S| < 0.07.
-    let tail = tl - th * (s1 + s2);
-    let (h, l) = if id < 0 {
-        two_sum(th, tail)
-    } else {
-        let (sh, se) = two_sum(ATANHI[id as usize], th);
-        (sh, se + (ATANLO[id as usize] + tail))
-    };
-    if neg { (-h, -l) } else { (h, l) }
+    if y.is_sign_negative() { -r } else { r }
 }
 
 /// atan2 for far-apart exponents or tiny y, avoiding intermediate overflow

@@ -1,63 +1,66 @@
 //! acos(x) implementation.
 //!
-//! Uses a rational approximation for |x|≤0.5 and the standard fdlibm transform
-//! around sqrt((1±x)/2) for |x|>0.5. Constants include split pi/2 hi/lo parts
-//! for extra precision.
+//! Uses asin's double-double core: acos(x) = pi/2 - asin(x) for |x| < 1/2,
+//! and acos(x) = 2 asin(s) or pi - 2 asin(s) with s = sqrt((1 - |x|) / 2)
+//! for x >= 1/2 or x <= -1/2. The additions of pi/2 and pi are also in
+//! double-double, so the result is rounded essentially once.
 
-use super::{PIO2_HI, PIO2_LO, sqrt};
-const PS0: f64 = 1.666_666_666_666_666_574_15e-01;
-const PS1: f64 = -3.255_658_186_224_009_154_05e-01;
-const PS2: f64 = 2.012_125_321_348_629_258_81e-01;
-const PS3: f64 = -4.005_553_450_067_941_140_27e-02;
-const PS4: f64 = 7.915_349_942_898_145_321_76e-04;
-const PS5: f64 = 3.479_331_075_960_211_675_70e-05;
-const QS1: f64 = -2.403_394_911_734_414_218_78e+00;
-const QS2: f64 = 2.020_945_760_233_505_694_71e+00;
-const QS3: f64 = -6.882_839_716_054_532_930_30e-01;
-const QS4: f64 = 7.703_815_055_590_193_527_91e-02;
+use super::asin::{asin_half_angle_dd, asin_small_dd};
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla};
 
-#[inline]
-fn r(z: f64) -> f64 {
-    let p = z * (PS0 + z * (PS1 + z * (PS2 + z * (PS3 + z * (PS4 + z * PS5)))));
-    let q = 1.0 + z * (QS1 + z * (QS2 + z * (QS3 + z * QS4)));
-    p / q
-}
+const PI_HI: f64 = core::f64::consts::PI;
+const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 
 #[inline]
 pub fn acos(x: f64) -> f64 {
+    dispatch_fma!(acos_impl, acos_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn acos_fma(x: f64) -> f64 {
+    acos_impl::<true>(x)
+}
+
+#[inline(always)]
+fn acos_impl<const HW: bool>(x: f64) -> f64 {
     let x1p_120 = f64::from_bits(0x3870_0000_0000_0000);
-    let hx = (x.to_bits() >> 32) as u32;
-    let ix = hx & 0x7fff_ffff;
+    let ux = x.to_bits();
+    let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffff);
+    let ix = (ax.to_bits() >> 32) as u32;
 
     if ix >= 0x3ff0_0000 {
-        let lx = x.to_bits() as u32;
-        if ((ix - 0x3ff0_0000) | lx) == 0 {
-            if (hx >> 31) != 0 {
-                return 2.0 * PIO2_HI + x1p_120;
-            }
-            return 0.0;
+        if ax == 1.0 {
+            return if x < 0.0 {
+                2.0 * PIO2_HI + x1p_120
+            } else {
+                0.0
+            };
         }
         return f64::NAN;
     }
-
-    if ix < 0x3fe0_0000 {
-        if ix <= 0x3c60_0000 {
-            return PIO2_HI + x1p_120;
-        }
-        return PIO2_HI - (x - (PIO2_LO - x * r(x * x)));
+    if ix <= 0x3c60_0000 {
+        // |x| <= 2^-57: acos(x) = pi/2 - x rounds to pi/2.
+        return PIO2_HI + x1p_120;
     }
 
-    if (hx >> 31) != 0 {
-        let z = (1.0 + x) * 0.5;
-        let s = sqrt(z);
-        let w = r(z) * s - PIO2_LO;
-        return 2.0 * (PIO2_HI - (s + w));
+    if ax < 0.5 {
+        // pi/2 - asin(x), asin(x) = sign(x) asin(|x|): asin(|x|) < 1/2 <
+        // pi/2, so the fast two-sum is exact.
+        let (h, l) = asin_small_dd::<HW>(ax);
+        let (h, l) = if ux >> 63 == 0 { (-h, -l) } else { (h, l) };
+        let mut e = 0.0;
+        let r = fasttwosum(PIO2_HI, h, &mut e);
+        return r + (e + (PIO2_LO + l));
     }
-
-    let z = (1.0 - x) * 0.5;
-    let s = sqrt(z);
-    let df = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
-    let c = (z - df * df) / (s + df);
-    let w = r(z) * s + c;
-    2.0 * (df + w)
+    // 2 asin(s) for x > 0, pi - 2 asin(s) for x < 0 (2 asin(s) <= pi/3, so
+    // the fast two-sum is exact). A branch-free select of 0 or pi measured
+    // slower than this branch, as in atan2.
+    let (h, l) = asin_half_angle_dd::<HW>(ax);
+    if ux >> 63 == 0 {
+        return 2.0 * h + 2.0 * l;
+    }
+    let mut e = 0.0;
+    let r = fasttwosum(PI_HI, -2.0 * h, &mut e);
+    r + (e + mla::<HW>(-2.0, l, PI_LO))
 }
