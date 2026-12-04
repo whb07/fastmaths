@@ -125,3 +125,16 @@ pub(crate) fn domain_nan(x: f64) -> f64 {
 pub(crate) fn domain_nan2(x: f64, y: f64) -> f64 {
     (x * y) / (x * y)
 }
+
+/// Exact fused multiply-add for code specialised on `HW` (see `mla`): the
+/// hardware instruction when `HW`, else the exact software fma (unlike
+/// `mla`, never a separately rounded multiply and add).
+#[inline(always)]
+pub(crate) fn fma_t<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    if HW {
+        // SAFETY: HW is only true when the CPU supports FMA (see above).
+        return unsafe { super::fma_hw(a, b, c) };
+    }
+    super::fma::fma_soft(a, b, c)
+}

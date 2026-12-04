@@ -6,7 +6,7 @@
 
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
-use super::{asdouble, copysign, fasttwosum, fma_internal, two_sum};
+use super::{asdouble, copysign, fasttwosum, fma_t, two_sum};
 use core::hint::black_box;
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
@@ -32,11 +32,11 @@ const EPS_X4: f64 = f64::from_bits(0x3cad_0000_0000_0000); // 0x1.dp-53
 const EPS_TINY: f64 = f64::from_bits(0x3980_0000_0000_0000); // 0x1p-103
 
 #[inline(always)]
-fn muldd_acc(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
+fn muldd_acc<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahlh = ch * xl;
     let alhh = cl * xh;
     let ahhh = ch * xh;
-    let mut ahhl = fma_internal(ch, xh, -ahhh);
+    let mut ahhl = fma_t::<HW>(ch, xh, -ahhh);
     ahhl += alhh + ahlh;
     let chh = ahhh + ahhl;
     *l = (ahhh - chh) + ahhl;
@@ -44,31 +44,31 @@ fn muldd_acc(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn muldd_acc2(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
+fn muldd_acc2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahlh = ch * xl;
     let alhh = cl * xh;
     let ahhh = ch * xh;
-    let mut ahhl = fma_internal(ch, xh, -ahhh);
+    let mut ahhl = fma_t::<HW>(ch, xh, -ahhh);
     ahhl += alhh + ahlh;
     fasttwosum(ahhh, ahhl, l)
 }
 
 #[inline(always)]
-fn mulddd3(xh: f64, xl: f64, ch: f64, l: &mut f64) -> f64 {
+fn mulddd3<const HW: bool>(xh: f64, xl: f64, ch: f64, l: &mut f64) -> f64 {
     let hh = xh * ch;
-    *l = fma_internal(ch, xh, -hh) + xl * ch;
+    *l = fma_t::<HW>(ch, xh, -hh) + xl * ch;
     hh
 }
 
 #[inline(always)]
-fn polydd3(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
+fn polydd3<const HW: bool>(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
     let mut i = n - 1;
     let mut cl = 0.0;
     let mut ch = fasttwosum(c[i][0], *l, &mut cl);
     cl += c[i][1];
     while i > 0 {
         i -= 1;
-        ch = muldd_acc2(xh, xl, ch, cl, &mut cl);
+        ch = muldd_acc2::<HW>(xh, xl, ch, cl, &mut cl);
         let mut tl = 0.0;
         let th = fasttwosum(c[i][0], ch, &mut tl);
         ch = th;
@@ -79,14 +79,14 @@ fn polydd3(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn as_atanh_zero(x: f64) -> f64 {
+fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
     let x2 = x * x;
-    let x2l = fma_internal(x, x, -x2);
+    let x2l = fma_t::<HW>(x, x, -x2);
     let y2 = x2 * (CL[0] + x2 * (CL[1] + x2 * (CL[2] + x2 * (CL[3] + x2 * (CL[4])))));
     let mut y2v = y2;
-    let mut y1 = polydd3(x2, x2l, CH.len(), CH, &mut y2v);
-    y1 = mulddd3(y1, y2v, x, &mut y2v);
-    y1 = muldd_acc2(x2, x2l, y1, y2v, &mut y2v);
+    let mut y1 = polydd3::<HW>(x2, x2l, CH.len(), CH, &mut y2v);
+    y1 = mulddd3::<HW>(y1, y2v, x, &mut y2v);
+    y1 = muldd_acc2::<HW>(x2, x2l, y1, y2v, &mut y2v);
     let mut y1e = 0.0;
     let y0 = fasttwosum(x, y1, &mut y1e);
     let mut y2e = 0.0;
@@ -118,8 +118,19 @@ fn atanh_special(x: f64, aix: u64) -> f64 {
     0.0 / (x + -x)
 }
 
-#[inline(always)]
+#[inline]
 pub fn atanh(x: f64) -> f64 {
+    dispatch_fma!(atanh_impl, atanh_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn atanh_fma(x: f64) -> f64 {
+    atanh_impl::<true>(x)
+}
+
+#[inline(always)]
+fn atanh_impl<const HW: bool>(x: f64) -> f64 {
     let ax = x.abs();
     let aix = (ax).to_bits();
     if aix == 0 {
@@ -131,23 +142,23 @@ pub fn atanh(x: f64) -> f64 {
 
     if aix < SMALL_BITS {
         if aix < TINY_BITS {
-            return fma_internal(x, f64::from_bits(0x3c80_0000_0000_0000), x);
+            return fma_t::<HW>(x, f64::from_bits(0x3c80_0000_0000_0000), x);
         }
         let x2 = x * x;
-        let dx2 = fma_internal(x, x, -x2);
+        let dx2 = fma_t::<HW>(x, x, -x2);
         let x4 = x2 * x2;
         let x3 = x2 * x;
         let x8 = x4 * x4;
-        let dx3 = fma_internal(x2, x, -x3) + dx2 * x;
+        let dx3 = fma_t::<HW>(x2, x, -x3) + dx2 * x;
         let p = (SMALL_C[0] + x2 * SMALL_C[1])
             + x4 * (SMALL_C[2] + x2 * SMALL_C[3])
             + x8 * ((SMALL_C[4] + x2 * SMALL_C[5])
                 + x4 * (SMALL_C[6] + x2 * SMALL_C[7])
                 + x8 * SMALL_C[8]);
-        let t = fma_internal(x2, p, SMALL_T);
+        let t = fma_t::<HW>(x2, p, SMALL_T);
         let mut pl = 0.0;
         let mut ph = fasttwosum(SMALL_BASE, t, &mut pl);
-        ph = muldd_acc(ph, pl, x3, dx3, &mut pl);
+        ph = muldd_acc::<HW>(ph, pl, x3, dx3, &mut pl);
         let mut tl = 0.0;
         ph = fasttwosum(x, ph, &mut tl);
         pl += tl;
@@ -157,7 +168,7 @@ pub fn atanh(x: f64) -> f64 {
         if lb == ub {
             return lb;
         }
-        return as_atanh_zero(x);
+        return as_atanh_zero::<HW>(x);
     }
 
     // 0.25 <= |x| < 1: atanh = ln((1 + |x|) / (1 - |x|)) / 2, with the
@@ -167,7 +178,7 @@ pub fn atanh(x: f64) -> f64 {
     let (nh, nl) = two_sum(1.0, ax);
     let (dh, dl) = two_sum(1.0, -ax);
     let qh = nh / dh;
-    let ql = (fma_internal(-qh, dh, nh) + nl - qh * dl) / dh;
-    let (lh, ll) = ln_of_dd(qh, ql);
+    let ql = (fma_t::<HW>(-qh, dh, nh) + nl - qh * dl) / dh;
+    let (lh, ll) = ln_of_dd::<HW>(qh, ql);
     copysign(0.5 * (lh + ll), x)
 }

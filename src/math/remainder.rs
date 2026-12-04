@@ -3,17 +3,23 @@
 //! Implements IEEE-754 remainder with ties-to-even quotient selection. Internally
 //! uses remquo-style reduction to compute both remainder and rounding direction.
 
-use super::fmod;
+use super::fmod::{into_sig_exp, reduction};
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
-const MAX_HALF: u64 = 0x7fe0_0000_0000_0000u64;
+const SIG_BITS: u32 = 52;
 
+/// x - n y with n the integer nearest x / y (ties to even), exactly.
+///
+/// On the significands as integers: |x| mod 2|y| gives both |x| mod |y| and
+/// the parity of the quotient (whether it is at least |y|), so the choice
+/// between r and r - |y| and the conversion back are done once, in integer
+/// arithmetic.
 #[inline(always)]
 pub fn remainder(x: f64, y: f64) -> f64 {
     let hx = x.to_bits();
     let hy = y.to_bits();
-    let sx = hx >> 63;
+    let sx = hx & SIGN_MASK;
 
     let ax_bits = hx & !SIGN_MASK;
     let ay_bits = hy & !SIGN_MASK;
@@ -23,12 +29,7 @@ pub fn remainder(x: f64, y: f64) -> f64 {
         return super::domain_nan2(x, y);
     }
 
-    // |x| <= |y|/2: the remainder is x. Compare 2|x| with |y| on the bits:
-    // `ay * 0.5` is inexact for odd subnormal y (spurious UNDERFLOW and
-    // INEXACT). Doubling a subnormal shifts its bits left (carrying into the
-    // exponent correctly); doubling a normal adds 1 to the exponent, which
-    // for the largest exponent gives an inf/NaN pattern that still compares
-    // greater than any finite |y|.
+    // |x| <= |y| / 2: the remainder is x (2|x| on the bits).
     let ax2_bits = if ax_bits < (1u64 << 52) {
         ax_bits << 1
     } else {
@@ -37,38 +38,35 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     if ax2_bits <= ay_bits {
         return x;
     }
-    let ay = y.abs();
-    let mut r = if ay_bits < MAX_HALF {
-        let t = fmod(x, y + y).abs();
-        if t + t > ay {
-            let mut v = t - ay;
-            if v + v >= ay {
-                v -= ay;
-            } else if v == 0.0 {
-                v = 0.0;
-            }
-            v
-        } else {
-            t
-        }
-    } else {
-        let mut v = x.abs();
-        let y_half = ay * 0.5;
-        if v > y_half {
-            v -= ay;
-            if v >= y_half {
-                v -= ay;
-            } else if v == 0.0 {
-                v = 0.0;
-            }
-        }
-        v
-    };
 
-    if sx != 0 {
-        r = -r;
+    let (num, ex) = into_sig_exp(ax_bits);
+    let (div, ey) = into_sig_exp(ay_bits);
+    if ex < ey {
+        // |y| / 2 < |x| < |y|: n = +-1 and |x| - |y| is exact (Sterbenz).
+        let r = f64::from_bits(ax_bits) - f64::from_bits(ay_bits);
+        return f64::from_bits(r.to_bits() ^ sx);
     }
-    r
+    // |x| mod 2|y|, in units of |y|'s significand ULP.
+    let r2 = reduction(num, ex - ey, div << 1);
+    let (r, odd) = if r2 >= div {
+        (r2 - div, true)
+    } else {
+        (r2, false)
+    };
+    // |r| <= |y| / 2, the exact half rounding n to even.
+    let twice = r << 1;
+    let (m, flip) = if twice > div || (twice == div && odd) {
+        (div - r, SIGN_MASK)
+    } else {
+        (r, 0)
+    };
+    if m == 0 {
+        return f64::from_bits(sx);
+    }
+    let ilog = 63 - m.leading_zeros();
+    let shift = ey.min(SIG_BITS - ilog);
+    let bits = (m << shift) + (((ey - shift) as u64) << SIG_BITS);
+    f64::from_bits((sx ^ flip) | bits)
 }
 
 #[cfg(test)]

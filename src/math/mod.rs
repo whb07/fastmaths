@@ -126,7 +126,7 @@ pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
     LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, domain_nan, domain_nan2, fasttwosum,
-    mla, mul_err, residual, roundeven_finite, two_sum,
+    fma_t, mla, mul_err, residual, roundeven_finite, two_sum,
 };
 
 // For tests: the rounding-mode reader and the bit-level nearbyint, which

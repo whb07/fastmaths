@@ -5,7 +5,7 @@
 
 use super::exp::{exp_dd, exp_nontiny as exp};
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
-use super::{fma_internal, two_sum};
+use super::{fma_t, two_sum};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
@@ -16,8 +16,19 @@ const SMALL_BITS: u64 = SMALL.to_bits();
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
-#[inline(always)]
+#[inline]
 pub fn cosh(x: f64) -> f64 {
+    dispatch_fma!(cosh_impl, cosh_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn cosh_fma(x: f64) -> f64 {
+    cosh_impl::<true>(x)
+}
+
+#[inline(always)]
+fn cosh_impl<const HW: bool>(x: f64) -> f64 {
     let ux = x.to_bits() & !SIGN_MASK;
     if ux >= EXP_MASK {
         return if ux > EXP_MASK { x + x } else { f64::INFINITY };
@@ -35,9 +46,9 @@ pub fn cosh(x: f64) -> f64 {
         // (e^x + e^-x) / 2 with e^x as a double-double, rounded once (the
         // single-double form reached 1.01 ULP). No cancellation: both terms
         // are positive.
-        let (eh, el) = exp_dd(ax);
+        let (eh, el) = exp_dd::<HW>(ax);
         let inv = 1.0 / eh;
-        let inv_lo = (fma_internal(-inv, eh, 1.0) - inv * el) * inv;
+        let inv_lo = (fma_t::<HW>(-inv, eh, 1.0) - inv * el) * inv;
         let (sh, sl) = two_sum(eh, inv);
         return 0.5 * (sh + (sl + (el + inv_lo)));
     }
@@ -47,7 +58,7 @@ pub fn cosh(x: f64) -> f64 {
     // e^ax overflows from EXP_HI on, but 0.5 * e^ax stays finite up to
     // SINH_OVERFLOW (~710.4759); there cosh(x) == |sinh(x)| in double precision.
     if ax <= SINH_OVERFLOW {
-        return half_exp_near_overflow(ax);
+        return half_exp_near_overflow::<HW>(ax);
     }
     f64::INFINITY
 }

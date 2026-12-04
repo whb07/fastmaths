@@ -5,7 +5,7 @@
 //! error below 1 ULP in difficult regions. Constants and tables are sourced from
 //! glibc/core-math (see glibc/ directory).
 
-use super::{asdouble, exp, expm1, fasttwosum, fma_internal, roundeven_finite};
+use super::{asdouble, exp, expm1, fasttwosum, fma_t, roundeven_finite};
 use super::{copysign, floor, rint};
 
 // === ddcoremath helpers (ported) ===
@@ -40,28 +40,28 @@ fn sumdd(xh: f64, xl: f64, yh: f64, yl: f64, e: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn muldd2(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
+fn muldd2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * xh;
-    *l = (ch * xl + cl * xh) + fma_internal(ch, xh, -ahhh);
+    *l = (ch * xl + cl * xh) + fma_t::<HW>(ch, xh, -ahhh);
     ahhh
 }
 
 #[inline(always)]
-fn mulddd2(x: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
+fn mulddd2<const HW: bool>(x: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * x;
-    *l = cl * x + fma_internal(ch, x, -ahhh);
+    *l = cl * x + fma_t::<HW>(ch, x, -ahhh);
     ahhh
 }
 
 #[inline(always)]
-fn polydd2(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
+fn polydd2<const HW: bool>(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
     let mut i = n - 1;
     let mut cl = 0.0;
     let mut ch = fasttwosum(c[i][0], *l, &mut cl);
     cl += c[i][1];
     while i > 0 {
         i -= 1;
-        ch = muldd2(xh, xl, ch, cl, &mut cl);
+        ch = muldd2::<HW>(xh, xl, ch, cl, &mut cl);
         ch = fastsum(c[i][0], c[i][1], ch, cl, &mut cl);
     }
     *l = cl;
@@ -69,29 +69,57 @@ fn polydd2(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn polyddd(x: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
+fn polyddd<const HW: bool>(x: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
     let mut i = n - 1;
     let mut cl = 0.0;
     let mut ch = fasttwosum(c[i][0], *l, &mut cl);
     cl += c[i][1];
     while i > 0 {
         i -= 1;
-        ch = mulddd2(x, ch, cl, &mut cl);
+        ch = mulddd2::<HW>(x, ch, cl, &mut cl);
         ch = sumdd(c[i][0], c[i][1], ch, cl, &mut cl);
     }
     *l = cl;
     ch
 }
 
+/// The degree-4 case of `polydddfst` (c0 + c1 z + ... + (c4 + l) z^4 with
+/// double-double coefficients), as a Horner scheme in z^2 over the pairs
+/// c0 + c1 z and c2 + c3 z: two dependent double-double steps instead of
+/// four. The callers' coefficients (LGAMMA_CH over their z ranges) satisfy
+/// |c_i| > 1.5 |c_{i+1} z|, and each pair exceeds the rest by a factor 5, so
+/// every fast sum is exact; the double-double rounding errors (~2^-100) stay
+/// far below the callers' error bounds (~2^-63).
 #[inline(always)]
-fn polydddfst(x: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
+fn polydd5_pairs<const HW: bool>(z: f64, c: &[[f64; 2]], l: &mut f64) -> f64 {
+    let z2h = z * z;
+    let z2l = fma_t::<HW>(z, z, -z2h);
+    let mut t = 0.0;
+    let p1 = mulddd2::<HW>(z, c[1][0], c[1][1], &mut t);
+    let mut e0l = 0.0;
+    let e0h = fastsum(c[0][0], c[0][1], p1, t, &mut e0l);
+    let p3 = mulddd2::<HW>(z, c[3][0], c[3][1], &mut t);
+    let mut e2l = 0.0;
+    let e2h = fastsum(c[2][0], c[2][1], p3, t, &mut e2l);
+    let mut e4l = 0.0;
+    let e4h = fasttwosum(c[4][0], *l, &mut e4l);
+    e4l += c[4][1];
+    let m = muldd2::<HW>(e4h, e4l, z2h, z2l, &mut t);
+    let mut rl = 0.0;
+    let rh = fastsum(e2h, e2l, m, t, &mut rl);
+    let m = muldd2::<HW>(rh, rl, z2h, z2l, &mut t);
+    fastsum(e0h, e0l, m, t, l)
+}
+
+#[inline(always)]
+fn polydddfst<const HW: bool>(x: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64 {
     let mut i = n - 1;
     let mut cl = 0.0;
     let mut ch = fasttwosum(c[i][0], *l, &mut cl);
     cl += c[i][1];
     while i > 0 {
         i -= 1;
-        ch = mulddd2(x, ch, cl, &mut cl);
+        ch = mulddd2::<HW>(x, ch, cl, &mut cl);
         ch = fastsum(c[i][0], c[i][1], ch, cl, &mut cl);
     }
     *l = cl;
@@ -4386,7 +4414,7 @@ fn as_lgamma_database(x: f64, mut f: f64) -> f64 {
     f
 }
 
-fn as_logd(x: f64, l: &mut f64) -> f64 {
+fn as_logd<const HW: bool>(x: f64, l: &mut f64) -> f64 {
     let mut t = (x).to_bits();
     let mut ex = (t >> 52) as i32;
     if ex == 0 {
@@ -4410,9 +4438,9 @@ fn as_logd(x: f64, l: &mut f64) -> f64 {
     let r = LOG_R1[i1] * LOG_R2[i2];
     let tf = asdouble(t);
     let o = r * tf;
-    let dxl = fma_internal(r, tf, -o);
+    let dxl = fma_t::<HW>(r, tf, -o);
     let dxh = o - 1.0;
-    let dx = fma_internal(r, tf, -1.0);
+    let dx = fma_t::<HW>(r, tf, -1.0);
     let dx2 = dx * dx;
     let f = dx2 * ((LOG_C[0] + dx * LOG_C[1]) + dx2 * (LOG_C[2] + dx * LOG_C[3]));
     let lt = (LOG_L1[i1][1] + LOG_L2[i2][1]) + ed * f64::from_bits(0x3fe62e42fef80000);
@@ -4424,7 +4452,7 @@ fn as_logd(x: f64, l: &mut f64) -> f64 {
     lh
 }
 
-fn as_logd_accurate(x: f64, l: &mut f64, l2: &mut f64) -> f64 {
+fn as_logd_accurate<const HW: bool>(x: f64, l: &mut f64, l2: &mut f64) -> f64 {
     let mut t = (x).to_bits();
     let mut ex = (t >> 52) as i32;
     if ex == 0 {
@@ -4448,14 +4476,14 @@ fn as_logd_accurate(x: f64, l: &mut f64, l2: &mut f64) -> f64 {
     let r = LOG_R1[i1] * LOG_R2[i2];
     let tf = asdouble(t);
     let o = r * tf;
-    let dxl = fma_internal(r, tf, -o);
+    let dxl = fma_t::<HW>(r, tf, -o);
     let mut dxh = o - 1.0;
 
     let mut dxl2 = 0.0;
     dxh = fasttwosum(dxh, dxl, &mut dxl2);
     let mut fl = dxh * (LOG_C_ACC[6][0] + dxh * (LOG_C_ACC[7][0] + dxh * LOG_C_ACC[8][0]));
-    let mut fh = polydd2(dxh, dxl2, 6, &LOG_C_ACC, &mut fl);
-    fh = muldd2(dxh, dxl2, fh, fl, &mut fl);
+    let mut fh = polydd2::<HW>(dxh, dxl2, 6, &LOG_C_ACC, &mut fl);
+    fh = muldd2::<HW>(dxh, dxl2, fh, fl, &mut fl);
 
     let s2 = LOG_H1[i1][2] + LOG_H2[i2][2];
     let s1 = LOG_H1[i1][1] + LOG_H2[i2][1];
@@ -4477,7 +4505,7 @@ fn as_logd_accurate(x: f64, l: &mut f64, l2: &mut f64) -> f64 {
     l0
 }
 #[inline(never)]
-fn as_sinpipid(mut x: f64, l: &mut f64) -> f64 {
+fn as_sinpipid<const HW: bool>(mut x: f64, l: &mut f64) -> f64 {
     x -= 0.5;
     let ax = x.abs();
     let sx = ax * 128.0;
@@ -4487,13 +4515,13 @@ fn as_sinpipid(mut x: f64, l: &mut f64) -> f64 {
     if kx < 2 {
         let z = 0.5 - ax;
         let z2 = z * z;
-        let z2l = fma_internal(z, z, -z2);
+        let z2l = fma_t::<HW>(z, z, -z2);
         let mut fl = z2 * (SINPID_CL_NEAR[0] + z2 * (SINPID_CL_NEAR[1] + z2 * SINPID_CL_NEAR[2]));
         let mut e = 0.0;
         let mut fh = fasttwosum(SINPID_C_NEAR[0], fl, &mut fl);
         fl += SINPID_C_NEAR[1];
-        fh = muldd2(z2, z2l, fh, fl, &mut fl);
-        fh = mulddd2(z, fh, fl, &mut fl);
+        fh = muldd2::<HW>(z2, z2l, fh, fl, &mut fl);
+        fh = mulddd2::<HW>(z, fh, fl, &mut fl);
         fh = fasttwosum(z, fh, &mut e);
         fl += e;
         *l = fl;
@@ -4517,21 +4545,21 @@ fn as_sinpipid(mut x: f64, l: &mut f64) -> f64 {
     let mut ql = 0.0;
     let qh = fasttwosum(SINPID_S_COEFF[0], q, &mut ql);
     ql += s0;
-    ch = muldd2(qh, ql, ch, cl, &mut cl);
+    ch = muldd2::<HW>(qh, ql, ch, cl, &mut cl);
     let mut tl = 0.0;
     let mut th = fasttwosum(SINPID_C_COEFF[0], p, &mut tl);
     tl += c0;
-    th = mulddd2(d, th, tl, &mut tl);
+    th = mulddd2::<HW>(d, th, tl, &mut tl);
     let mut pl = 0.0;
-    let ph = muldd2(th, tl, sh, sl, &mut pl);
+    let ph = muldd2::<HW>(th, tl, sh, sl, &mut pl);
     ch = fastsum(ch, cl, ph, pl, &mut cl);
-    ch = mulddd2(d, ch, cl, &mut cl);
+    ch = mulddd2::<HW>(d, ch, cl, &mut cl);
     sh = fastsum(sh, sl, ch, cl, l);
     sh
 }
 
 #[inline(never)]
-fn as_sinpipid_accurate(mut x: f64, l: &mut f64) -> f64 {
+fn as_sinpipid_accurate<const HW: bool>(mut x: f64, l: &mut f64) -> f64 {
     x -= 0.5;
     x = x.abs();
     x *= 128.0;
@@ -4546,18 +4574,18 @@ fn as_sinpipid_accurate(mut x: f64, l: &mut f64) -> f64 {
     let mut cl = STPI[ky as usize][0];
 
     let d2h = d * d;
-    let d2l = fma_internal(d, d, -d2h);
+    let d2l = fma_t::<HW>(d, d, -d2h);
     let mut pl = 0.0;
-    let mut ph = polydd2(d2h, d2l, SINPID_ACC_C.len(), &SINPID_ACC_C, &mut pl);
+    let mut ph = polydd2::<HW>(d2h, d2l, SINPID_ACC_C.len(), &SINPID_ACC_C, &mut pl);
     let mut ql = 0.0;
-    let mut qh = polydd2(d2h, d2l, SINPID_ACC_S.len(), &SINPID_ACC_S, &mut ql);
+    let mut qh = polydd2::<HW>(d2h, d2l, SINPID_ACC_S.len(), &SINPID_ACC_S, &mut ql);
 
-    ph = mulddd2(d, ph, pl, &mut pl);
-    ph = muldd2(sh, sl, ph, pl, &mut pl);
-    qh = muldd2(ch, cl, qh, ql, &mut ql);
+    ph = mulddd2::<HW>(d, ph, pl, &mut pl);
+    ph = muldd2::<HW>(sh, sl, ph, pl, &mut pl);
+    qh = muldd2::<HW>(ch, cl, qh, ql, &mut ql);
 
     ch = fastsum(qh, ql, ph, pl, &mut cl);
-    ch = mulddd2(d, ch, cl, &mut cl);
+    ch = mulddd2::<HW>(d, ch, cl, &mut cl);
     sh = fastsum(sh, sl, ch, cl, l);
     sh
 }
@@ -4653,16 +4681,16 @@ const LGAMMA_ASYM_C_SMALL: [[f64; 2]; 13] = [
 ];
 
 #[inline(never)]
-fn as_lgamma_asym(xh: f64, xl: &mut f64) -> f64 {
+fn as_lgamma_asym<const HW: bool>(xh: f64, xl: &mut f64) -> f64 {
     let zh = 1.0 / xh;
     let dz = *xl * zh;
-    let zl = (fma_internal(zh, -xh, 1.0) - dz) * zh;
+    let zl = (fma_t::<HW>(zh, -xh, 1.0) - dz) * zh;
     let mut ll = 0.0;
-    let mut lh = as_logd(xh, &mut ll);
+    let mut lh = as_logd::<HW>(xh, &mut ll);
     ll += dz;
-    lh = muldd2(xh - 0.5, *xl, lh - 1.0, ll, &mut ll);
+    lh = muldd2::<HW>(xh - 0.5, *xl, lh - 1.0, ll, &mut ll);
     let mut z2l = 0.0;
-    let z2h = muldd2(zh, zl, zh, zl, &mut z2l);
+    let z2h = muldd2::<HW>(zh, zl, zh, zl, &mut z2l);
     let x2 = z2h * z2h;
     let mut fh;
     let mut fl;
@@ -4673,7 +4701,7 @@ fn as_lgamma_asym(xh: f64, xl: &mut f64) -> f64 {
         let q2 = c[4][0] + z2h * c[5][0];
         let q4 = c[6][0] + z2h * c[7][0];
         fl = z2h * (q0 + x2 * (q2 + x2 * q4));
-        fh = polydd2(z2h, z2l, 1, &c[1..], &mut fl);
+        fh = polydd2::<HW>(z2h, z2l, 1, &c[1..], &mut fl);
     } else {
         let c = &LGAMMA_ASYM_C_SMALL;
         lh = fastsum(lh, ll, c[0][0], c[0][1], &mut ll);
@@ -4686,17 +4714,17 @@ fn as_lgamma_asym(xh: f64, xl: &mut f64) -> f64 {
         let q4 = q4 + x2 * (q6 + x2 * q8);
         let q0 = q0 + x2 * q2 + x4 * q4;
         fl = z2h * q0;
-        fh = polydd2(z2h, z2l, 2, &c[1..], &mut fl);
+        fh = polydd2::<HW>(z2h, z2l, 2, &c[1..], &mut fl);
     }
-    fh = muldd2(zh, zl, fh, fl, &mut fl);
+    fh = muldd2::<HW>(zh, zl, fh, fl, &mut fl);
     fastsum(lh, ll, fh, fl, xl)
 }
 
 #[inline(never)]
-fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
+fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
     let mut l2 = 0.0;
     let mut l1 = 0.0;
-    let mut l0 = as_logd_accurate(xh, &mut l1, &mut l2);
+    let mut l0 = as_logd_accurate::<HW>(xh, &mut l1, &mut l2);
     let mut l0x: f64;
     let mut l1x: f64;
     let mut l2x: f64;
@@ -4705,10 +4733,10 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
         // 0x1p120
         let zh = 1.0 / xh;
         let dz = *xl * zh;
-        let zl = (fma_internal(zh, -xh, 1.0) - dz) * zh;
+        let zl = (fma_t::<HW>(zh, -xh, 1.0) - dz) * zh;
         if *xl != 0.0 {
             let mut dl2 = 0.0;
-            let dl1 = mulddd2(*xl, zh, fma_internal(zh, -xh, 1.0) * zh, &mut dl2);
+            let dl1 = mulddd2::<HW>(*xl, zh, fma_t::<HW>(zh, -xh, 1.0) * zh, &mut dl2);
             dl2 -= dl1 * dl1 * 0.5;
             l1 = sumdd(l1, l2, dl1, dl2, &mut l2);
         }
@@ -4721,16 +4749,16 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
         l0 -= 1.0;
 
         l0x = l0 * wh;
-        let l0xl = fma_internal(l0, wh, -l0x);
+        let l0xl = fma_t::<HW>(l0, wh, -l0x);
         l1x = l1 * wh;
-        let l1xl = fma_internal(l1, wh, -l1x);
+        let l1xl = fma_t::<HW>(l1, wh, -l1x);
         l2x = l2 * wh;
 
         l1x = sumdd(l1x, l2x, l0xl, l1xl, &mut l2x);
         l1x = sumdd(l1x, l2x, l0 * wl, l1 * wl, &mut l2x);
 
         let mut z2l = 0.0;
-        let z2h = muldd2(zh, zl, zh, zl, &mut z2l);
+        let z2h = muldd2::<HW>(zh, zl, zh, zl, &mut z2l);
         let mut fh: f64;
         let mut fl: f64;
 
@@ -4743,7 +4771,7 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
                 &mut l2x,
             );
             fl = 0.0;
-            fh = polydd2(
+            fh = polydd2::<HW>(
                 z2h,
                 z2l,
                 LGAMMA_ASYM_ACC_C1.len() - 1,
@@ -4759,7 +4787,7 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
                 &mut l2x,
             );
             fl = 0.0;
-            fh = polydd2(
+            fh = polydd2::<HW>(
                 z2h,
                 z2l,
                 LGAMMA_ASYM_ACC_C2.len() - 1,
@@ -4775,7 +4803,7 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
                 &mut l2x,
             );
             fl = 0.0;
-            fh = polydd2(
+            fh = polydd2::<HW>(
                 z2h,
                 z2l,
                 LGAMMA_ASYM_ACC_C3.len() - 1,
@@ -4783,7 +4811,7 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
                 &mut fl,
             );
         }
-        fh = muldd2(zh, zl, fh, fl, &mut fl);
+        fh = muldd2::<HW>(zh, zl, fh, fl, &mut fl);
         l1x = sumdd(l1x, l2x, fh, fl, &mut l2x);
         l0x = fasttwosum(l0x, l1x, &mut l1x);
         l1x = fasttwosum(l1x, l2x, &mut l2x);
@@ -4791,9 +4819,9 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
         let wl = *xl - 0.5;
         l0 -= 1.0;
         l0x = l0 * xh;
-        let l0xl = fma_internal(l0, xh, -l0x);
+        let l0xl = fma_t::<HW>(l0, xh, -l0x);
         l1x = l1 * xh;
-        let l1xl = fma_internal(l1, xh, -l1x);
+        let l1xl = fma_t::<HW>(l1, xh, -l1x);
         l2x = l2 * xh;
         l1x = sumdd(l1x, l2x, l0xl, l1xl, &mut l2x);
         l1x = sumdd(l1x, l2x, l0 * wl, l1 * wl, &mut l2x);
@@ -4805,7 +4833,7 @@ fn as_lgamma_asym_accurate(xh: f64, xl: &mut f64, e: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
+fn exp_dd_parts<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
     if (-650.0..=709.78).contains(&h) {
         // e^h as a double-double (relative error ~2^-60) times e^l. A rounded
         // exp(h) here would leave its 0.5 ULP error uncompensated (tgamma
@@ -4815,11 +4843,11 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
         // the overflow threshold; h >= -650 keeps its low part normal (no
         // spurious UNDERFLOW). Smaller results go through
         // exp_dd_sum_tiny_safe.
-        let (eh, el) = super::exp::exp_dd_scaled(h, -1);
+        let (eh, el) = super::exp::exp_dd_scaled::<HW>(h, -1);
         let (eh, el) = (2.0 * eh, 2.0 * el);
         let em1 = expm1(l);
         let mut lo = 0.0;
-        let hi = fasttwosum(eh, fma_internal(eh, em1, el), &mut lo);
+        let hi = fasttwosum(eh, fma_t::<HW>(eh, em1, el), &mut lo);
         return (hi, lo);
     }
     // Overflow (or NaN): no double-double needed.
@@ -4831,7 +4859,7 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
     let ch = 1.0 + em1;
     let cl = em1 - (ch - 1.0);
     let mut pl = 0.0;
-    let ph = muldd2(eh, 0.0, ch, cl, &mut pl);
+    let ph = muldd2::<HW>(eh, 0.0, ch, cl, &mut pl);
     (ph, pl)
 }
 
@@ -4841,13 +4869,13 @@ fn exp_dd_parts(h: f64, l: f64) -> (f64, f64) {
 /// [2^-1022, 2^-900) the product is formed scaled up by 2^200 (exact, on the
 /// bits); the final scaling back is exact because the result is normal.
 #[inline]
-fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
+fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64) -> f64 {
     if (-745.2..-650.0).contains(&h) {
         // Result below ~5e-283: form e^(h + l) * 2^200 as a double-double
         // (all parts normal) and scale back with a single rounding.
-        let (eh, el) = super::exp::exp_dd_scaled(h, 200);
+        let (eh, el) = super::exp::exp_dd_scaled::<HW>(h, 200);
         let mut sl = 0.0;
-        let sh = fasttwosum(eh, fma_internal(eh, expm1(l), el), &mut sl);
+        let sh = fasttwosum(eh, fma_t::<HW>(eh, expm1(l), el), &mut sl);
         if sh >= TWO_POW_M822 {
             // Normal result: scaling back is exact.
             return sh * TWO_POW_M200;
@@ -4869,7 +4897,7 @@ fn exp_dd_sum_tiny_safe(h: f64, l: f64) -> f64 {
         // k <= 2^52 is an integer, so this product is exact.
         return k * f64::from_bits(1);
     }
-    let (ph, pl) = exp_dd_parts(h, l);
+    let (ph, pl) = exp_dd_parts::<HW>(h, l);
     ph + pl
 }
 
@@ -5112,7 +5140,7 @@ const TWO_POW_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
 const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 #[inline(always)]
-fn tgamma_fast(x: f64) -> Option<f64> {
+fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
     let ax = x.abs();
     if ax < TWO_POW_M60 {
         // Gamma(x) = 1/x - gamma_E + O(x); the O(x) term is below 2^-120
@@ -5124,7 +5152,7 @@ fn tgamma_fast(x: f64) -> Option<f64> {
             return Some(fh);
         }
         // 1 - fh * x is exact, so fl recovers 1/x - fh to working precision.
-        let fl = fma_internal(fh, -x, 1.0) * fh;
+        let fl = fma_t::<HW>(fh, -x, 1.0) * fh;
         return Some(fh + (fl - EULER_GAMMA));
     }
     if ax < 0.25 {
@@ -5139,11 +5167,11 @@ fn tgamma_fast(x: f64) -> Option<f64> {
         c0 += x4 * c4;
 
         let mut cl = x * c0;
-        let ch = polyddd(x, TGAMMA_SMALL_CC.len(), &TGAMMA_SMALL_CC, &mut cl);
+        let ch = polyddd::<HW>(x, TGAMMA_SMALL_CC.len(), &TGAMMA_SMALL_CC, &mut cl);
         let mut fh = 1.0 / x;
-        let dh = fma_internal(fh, -x, 1.0);
+        let dh = fma_t::<HW>(fh, -x, 1.0);
         let mut fl = dh * fh;
-        let mut fll = fma_internal(fl, -x, dh) * fh;
+        let mut fll = fma_t::<HW>(fl, -x, dh) * fh;
         fl = sumdd(fl, fll, ch, cl, &mut fll);
         fl = twosum(fl, fll, &mut fll);
         fh = fasttwosum(fh, fl, &mut fl);
@@ -5186,7 +5214,7 @@ fn tgamma_fast(x: f64) -> Option<f64> {
         let mut x0 = 1.0;
         for _ in 1..n {
             let mut l = 0.0;
-            hi = mulddd2(x0, hi, lo, &mut l);
+            hi = mulddd2::<HW>(x0, hi, lo, &mut l);
             lo = l;
             x0 += 1.0;
         }
@@ -5199,18 +5227,18 @@ fn tgamma_fast(x: f64) -> Option<f64> {
 
     if x < -3.0 {
         let mut ll = 0.0;
-        let lh = as_lgamma_asym(fasttwosum(-x, 1.0, &mut ll), &mut ll);
+        let lh = as_lgamma_asym::<HW>(fasttwosum(-x, 1.0, &mut ll), &mut ll);
         if lh > 709.0 {
             // Gamma(1 - x) overflows (x < ~-170): exp would return inf and the
             // products below inf - inf, raising spurious OVERFLOW/INVALID. The
             // slow path computes these via lgamma(x) directly.
             return None;
         }
-        let (yh, yl) = exp_dd_parts(lh, ll);
+        let (yh, yl) = exp_dd_parts::<HW>(lh, ll);
         let mut sl = 0.0;
-        let sh = sinpi_parts(x, &mut sl);
+        let sh = sinpi_parts::<HW>(x, &mut sl);
         let mut pl = 0.0;
-        let ph = muldd2(sh, sl, yh, yl, &mut pl);
+        let ph = muldd2::<HW>(sh, sl, yh, yl, &mut pl);
         let rh = 1.0 / ph;
         if rh.abs() < f64::from_bits(0x0490_0000_0000_0000) {
             // |result| < 2^-950: the error bound below (~1e-20 * rh) and the
@@ -5218,7 +5246,7 @@ fn tgamma_fast(x: f64) -> Option<f64> {
             // for normal results; let the slow path handle these.
             return None;
         }
-        let rl = (fma_internal(rh, -ph, 1.0) - pl * rh) * rh;
+        let rl = (fma_t::<HW>(rh, -ph, 1.0) - pl * rh) * rh;
         let eps =
             rh * (f64::from_bits(0x3bbeb2049057bc61) - x * f64::from_bits(0x3b661019f74442b7));
         let ub = rh + (rl + eps);
@@ -5231,8 +5259,8 @@ fn tgamma_fast(x: f64) -> Option<f64> {
 
     if x > 4.0 {
         let mut ll = 0.0;
-        let lh = as_lgamma_asym(x, &mut ll);
-        let (yh, yl) = exp_dd_parts(lh, ll);
+        let lh = as_lgamma_asym::<HW>(x, &mut ll);
+        let (yh, yl) = exp_dd_parts::<HW>(lh, ll);
         let eps = yh * (TGAMMA_EPS_BIG + x * TGAMMA_EPS_BIG2);
         let ub = yh + (yl + eps);
         let lb = yh + (yl - eps);
@@ -5252,7 +5280,7 @@ fn tgamma_fast(x: f64) -> Option<f64> {
         * ((TGAMMA_C[10] + d * TGAMMA_C[11])
             + d2 * (TGAMMA_C[12] + d * TGAMMA_C[13])
             + d4 * ((TGAMMA_C[14] + d * TGAMMA_C[15]) + d2 * (TGAMMA_C[16] + d * TGAMMA_C[17])));
-    let mut fh = polyddd(d, 10, &TGAMMA_CC, &mut fl);
+    let mut fh = polyddd::<HW>(d, 10, &TGAMMA_CC, &mut fl);
     let jm = i.abs() as i32;
     let mut wh = 1.0;
     let mut wl = 0.0;
@@ -5268,12 +5296,12 @@ fn tgamma_fast(x: f64) -> Option<f64> {
                 xph = fasttwosum(1.0, xph, &mut l);
             }
             xpl += l;
-            wh = muldd2(xph, xpl, wh, wl, &mut wl);
+            wh = muldd2::<HW>(xph, xpl, wh, wl, &mut wl);
         }
     }
     let rh = 1.0 / wh;
-    let rl = (fma_internal(rh, -wh, 1.0) - wl * rh) * rh;
-    fh = muldd2(rh, rl, fh, fl, &mut fl);
+    let rl = (fma_t::<HW>(rh, -wh, 1.0) - wl * rh) * rh;
+    fh = muldd2::<HW>(rh, rl, fh, fl, &mut fl);
     let eps = fh * TGAMMA_EPS;
     let ub = fh + (fl + eps);
     let lb = fh + (fl - eps);
@@ -5284,10 +5312,10 @@ fn tgamma_fast(x: f64) -> Option<f64> {
 }
 
 #[inline(always)]
-fn sinpi_parts(x: f64, sl: &mut f64) -> f64 {
+fn sinpi_parts<const HW: bool>(x: f64, sl: &mut f64) -> f64 {
     let k = floor(x);
     let phi = x - k;
-    let sh = as_sinpipid_accurate(phi, sl);
+    let sh = as_sinpipid_accurate::<HW>(phi, sl);
     if ((k as i64) & 1) != 0 {
         *sl = -*sl;
         return -sh;
@@ -5312,13 +5340,13 @@ fn tgamma_half(x: f64) -> f64 {
 }
 
 #[inline(always)]
-fn tgamma_quarter(x: f64, frac: f64) -> f64 {
-    let (hi, lo) = tgamma_quarter_dd(x, frac);
+fn tgamma_quarter<const HW: bool>(x: f64, frac: f64) -> f64 {
+    let (hi, lo) = tgamma_quarter_dd::<HW>(x, frac);
     hi + lo
 }
 
 #[inline(always)]
-fn tgamma_quarter_dd(x: f64, frac: f64) -> (f64, f64) {
+fn tgamma_quarter_dd<const HW: bool>(x: f64, frac: f64) -> (f64, f64) {
     let base = if frac == 0.25 { 0.25 } else { 0.75 };
     let (mut hi, mut lo) = if frac == 0.25 {
         (
@@ -5335,16 +5363,16 @@ fn tgamma_quarter_dd(x: f64, frac: f64) -> (f64, f64) {
     if n >= 0 {
         for i in 0..n {
             let mut l = 0.0;
-            hi = mulddd2(base + i as f64, hi, lo, &mut l);
+            hi = mulddd2::<HW>(base + i as f64, hi, lo, &mut l);
             lo = l;
         }
     } else {
         for k in 1..=(-n) {
             let d = base - k as f64;
             let inv = 1.0 / d;
-            let inv_err = fma_internal(inv, d, -1.0) * inv;
+            let inv_err = fma_t::<HW>(inv, d, -1.0) * inv;
             let mut l = 0.0;
-            hi = muldd2(hi, lo, inv, inv_err, &mut l);
+            hi = muldd2::<HW>(hi, lo, inv, inv_err, &mut l);
             lo = l;
         }
     }
@@ -5352,7 +5380,7 @@ fn tgamma_quarter_dd(x: f64, frac: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn eval_lgamma_acc_block(
+fn eval_lgamma_acc_block<const HW: bool>(
     sx: f64,
     x0: &[f64; 3],
     c: &[[f64; 2]],
@@ -5368,13 +5396,13 @@ fn eval_lgamma_acc_block(
     let sl = zl * sc;
     let n = c.len();
     *fl = sh * polyd(sh, k, &c[n - k..]);
-    *fh = polydd2(sh, sl, n - k, c, fl);
-    *fh = muldd2(zh, zl, *fh, *fl, fl);
+    *fh = polydd2::<HW>(sh, sl, n - k, c, fl);
+    *fh = muldd2::<HW>(zh, zl, *fh, *fl, fl);
 }
 
 #[inline(never)]
 #[allow(unused_assignments)]
-fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
+fn as_lgamma_accurate_dd<const HW: bool>(mut x: f64) -> (f64, f64) {
     let sx = x;
     let mut fh = 0.0;
     let mut fl = 0.0;
@@ -5385,7 +5413,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
         // 0x1p-100
         let mut lll = 0.0;
         let mut ll = 0.0;
-        let lh = as_logd_accurate(x, &mut ll, &mut lll);
+        let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
         fh = -lh;
         fl = -ll;
         fll = -lll;
@@ -5401,11 +5429,11 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
         }
     } else if x < f64::from_bits(0x3fd0000000000000) {
         // 0x1p-2
-        fh = polydddfst(sx, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
-        fh = mulddd2(sx, fh, fl, &mut fl);
+        fh = polydddfst::<HW>(sx, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
+        fh = mulddd2::<HW>(sx, fh, fl, &mut fl);
         let mut lll = 0.0;
         let mut ll = 0.0;
-        let lh = as_logd_accurate(x, &mut ll, &mut lll);
+        let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
         fh = sumdd(fh, fl, -ll, -lll, &mut fl);
         fh = twosum(-lh, fh, &mut fll);
         fl = twosum(fll, fl, &mut fll);
@@ -5420,27 +5448,27 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
     } else {
         if (x - 0.5).abs() < f64::from_bits(0x3fd0000000000000) {
             // 0x1p-2
-            fh = polydddfst(x - 0.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
+            fh = polydddfst::<HW>(x - 0.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
             if sx > 0.0 {
                 let mut lll = 0.0;
                 let mut ll = 0.0;
-                let lh = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, 0.0, -ll, -lll, &mut fll);
                 let mut lh_err = 0.0;
                 fh = twosum(fh, -lh, &mut lh_err);
                 fl = sumdd(fl, fll, lh_err, 0.0, &mut fll);
             }
         } else if (x - 2.5).abs() < f64::from_bits(0x3fd0000000000000) {
-            fh = polydddfst(x - 2.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
+            fh = polydddfst::<HW>(x - 2.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
             let mut lll = 0.0;
             let mut ll = 0.0;
-            let lh = as_logd_accurate(x - 1.0, &mut ll, &mut lll);
+            let lh = as_logd_accurate::<HW>(x - 1.0, &mut ll, &mut lll);
             fl = sumdd(fl, 0.0, ll, lll, &mut fll);
             let mut lh_err = 0.0;
             fh = twosum(fh, lh, &mut lh_err);
             fl = sumdd(fl, fll, lh_err, 0.0, &mut fll);
             if sx < 0.0 {
-                let lh2 = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh2 = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, fll, ll, lll, &mut fll);
                 let mut lh_err2 = 0.0;
                 fh = twosum(fh, lh2, &mut lh_err2);
@@ -5449,15 +5477,15 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
         } else if (x - 3.5).abs() < f64::from_bits(0x3fd0000000000000) {
             let mut l2ll = 0.0;
             let mut l2l = 0.0;
-            let l2h = as_logd_accurate(x - 2.0, &mut l2l, &mut l2ll);
+            let l2h = as_logd_accurate::<HW>(x - 2.0, &mut l2l, &mut l2ll);
             let mut l1ll = 0.0;
             let mut l1l = 0.0;
-            let l1h = as_logd_accurate(x - 1.0, &mut l1l, &mut l1ll);
+            let l1h = as_logd_accurate::<HW>(x - 1.0, &mut l1l, &mut l1ll);
             l1l = sumdd(l1l, l1ll, l2l, l2ll, &mut l1ll);
             let mut l2h_err = 0.0;
             let l1h2 = fasttwosum(l1h, l2h, &mut l2h_err);
             l1l = sumdd(l1l, l1ll, l2h_err, 0.0, &mut l1ll);
-            fh = polydddfst(x - 3.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
+            fh = polydddfst::<HW>(x - 3.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
             fl = sumdd(fl, 0.0, l1l, l1ll, &mut fll);
             let mut l1h_err = 0.0;
             fh = twosum(fh, l1h2, &mut l1h_err);
@@ -5465,30 +5493,30 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
             if sx < 0.0 {
                 let mut lll = 0.0;
                 let mut ll = 0.0;
-                let lh = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, fll, ll, lll, &mut fll);
                 let mut lh_err = 0.0;
                 fh = twosum(fh, lh, &mut lh_err);
                 fl = sumdd(fl, fll, lh_err, 0.0, &mut fll);
             }
         } else if (x - 1.0).abs() < f64::from_bits(0x3fd0000000000000) {
-            fh = polydddfst(x - 1.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
-            fh = mulddd2(x - 1.0, fh, fl, &mut fl);
+            fh = polydddfst::<HW>(x - 1.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
+            fh = mulddd2::<HW>(x - 1.0, fh, fl, &mut fl);
             if sx < 0.0 {
                 let mut lll = 0.0;
                 let mut ll = 0.0;
-                let lh = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, 0.0, ll, lll, &mut fll);
                 let mut lh_err = 0.0;
                 fh = twosum(fh, lh, &mut lh_err);
                 fl = sumdd(fl, fll, lh_err, 0.0, &mut fll);
             }
         } else if (x - 1.5).abs() < f64::from_bits(0x3fd0000000000000) {
-            fh = polydddfst(x - 1.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
+            fh = polydddfst::<HW>(x - 1.5, LGAMMA_B.len(), &LGAMMA_B, &mut fl);
             if sx < 0.0 {
                 let mut lll = 0.0;
                 let mut ll = 0.0;
-                let lh = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, 0.0, ll, lll, &mut fll);
                 let mut lh_err = 0.0;
                 fh = twosum(fh, lh, &mut lh_err);
@@ -5497,15 +5525,15 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
         } else if (x - 2.0).abs() < f64::from_bits(0x3fd0000000000000) {
             let mut lll = 0.0;
             let mut ll = 0.0;
-            let lh = as_logd_accurate(x - 1.0, &mut ll, &mut lll);
-            fh = polydddfst(x - 2.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
-            fh = mulddd2(x - 2.0, fh, fl, &mut fl);
+            let lh = as_logd_accurate::<HW>(x - 1.0, &mut ll, &mut lll);
+            fh = polydddfst::<HW>(x - 2.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
+            fh = mulddd2::<HW>(x - 2.0, fh, fl, &mut fl);
             fl = sumdd(fl, 0.0, ll, lll, &mut fll);
             let mut lh_err = 0.0;
             fh = twosum(fh, lh, &mut lh_err);
             fl = sumdd(fl, fll, lh_err, 0.0, &mut fll);
             if sx < 0.0 {
-                let lh2 = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh2 = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, fll, ll, lll, &mut fll);
                 let mut lh_err2 = 0.0;
                 fh = twosum(fh, lh2, &mut lh_err2);
@@ -5514,16 +5542,16 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
         } else if (x - 3.0).abs() < f64::from_bits(0x3fd0000000000000) {
             let mut l2ll = 0.0;
             let mut l2l = 0.0;
-            let l2h = as_logd_accurate(x - 2.0, &mut l2l, &mut l2ll);
+            let l2h = as_logd_accurate::<HW>(x - 2.0, &mut l2l, &mut l2ll);
             let mut l1ll = 0.0;
             let mut l1l = 0.0;
-            let l1h = as_logd_accurate(x - 1.0, &mut l1l, &mut l1ll);
+            let l1h = as_logd_accurate::<HW>(x - 1.0, &mut l1l, &mut l1ll);
             l1l = sumdd(l1l, l1ll, l2l, l2ll, &mut l1ll);
             let mut l2h_err = 0.0;
             let l1h2 = fasttwosum(l1h, l2h, &mut l2h_err);
             l1l = sumdd(l1l, l1ll, l2h_err, 0.0, &mut l1ll);
-            fh = polydddfst(x - 3.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
-            fh = mulddd2(x - 3.0, fh, fl, &mut fl);
+            fh = polydddfst::<HW>(x - 3.0, LGAMMA_C0.len(), &LGAMMA_C0, &mut fl);
+            fh = mulddd2::<HW>(x - 3.0, fh, fl, &mut fl);
             fl = sumdd(fl, 0.0, l1l, l1ll, &mut fll);
             let mut l1h_err = 0.0;
             fh = twosum(fh, l1h2, &mut l1h_err);
@@ -5531,7 +5559,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
             if sx < 0.0 {
                 let mut lll = 0.0;
                 let mut ll = 0.0;
-                let lh = as_logd_accurate(x, &mut ll, &mut lll);
+                let lh = as_logd_accurate::<HW>(x, &mut ll, &mut lll);
                 fl = sumdd(fl, fll, ll, lll, &mut fll);
                 let mut lh_err = 0.0;
                 fh = twosum(fh, lh, &mut lh_err);
@@ -5543,16 +5571,16 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 x = fasttwosum(x, 1.0, &mut tmp);
                 fl = tmp;
             }
-            fh = as_lgamma_asym_accurate(x, &mut fl, &mut fll);
+            fh = as_lgamma_asym_accurate::<HW>(x, &mut fl, &mut fll);
         }
 
         if sx < 0.0 {
             let phi = if sx < -0.5 { sx - floor(sx) } else { -sx };
             let mut sl = 0.0;
-            let sh = as_sinpipid_accurate(phi, &mut sl);
+            let sh = as_sinpipid_accurate::<HW>(phi, &mut sl);
             let mut lll = 0.0;
             let mut ll = 0.0;
-            let lh = as_logd_accurate(sh, &mut ll, &mut lll);
+            let lh = as_logd_accurate::<HW>(sh, &mut ll, &mut lll);
             ll += sl / sh + lll;
             fl = sumdd(fl, fll, ll, 0.0, &mut fll);
             let mut lh_err = 0.0;
@@ -5580,7 +5608,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
 
     if fh.abs() < f64::from_bits(0x3fd8000000000000) {
         if fh.abs() < f64::from_bits(0x3fb7400000000000) && sx > SX_BND && sx < -2.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_0,
                 &LGAMMA_ACC_C_0,
@@ -5590,7 +5618,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+3
         } else if fh.abs() < f64::from_bits(0x3fb1680000000000) && sx > -3.0 && sx < SX_BND {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_1,
                 &LGAMMA_ACC_C_1,
@@ -5600,7 +5628,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+4
         } else if fh.abs() < f64::from_bits(0x3fb2d40000000000) && sx > -3.5 && sx < -3.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_2,
                 &LGAMMA_ACC_C_2,
@@ -5610,7 +5638,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+6
         } else if fh.abs() < f64::from_bits(0x3faef00000000000) && sx > -4.0 && sx < -3.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_3,
                 &LGAMMA_ACC_C_3,
@@ -5620,7 +5648,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+8
         } else if fh.abs() < f64::from_bits(0x3fc0000000000000) && sx > -4.5 && sx < -4.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_4,
                 &LGAMMA_ACC_C_4,
@@ -5630,7 +5658,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+7
         } else if fh.abs() < f64::from_bits(0x3fb0800000000000) && sx > -5.0 && sx < -4.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_5,
                 &LGAMMA_ACC_C_5,
@@ -5640,7 +5668,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+10
         } else if fh.abs() < f64::from_bits(0x3fb1000000000000) && sx > -5.5 && sx < -5.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_6,
                 &LGAMMA_ACC_C_6,
@@ -5650,7 +5678,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+10
         } else if fh.abs() < f64::from_bits(0x3fc1300000000000) && sx > -6.0 && sx < -5.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_7,
                 &LGAMMA_ACC_C_7,
@@ -5660,7 +5688,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+12
         } else if fh.abs() < f64::from_bits(0x3fc1500000000000) && sx > -6.5 && sx < -6.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_8,
                 &LGAMMA_ACC_C_8,
@@ -5670,7 +5698,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+12
         } else if fh.abs() < f64::from_bits(0x3fc3400000000000) && sx > -7.0 && sx < -6.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_9,
                 &LGAMMA_ACC_C_9,
@@ -5680,7 +5708,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+14
         } else if fh.abs() < f64::from_bits(0x3fc1450000000000) && sx > -7.5 && sx < -7.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_10,
                 &LGAMMA_ACC_C_10,
@@ -5690,7 +5718,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+15
         } else if fh.abs() < f64::from_bits(0x3fc76b0000000000) && sx > -8.0 && sx < -7.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_11,
                 &LGAMMA_ACC_C_11,
@@ -5703,7 +5731,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
             && sx > f64::from_bits(0xc0210f5c28f5c28f)
             && sx < -8.0
         {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_12,
                 &LGAMMA_ACC_C_12,
@@ -5713,7 +5741,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+17
         } else if fh.abs() < f64::from_bits(0x3fc9900000000000) && sx > -9.0 && sx < -8.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_13,
                 &LGAMMA_ACC_C_13,
@@ -5723,7 +5751,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+20
         } else if fh.abs() < f64::from_bits(0x3fc9900000000000) && sx > -9.5 && sx < -9.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_14,
                 &LGAMMA_ACC_C_14,
@@ -5733,7 +5761,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+20
         } else if fh.abs() < f64::from_bits(0x3fc76b0000000000) && sx > -10.0 && sx < -9.5 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_15,
                 &LGAMMA_ACC_C_15,
@@ -5743,7 +5771,7 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
                 &mut fl,
             ); // 0x1p+24
         } else if fh.abs() < f64::from_bits(0x3fc76b0000000000) && sx > -10.5 && sx < -10.0 {
-            eval_lgamma_acc_block(
+            eval_lgamma_acc_block::<HW>(
                 sx,
                 &LGAMMA_ACC_X0_16,
                 &LGAMMA_ACC_C_16,
@@ -5762,13 +5790,13 @@ fn as_lgamma_accurate_dd(mut x: f64) -> (f64, f64) {
     (fh, fl)
 }
 #[inline(never)]
-fn as_lgamma_accurate(x: f64) -> f64 {
-    let (fh, fl) = as_lgamma_accurate_dd(x);
+fn as_lgamma_accurate<const HW: bool>(x: f64) -> f64 {
+    let (fh, fl) = as_lgamma_accurate_dd::<HW>(x);
     fh + fl
 }
 #[inline(never)]
 #[allow(unused_assignments)]
-fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
+fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
     let t = (x).to_bits();
     let nx = t << 1;
     if nx >= 0xfeaea9b24f16a34c {
@@ -5813,7 +5841,7 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
         // |x| < 0.5
         *signgamp = 1 - 2 * ((t >> 63) as i32);
         let mut ll = 0.0;
-        let lh = as_logd(x.abs(), &mut ll);
+        let lh = as_logd::<HW>(x.abs(), &mut ll);
         if au < 0x1da0000 {
             // |x| < 0x1p-75
             fh = -lh;
@@ -5829,8 +5857,8 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
             let q4 = LGAMMA_SMALL_Q[4] + z * LGAMMA_SMALL_Q[5];
             let q6 = LGAMMA_SMALL_Q[6] + z * LGAMMA_SMALL_Q[7];
             fl = z * ((q0 + z2 * q2) + z4 * (q4 + z2 * q6));
-            fh = polydddfst(z, LGAMMA_SMALL_C0.len(), &LGAMMA_SMALL_C0, &mut fl);
-            fh = mulddd2(x, fh, fl, &mut fl);
+            fh = polydddfst::<HW>(z, LGAMMA_SMALL_C0.len(), &LGAMMA_SMALL_C0, &mut fl);
+            fh = mulddd2::<HW>(x, fh, fl, &mut fl);
             fh = sumdd(-lh, -ll, fh, fl, &mut fl);
             eps = 1.5e-22;
         } else {
@@ -5853,10 +5881,10 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
             let q4 = q[4] + z * q[5];
             let q6 = q[6] + z * q[7];
             fl = z * ((q0 + z2 * q2) + z4 * (q4 + z2 * q6));
-            fh = polydddfst(z, 5, &LGAMMA_CH[j as usize], &mut fl);
+            fh = polydd5_pairs::<HW>(z, &LGAMMA_CH[j as usize], &mut fl);
             if j == 4 {
                 let z = -x;
-                fh = mulddd2(z, fh, fl, &mut fl);
+                fh = mulddd2::<HW>(z, fh, fl, &mut fl);
             }
             eps = fh.abs() * 8.3e-20;
             fh = sumdd(-lh, -ll, fh, fl, &mut fl);
@@ -5867,7 +5895,7 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
         if au >= UBRD[19] {
             // |x| >= 8.29541
             let mut ll = 0.0;
-            let mut lh = as_logd(ax, &mut ll);
+            let mut lh = as_logd::<HW>(ax, &mut ll);
             lh -= 1.0;
             if au >= 0x2198000 {
                 if au >= 0x3fabaa6 {
@@ -5876,10 +5904,10 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
                     ll = tmp;
                 }
                 let hlh = lh * 0.5;
-                lh = mulddd2(ax, lh, ll, &mut ll);
+                lh = mulddd2::<HW>(ax, lh, ll, &mut ll);
                 ll -= hlh;
             } else {
-                lh = mulddd2(ax - 0.5, lh, ll, &mut ll);
+                lh = mulddd2::<HW>(ax - 0.5, lh, ll, &mut ll);
             }
 
             lh = fastsum(lh, ll, LGAMMA_ASYM_C[0][0], LGAMMA_ASYM_C[0][1], &mut ll);
@@ -5888,7 +5916,7 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
             if ax < f64::from_bits(0x47b0000000000000) {
                 // 0x1p100
                 let zh = 1.0 / ax;
-                let zl = fma_internal(zh, -ax, 1.0) * zh;
+                let zl = fma_t::<HW>(zh, -ax, 1.0) * zh;
                 let z2h = zh * zh;
                 let z4h = z2h * z2h;
                 let q0 = LGAMMA_ASYM_Q[0] + z2h * LGAMMA_ASYM_Q[1];
@@ -5897,7 +5925,7 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
                 fl1 = z2h * (q0 + z4h * (q2 + z4h * q4));
                 fh1 = fasttwosum(LGAMMA_ASYM_C[1][0], fl1, &mut fl1);
                 fl1 += LGAMMA_ASYM_C[1][1];
-                fh1 = muldd2(fh1, fl1, zh, zl, &mut fl1);
+                fh1 = muldd2::<HW>(fh1, fl1, zh, zl, &mut fl1);
             } else {
                 fh1 = 0.0;
                 fl1 = 0.0;
@@ -5921,24 +5949,24 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
             let q4 = q[4] + z * q[5];
             let q6 = q[6] + z * q[7];
             fl = z * ((q0 + z2 * q2) + z4 * (q4 + z2 * q6));
-            fh = polydddfst(z, 5, &LGAMMA_CH[j as usize], &mut fl);
+            fh = polydd5_pairs::<HW>(z, &LGAMMA_CH[j as usize], &mut fl);
             if j == 4 {
                 let z = 1.0 - ax;
-                fh = mulddd2(z, fh, fl, &mut fl);
+                fh = mulddd2::<HW>(z, fh, fl, &mut fl);
             }
             if j == 10 {
                 let z = ax - 2.0;
-                fh = mulddd2(z, fh, fl, &mut fl);
+                fh = mulddd2::<HW>(z, fh, fl, &mut fl);
             }
             eps = fh.abs() * 8.3e-20 + 1e-24;
         }
 
         if (t >> 63) != 0 {
             let mut sl = 0.0;
-            let sh = as_sinpipid(x - floor(x), &mut sl);
-            let sh = mulddd2(-x, sh, sl, &mut sl);
+            let sh = as_sinpipid::<HW>(x - floor(x), &mut sl);
+            let sh = mulddd2::<HW>(-x, sh, sl, &mut sl);
             let mut ll = 0.0;
-            let lh = as_logd(sh, &mut ll);
+            let lh = as_logd::<HW>(sh, &mut ll);
             ll += sl / sh;
             fh = -sumdd(fh, fl, lh, ll, &mut fl);
             fl = -fl;
@@ -5953,18 +5981,29 @@ fn ieee754_lgamma_r(x: f64, signgamp: &mut i32) -> f64 {
     let ub = fh + (fl + eps);
     let lb = fh + (fl - eps);
     if ub != lb {
-        return as_lgamma_accurate(x);
+        return as_lgamma_accurate::<HW>(x);
     }
     ub
 }
-#[inline(always)]
+#[inline]
 pub fn lgamma(x: f64) -> f64 {
-    let mut sign = 1;
-    ieee754_lgamma_r(x, &mut sign)
+    dispatch_fma!(lgamma_impl, lgamma_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn lgamma_fma(x: f64) -> f64 {
+    lgamma_impl::<true>(x)
 }
 
 #[inline(always)]
-fn tgamma_slow(x: f64) -> f64 {
+fn lgamma_impl<const HW: bool>(x: f64) -> f64 {
+    let mut sign = 1;
+    ieee754_lgamma_r::<HW>(x, &mut sign)
+}
+
+#[inline(always)]
+fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
     if x.is_nan() {
         return x + x;
     }
@@ -5991,7 +6030,7 @@ fn tgamma_slow(x: f64) -> f64 {
         return tgamma_half(x);
     }
     if x > 0.0 && ax < 64.0 && (frac == 0.25 || frac == 0.75) {
-        return tgamma_quarter(x, frac);
+        return tgamma_quarter::<HW>(x, frac);
     }
     if x < 0.0 {
         let frac = x - floor(x);
@@ -6000,10 +6039,10 @@ fn tgamma_slow(x: f64) -> f64 {
         // take the general path below.
         if (frac == 0.25 || frac == 0.5 || frac == 0.75) && x >= -170.5 {
             let mut sl = 0.0;
-            let sh = sinpi_parts(x, &mut sl);
-            let (yh, yl) = tgamma_pos_dd(1.0 - x);
+            let sh = sinpi_parts::<HW>(x, &mut sl);
+            let (yh, yl) = tgamma_pos_dd::<HW>(1.0 - x);
             let mut pl = 0.0;
-            let mut ph = muldd2(sh, sl, yh, yl, &mut pl);
+            let mut ph = muldd2::<HW>(sh, sl, yh, yl, &mut pl);
             // For tiny normal results, r * e (~2^-53 * r) would underflow:
             // run the Newton steps on ph * 2^-200 (exact) and scale back,
             // which is exact again because the result is normal.
@@ -6015,24 +6054,35 @@ fn tgamma_slow(x: f64) -> f64 {
             ph *= scale;
             pl *= scale;
             let mut r = 1.0 / ph;
-            let mut e = fma_internal(ph, r, -1.0) + pl * r;
+            let mut e = fma_t::<HW>(ph, r, -1.0) + pl * r;
             r -= r * e;
-            e = fma_internal(ph, r, -1.0) + pl * r;
+            e = fma_t::<HW>(ph, r, -1.0) + pl * r;
             r -= r * e;
             return r * scale;
         }
         let mut sl = 0.0;
-        let sh = sinpi_parts(x, &mut sl);
+        let sh = sinpi_parts::<HW>(x, &mut sl);
         let sign = if sh.is_sign_negative() { -1.0 } else { 1.0 };
-        let (lh, ll) = as_lgamma_accurate_dd(x);
-        let y = exp_dd_sum_tiny_safe(lh, ll);
+        let (lh, ll) = as_lgamma_accurate_dd::<HW>(x);
+        let y = exp_dd_sum_tiny_safe::<HW>(lh, ll);
         return if sign < 0.0 { -y } else { y };
     }
-    tgamma_pos(x)
+    tgamma_pos::<HW>(x)
+}
+
+#[inline]
+pub fn tgamma(x: f64) -> f64 {
+    dispatch_fma!(tgamma_impl, tgamma_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn tgamma_fma(x: f64) -> f64 {
+    tgamma_impl::<true>(x)
 }
 
 #[inline(always)]
-pub fn tgamma(x: f64) -> f64 {
+fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
     if x.is_nan() {
         return x + x;
     }
@@ -6066,27 +6116,27 @@ pub fn tgamma(x: f64) -> f64 {
         let k_is_odd = (k * 0.5) != floor(k * 0.5);
         return if k_is_odd { -0.0 } else { 0.0 };
     }
-    if let Some(v) = tgamma_fast(x) {
+    if let Some(v) = tgamma_fast::<HW>(x) {
         return v;
     }
-    tgamma_slow(x)
+    tgamma_slow::<HW>(x)
 }
 
 #[inline(never)]
-fn tgamma_pos(x: f64) -> f64 {
-    let (yh, yl) = tgamma_pos_dd(x);
+fn tgamma_pos<const HW: bool>(x: f64) -> f64 {
+    let (yh, yl) = tgamma_pos_dd::<HW>(x);
     yh + yl
 }
 
 #[inline(never)]
-fn tgamma_pos_dd(x: f64) -> (f64, f64) {
+fn tgamma_pos_dd<const HW: bool>(x: f64) -> (f64, f64) {
     if x < 64.0 {
         let frac = x - floor(x);
         if frac == 0.5 {
             return (tgamma_half(x), 0.0);
         }
         if frac == 0.25 || frac == 0.75 {
-            return tgamma_quarter_dd(x, frac);
+            return tgamma_quarter_dd::<HW>(x, frac);
         }
     }
     if x == floor(x) {
@@ -6103,7 +6153,7 @@ fn tgamma_pos_dd(x: f64) -> (f64, f64) {
             let mut lo = 0.0;
             for i in 2..n {
                 let mut l = 0.0;
-                hi = mulddd2(i as f64, hi, lo, &mut l);
+                hi = mulddd2::<HW>(i as f64, hi, lo, &mut l);
                 lo = l;
             }
             let y = hi + lo;
@@ -6112,8 +6162,8 @@ fn tgamma_pos_dd(x: f64) -> (f64, f64) {
             }
         }
     }
-    let (lh, ll) = as_lgamma_accurate_dd(x);
-    exp_dd_parts(lh, ll)
+    let (lh, ll) = as_lgamma_accurate_dd::<HW>(x);
+    exp_dd_parts::<HW>(lh, ll)
 }
 
 #[cfg(test)]

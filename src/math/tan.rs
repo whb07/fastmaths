@@ -219,18 +219,17 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
 /// (the last UTAN_XFG entry) iff 256 |a| < 201.5.
 const TABLE_ARG_LIMIT: f64 = 201.5 / 256.0;
 
-/// Argument reduction for tan: fdlibm's `rem_pio2`, except for huge |x|
-/// (beyond its Cody-Waite range) where the sin/cos reducers (`branred`) are
-/// much faster. The table path needs |a| < TABLE_ARG_LIMIT, so fall back
-/// to `rem_pio2` if the fast reducer's result is outside that (only possible
-/// outside round-to-nearest). `k` is the high word of |x|.
+/// Argument reduction for tan: the sin/cos reducers (branch-free 4-part
+/// Cody-Waite below ~1.05e8, `branred` above; fdlibm's `rem_pio2`, with its
+/// integer quotient and up to three refinement rounds, was slower). The
+/// table path needs |a| < TABLE_ARG_LIMIT, so fall back to `rem_pio2` if
+/// the fast reducer's result is outside that (only possible outside
+/// round-to-nearest). `k` is the high word of |x|.
 #[inline(always)]
 fn reduce(x: f64, k: u32) -> (i32, f64, f64) {
-    if k > 0x4139_21fb {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        if a.abs() < TABLE_ARG_LIMIT {
-            return (n, a, da);
-        }
+    let (n, a, da) = reduce_for_sincos(x, k);
+    if a.abs() < TABLE_ARG_LIMIT {
+        return (n, a, da);
     }
     rem_pio2(x)
 }

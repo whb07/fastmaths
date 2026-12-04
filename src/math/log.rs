@@ -559,7 +559,7 @@ const LOG_B9: f64 = f64::from_bits(0x3fb78182f7afd085);
 const LOG_B10: f64 = f64::from_bits(0xbfb5521375d145cd);
 
 #[inline(always)]
-pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
     let mut ix = f64_to_bits(x);
     let top = (ix >> 48) as u32;
 
@@ -619,7 +619,7 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     let logc = unsafe { f64_from_bits(*LOG_LOGC_U64.get_unchecked(i)) };
     let z = f64_from_bits(iz);
     #[cfg(target_feature = "fma")]
-    let r = super::fma_internal(z, invc, -1.0);
+    let r = super::fma_t::<HW>(z, invc, -1.0);
 
     #[cfg(not(target_feature = "fma"))]
     let r = (z
@@ -633,7 +633,7 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     let lo = w - hi + r + kd * LN2_LO;
 
     let r2 = r * r;
-    let poly = eval_poly(r, r2);
+    let poly = eval_poly::<HW>(r, r2);
     (hi, lo + poly)
 }
 
@@ -641,8 +641,8 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
 /// with |l| <= ulp(h) / 2: ln_dd(h) plus the first-order correction l / h
 /// (the next term, (l/h)^2 / 2, is below 2^-106).
 #[inline(always)]
-pub(crate) fn ln_of_dd(h: f64, l: f64) -> (f64, f64) {
-    let (lh, ll) = ln_dd(h);
+pub(crate) fn ln_of_dd<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
+    let (lh, ll) = ln_dd::<HW>(h);
     (lh, ll + l / h)
 }
 
@@ -653,27 +653,43 @@ pub(crate) fn ln_of_dd(h: f64, l: f64) -> (f64, f64) {
 /// l / h correction into one division keeps the cost close to a plain log
 /// (two dependent divisions made asinh/acosh slower than glibc).
 #[inline(always)]
-pub(crate) fn ln_sum_with_sqrt_corr(ah: f64, ae: f64, s: f64, err: f64) -> (f64, f64) {
-    let (lh, ll) = ln_dd(ah);
+pub(crate) fn ln_sum_with_sqrt_corr<const HW: bool>(
+    ah: f64,
+    ae: f64,
+    s: f64,
+    err: f64,
+) -> (f64, f64) {
+    let (lh, ll) = ln_dd::<HW>(ah);
     let two_s = 2.0 * s;
-    let c = super::fma_internal(two_s, ae, err) / (two_s * ah);
+    let c = super::fma_t::<HW>(two_s, ae, err) / (two_s * ah);
     (lh, ll + c)
 }
 
-#[inline(always)]
+#[inline]
 pub fn ln(x: f64) -> f64 {
-    let (hi, lo) = ln_dd(x);
+    dispatch_fma!(ln_impl, ln_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn ln_fma(x: f64) -> f64 {
+    ln_impl::<true>(x)
+}
+
+#[inline(always)]
+fn ln_impl<const HW: bool>(x: f64) -> f64 {
+    let (hi, lo) = ln_dd::<HW>(x);
     hi + lo
 }
 
 #[inline(always)]
-fn eval_poly(r: f64, r2: f64) -> f64 {
+fn eval_poly<const HW: bool>(r: f64, r2: f64) -> f64 {
     #[cfg(target_feature = "fma")]
     {
-        let p = super::fma_internal(LOG_A4, r, LOG_A3);
-        let p = super::fma_internal(p, r, LOG_A2);
-        let p = super::fma_internal(p, r, LOG_A1);
-        let p = super::fma_internal(p, r, LOG_A0);
+        let p = super::fma_t::<HW>(LOG_A4, r, LOG_A3);
+        let p = super::fma_t::<HW>(p, r, LOG_A2);
+        let p = super::fma_t::<HW>(p, r, LOG_A1);
+        let p = super::fma_t::<HW>(p, r, LOG_A0);
         r2 * p
     }
     #[cfg(not(target_feature = "fma"))]

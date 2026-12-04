@@ -1,19 +1,45 @@
-/// Hardware fused multiply-add. `#[inline]` lets it inline into callers in
-/// other modules that are compiled with (or are themselves marked) `fma`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-#[inline]
+/// Hardware fused multiply-add, for builds with the `fma` target feature:
+/// the intrinsic, which LLVM schedules and folds like any other operation.
+#[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+#[inline(always)]
 pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
     use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
+    // SAFETY: FMA (and SSE2) are enabled for the whole build (see the cfg).
+    unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
 }
 
-#[cfg(target_arch = "x86")]
-#[target_feature(enable = "fma")]
-#[inline]
+#[cfg(all(target_arch = "x86", target_feature = "fma"))]
+#[inline(always)]
 pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
     use core::arch::x86::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)))
+    // SAFETY: FMA (and SSE2) are enabled for the whole build (see the cfg).
+    unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
+}
+
+/// Hardware fused multiply-add for builds without the `fma` feature, which
+/// reach it only after detecting FMA at run time. Inline assembly, unlike a
+/// `#[target_feature(enable = "fma")]` function, inlines into any caller:
+/// the code specialised on `HW` keeps helpers out of line (accurate paths,
+/// gamma's kernels), and there each fma would otherwise be a call.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    not(target_feature = "fma")
+))]
+#[inline(always)]
+pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
+    let mut r = a;
+    // SAFETY (caller): the CPU supports FMA. vfmadd213sd r, b, c computes
+    // r = b * r + c with a single rounding.
+    unsafe {
+        core::arch::asm!(
+            "vfmadd213sd {r}, {b}, {c}",
+            r = inout(xmm_reg) r,
+            b = in(xmm_reg) b,
+            c = in(xmm_reg) c,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    r
 }
 
 /// Run-time FMA detection for builds without the `fma` target feature.

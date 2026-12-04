@@ -1,8 +1,8 @@
 //! asin(x) implementation, and the double-double core shared with acos.
 //!
 //! asin(s) = s g(s^2) with g(w) = asin(sqrt(w)) / sqrt(w), which is smooth
-//! on [0, 1/4]: a degree-8 Taylor polynomial around the nearest w_j = j/64
-//! (|w - w_j| <= 1/128) with the leading two terms in double-double.
+//! on [0, 1/4]: a degree-6 Taylor polynomial around the nearest w_j = j/256
+//! (|w - w_j| <= 1/512) with the leading two terms in double-double.
 //! - |x| < 1/2: asin(x) = x g(x^2), with no division or square root.
 //! - |x| >= 1/2: asin(|x|) = pi/2 - 2 asin(s), s = sqrt(z), z = (1 - |x|)/2
 //!   exact; g(z) is evaluated while the square root is in flight.
@@ -13,38 +13,37 @@
 use super::invtrig_data::ASIN_G;
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt, two_sum};
 
-const TWO46: f64 = 70_368_744_177_664.0;
+const TWO44: f64 = 17_592_186_044_416.0;
 
 /// g(w) = asin(sqrt(w)) / sqrt(w) for w = wh + wl in [0, 1/4] (|wl| <=
 /// ULP(wh)), as an unevaluated sum (h, l) with h in [1, 2 pi / 6].
 ///
-/// `s` is wh + 2^46 rounded (the caller may fold the addition into an
-/// earlier operation): with ULP(2^46) = 2^-6 it rounds wh to c, a multiple
-/// of 1/64, and its low mantissa bits are the table index j = 64 c in
-/// 0..=16. In a directed rounding mode c can be a neighbour of the nearest
+/// `s` is wh + 2^44 rounded (the caller may fold the addition into an
+/// earlier operation): with ULP(2^44) = 2^-8 it rounds wh to c, a multiple
+/// of 1/256, and its low mantissa bits are the table index j = 256 c in
+/// 0..=64. In a directed rounding mode c can be a neighbour of the nearest
 /// point; it is moved back, since the polynomial is accurate enough for
-/// |wh - c| <= 1/128 but not for 1/64.
+/// |wh - c| <= 1/512 but not for 1/256.
 #[inline(always)]
 fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
-    let mut c = s - TWO46;
-    let mut j = (s.to_bits() & 0x1f) as usize;
+    let mut c = s - TWO44;
+    let mut j = (s.to_bits() & 0x7f) as usize;
     // d = wh - c is exact for the nearest c (Sterbenz); the two-sum keeps
     // it exact in directed rounding modes too.
     let (mut d, mut de) = two_sum(wh, -c);
     let mut d2 = d * d;
-    // |d| > 1/128 (tested on d^2, needed anyway): c is not the nearest point.
-    if d2 > 1.0 / 16384.0 {
+    // |d| > 1/512 (tested on d^2, needed anyway): c is not the nearest point.
+    if d2 > 1.0 / 262_144.0 {
         (c, j) = nearest_point(wh, c, j);
         (d, de) = two_sum(wh, -c);
         d2 = d * d;
     }
-    let g = &ASIN_G[j.min(16)];
-    let d4 = d2 * d2;
-    // G2 + G3 d + ... + G8 d^6 (Estrin).
+    let g = &ASIN_G[j.min(64)];
+    // G2 + G3 d + ... + G6 d^4 (Estrin).
     let q = mla::<HW>(
-        d4,
-        mla::<HW>(d2, g[10], mla::<HW>(d, g[9], g[8])),
-        mla::<HW>(d2, mla::<HW>(d, g[7], g[6]), mla::<HW>(d, g[5], g[4])),
+        d2,
+        mla::<HW>(d2, g[8], mla::<HW>(d, g[7], g[6])),
+        mla::<HW>(d, g[5], g[4]),
     );
     // G0 + G1 d in double-double (G0 >= 1 > |G1 d|, so the fast two-sum is
     // exact); wl and de enter through the derivative G1 + 2 G2 d. The low
@@ -67,9 +66,9 @@ fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
 #[inline(always)]
 fn nearest_point(w: f64, c: f64, j: usize) -> (f64, usize) {
     if w > c {
-        (c + 1.0 / 64.0, j + 1)
+        (c + 1.0 / 256.0, j + 1)
     } else {
-        (c - 1.0 / 64.0, j.saturating_sub(1))
+        (c - 1.0 / 256.0, j.saturating_sub(1))
     }
 }
 
@@ -77,7 +76,7 @@ fn nearest_point(w: f64, c: f64, j: usize) -> (f64, usize) {
 #[inline(always)]
 pub(super) fn asin_small_dd<const HW: bool>(a: f64) -> (f64, f64) {
     let p = a * a;
-    let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(a, a, p), mla::<HW>(a, a, TWO46));
+    let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(a, a, p), mla::<HW>(a, a, TWO44));
     let h = a * gh;
     (h, mla::<HW>(a, gl, mul_err::<HW>(a, gh, h)))
 }
@@ -90,7 +89,7 @@ pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     // from a directly (one rounding of the same exact value). sqrt(z) =
     // sh + sl with z - sh^2 exact, and asin(s) = s g(z) in double-double.
     let z = (1.0 - a) * 0.5;
-    let (gh, gl) = asin_g_dd::<HW>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO46));
+    let (gh, gl) = asin_g_dd::<HW>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO44));
     let sh = sqrt(z);
     // Dividing by 2 sh after the square root: dividing by 2 z while it is in
     // flight (sl = (z - sh^2) sh / (2 z)) shortened the latency a little but
@@ -133,7 +132,7 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
         // a g(a^2) rounded once: a gh + a gl in one fused operation, or
         // with the product's error added explicitly.
         let p = ax * ax;
-        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(ax, ax, p), mla::<HW>(ax, ax, TWO46));
+        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(ax, ax, p), mla::<HW>(ax, ax, TWO44));
         if HW {
             mla::<HW>(ax, gh, ax * gl)
         } else {

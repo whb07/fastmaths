@@ -6,10 +6,21 @@
 //! For |x| >= 2^26, asinh(|x|) = ln(2|x|) to well below an ULP.
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
-use super::{LN2_HI, LN2_LO, fma_internal, sqrt, two_sum};
+use super::{LN2_HI, LN2_LO, fma_t, sqrt, two_sum};
+
+#[inline]
+pub fn asinh(x: f64) -> f64 {
+    dispatch_fma!(asinh_impl, asinh_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn asinh_fma(x: f64) -> f64 {
+    asinh_impl::<true>(x)
+}
 
 #[inline(always)]
-pub fn asinh(x: f64) -> f64 {
+fn asinh_impl<const HW: bool>(x: f64) -> f64 {
     let ux = x.to_bits();
     let e = ((ux >> 52) & 0x7ff) as i32;
     let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffffu64);
@@ -19,25 +30,25 @@ pub fn asinh(x: f64) -> f64 {
         if e == 0x7ff {
             return x + x;
         }
-        let (lh, ll) = ln_dd(ax);
+        let (lh, ll) = ln_dd::<HW>(ax);
         let (sh, se) = two_sum(lh, LN2_HI);
         (sh, se + (ll + LN2_LO))
     } else if e >= 0x3ff - 26 {
         // 2^-26 <= |x| < 2^26: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
         // and err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
         let zh = ax * ax;
-        let zl = fma_internal(ax, ax, -zh);
+        let zl = fma_t::<HW>(ax, ax, -zh);
         let (wh, we) = two_sum(1.0, zh);
         let s = sqrt(wh);
-        let err = fma_internal(-s, s, wh) + (we + zl);
+        let err = fma_t::<HW>(-s, s, wh) + (we + zl);
         if ax < 1.0 {
             // Argument 1 + u with u = |x| + (s - 1); s - 1 is exact.
             let (uh, ue) = two_sum(ax, s - 1.0);
             let (ah, ae) = two_sum(1.0, uh);
-            ln_sum_with_sqrt_corr(ah, ae + ue, s, err)
+            ln_sum_with_sqrt_corr::<HW>(ah, ae + ue, s, err)
         } else {
             let (ah, ae) = two_sum(ax, s);
-            ln_sum_with_sqrt_corr(ah, ae, s, err)
+            ln_sum_with_sqrt_corr::<HW>(ah, ae, s, err)
         }
     } else {
         // |x| < 2^-26: asinh(x) = x to within half an ULP.

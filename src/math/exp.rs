@@ -570,22 +570,22 @@ pub(crate) unsafe fn exp_with_tail_fma(x: f64, xtail: f64) -> f64 {
 /// reduction and polynomial as `exp`, but the final `scale * (1 + tmp)` is
 /// returned unrounded: `lo` is the exact rounding error of `hi`.
 #[inline(always)]
-pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
-    exp_dd_scaled(x, 0)
+pub(crate) fn exp_dd<const HW: bool>(x: f64) -> (f64, f64) {
+    exp_dd_scaled::<HW>(x, 0)
 }
 
 /// `exp_dd(x)` times 2^`e` (exact: `e` is added to the scale's exponent),
 /// for when e^x itself is near the subnormal range. The scaled result must
 /// be normal.
 #[inline(always)]
-pub(crate) fn exp_dd_scaled(x: f64, e: i32) -> (f64, f64) {
+pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     debug_assert!(x.abs() <= 745.2);
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let ki = f64_to_bits(kd);
     let kd = kd - SHIFT;
-    let r = fma_internal(kd, NEG_LN2_HI_N, x);
-    let r = fma_internal(kd, NEG_LN2_LO_N, r);
+    let r = super::fma_t::<HW>(kd, NEG_LN2_HI_N, x);
+    let r = super::fma_t::<HW>(kd, NEG_LN2_LO_N, r);
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
@@ -596,14 +596,14 @@ pub(crate) fn exp_dd_scaled(x: f64, e: i32) -> (f64, f64) {
     let scale = f64_from_bits(sbits);
 
     let r2 = r * r;
-    let p1 = fma_internal(r, EXP_C3, EXP_C2);
-    let p2 = fma_internal(r, EXP_C5, EXP_C4);
-    let tmp = fma_internal(r2, p1, tail + r);
-    let tmp = fma_internal(r2 * r2, p2, tmp);
+    let p1 = super::fma_t::<HW>(r, EXP_C3, EXP_C2);
+    let p2 = super::fma_t::<HW>(r, EXP_C5, EXP_C4);
+    let tmp = super::fma_t::<HW>(r2, p1, tail + r);
+    let tmp = super::fma_t::<HW>(r2 * r2, p2, tmp);
     // |tmp| < 2^-7, so scale - hi is exact (Sterbenz) and the second fma
     // gives the exact error of the first.
-    let hi = fma_internal(scale, tmp, scale);
-    let lo = fma_internal(scale, tmp, scale - hi);
+    let hi = super::fma_t::<HW>(scale, tmp, scale);
+    let lo = super::fma_t::<HW>(scale, tmp, scale - hi);
     (hi, lo)
 }
 

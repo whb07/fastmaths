@@ -13,14 +13,14 @@ const MANT_MASK: u64 = 0x000f_ffff_ffff_ffffu64;
 const SIG_BITS: u32 = 52;
 
 #[inline(always)]
-fn into_sig_exp(bits: u64) -> (u64, u32) {
+pub(super) fn into_sig_exp(bits: u64) -> (u64, u32) {
     let bits = bits & !SIGN_MASK;
     let sat = bits.saturating_sub(IMPLICIT_BIT);
     (bits - (sat & EXP_MASK), (sat >> SIG_BITS) as u32)
 }
 
 #[inline(always)]
-fn reduction(mut x: u64, mut e: u32, y: u64) -> u64 {
+pub(super) fn reduction(mut x: u64, mut e: u32, y: u64) -> u64 {
     if x >= y {
         x %= y;
     }

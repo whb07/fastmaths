@@ -5,7 +5,7 @@
 //! overflowing near the threshold.
 
 use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny as exp};
-use super::{fma_internal, two_sum};
+use super::{fma_t, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
 const SINH_C: [f64; 10] = [
@@ -29,8 +29,19 @@ const SMALL: f64 = 22.0;
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
-#[inline(always)]
+#[inline]
 pub fn sinh(x: f64) -> f64 {
+    dispatch_fma!(sinh_impl, sinh_fma, x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn sinh_fma(x: f64) -> f64 {
+    sinh_impl::<true>(x)
+}
+
+#[inline(always)]
+fn sinh_impl<const HW: bool>(x: f64) -> f64 {
     let ux = x.to_bits();
     let ax_bits = ux & !SIGN_MASK;
     if ax_bits >= EXP_MASK {
@@ -50,17 +61,17 @@ pub fn sinh(x: f64) -> f64 {
         let mut i = 9;
         while i > 0 {
             i -= 1;
-            p = fma_internal(p, z, SINH_C[i]);
+            p = fma_t::<HW>(p, z, SINH_C[i]);
         }
-        return fma_internal(z * x, p, x);
+        return fma_t::<HW>(z * x, p, x);
     }
     if ax < SMALL {
         // (e^x - e^-x) / 2 with e^x as a double-double, so its rounding is
         // not amplified by the subtraction (the previous single-double forms
         // reached 1.17 ULP near x = 1.4).
-        let (eh, el) = exp_dd(ax);
+        let (eh, el) = exp_dd::<HW>(ax);
         let inv = 1.0 / eh;
-        let inv_lo = (fma_internal(-inv, eh, 1.0) - inv * el) * inv;
+        let inv_lo = (fma_t::<HW>(-inv, eh, 1.0) - inv * el) * inv;
         let (dh, dl) = two_sum(eh, -inv);
         let s = 0.5 * (dh + (dl + (el - inv_lo)));
         return if x.is_sign_negative() { -s } else { s };
@@ -71,7 +82,7 @@ pub fn sinh(x: f64) -> f64 {
         return if x.is_sign_negative() { -s } else { s };
     }
     if ax <= SINH_OVERFLOW {
-        let s = half_exp_near_overflow(ax);
+        let s = half_exp_near_overflow::<HW>(ax);
         return if x.is_sign_negative() { -s } else { s };
     }
     if x.is_sign_negative() {
@@ -89,7 +100,7 @@ pub fn sinh(x: f64) -> f64 {
 /// ~0.5 ULP).
 #[cold]
 #[inline(never)]
-pub(super) fn half_exp_near_overflow(ax: f64) -> f64 {
-    let (h, l) = exp_dd_scaled(ax, -2);
+pub(super) fn half_exp_near_overflow<const HW: bool>(ax: f64) -> f64 {
+    let (h, l) = exp_dd_scaled::<HW>(ax, -2);
     2.0 * (h + l)
 }
