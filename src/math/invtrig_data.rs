@@ -1,7 +1,7 @@
 //! Tables for atan, asin and acos.
 //!
-//! Generated with MPFR (400-bit precision); each entry is (hi, lo) with
-//! hi = RN(v) and lo = RN(v - hi).
+//! Generated with MPFR (400-bit precision). Double-doubles are (hi, lo) with
+//! hi = RN(v) and lo = RN(v - hi); see each table for its layout.
 
 /// atan(i/64) as (hi, lo), i = 0..=64.
 pub(super) const ATAN_I64: [(f64, f64); 65] = [

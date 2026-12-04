@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_acosh};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_acosh};
 
 fn bench_acosh(c: &mut Criterion) {
     let inputs = [1.0, 1.0 + 1e-12, 1.1, 1.5, 2.0, 10.0, 100.0, 1e6];

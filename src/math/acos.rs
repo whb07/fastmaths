@@ -11,6 +11,7 @@ use super::{PIO2_HI, PIO2_LO, fasttwosum, mla};
 const PI_HI: f64 = core::f64::consts::PI;
 const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 
+/// Arccosine, in [0, pi]; NaN for |x| > 1.
 #[inline]
 pub fn acos(x: f64) -> f64 {
     dispatch_fma!(acos_impl, acos_fma, x)

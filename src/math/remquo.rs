@@ -1,7 +1,10 @@
 //! remquo(x,y) implementation.
 //!
-//! Computes IEEE remainder and low bits of the quotient. Uses exponent alignment
-//! and subtractive reduction with correct tie handling, mirroring glibc behavior.
+//! The IEEE remainder, exactly, by integer long division of the significands
+//! (glibc's fmod-based algorithm for subnormal y and large exponent gaps),
+//! and the quotient's sign with glibc's low bits: (|trunc(x / y)| mod 8),
+//! plus 1 if the remainder step rounded the quotient up (so 1..=8 when the
+//! quotient is nonzero).
 
 use super::{f64_from_bits, fmod};
 
@@ -52,12 +55,9 @@ fn quotient_mod8(ax_bits: u64, ay_bits: u64) -> i32 {
         let n_mod16 = ((sigx as u128) % d16) * pow2_mod_d16 % d16;
         let r = n_mod;
         let q_mod16 = ((n_mod16 + d16 - r) / d) & 0x0f;
-        let mut q_mod8 = (q_mod16 & 0x7) as u8;
         let twice_r = r << 1;
-        if twice_r > d || (twice_r == d && (q_mod16 & 1) != 0) {
-            q_mod8 = q_mod8.wrapping_add(1) & 0x7;
-        }
-        return q_mod8 as i32;
+        let round_up = twice_r > d || (twice_r == d && (q_mod16 & 1) != 0);
+        return (q_mod16 & 0x7) as i32 + round_up as i32;
     }
 
     let s = (-shift) as u32;
@@ -68,16 +68,12 @@ fn quotient_mod8(ax_bits: u64, ay_bits: u64) -> i32 {
     let n = sigx as u128;
     let q0 = n / d;
     let r = n % d;
-    let mut q = q0;
     let twice_r = r << 1;
-    if twice_r > d || (twice_r == d && (q0 & 1) != 0) {
-        q += 1;
-    }
-    (q as u8 & 0x7) as i32
+    let round_up = twice_r > d || (twice_r == d && (q0 & 1) != 0);
+    (q0 & 0x7) as i32 + round_up as i32
 }
 
-/// Largest exponent gap `ex - ey` handled by [`remquo_small_gap`]; matches the
-/// range of the previous `|x / y| < 2^52` fast path.
+/// Largest exponent gap `ex - ey` handled by [`remquo_small_gap`].
 const FAST_MAX_GAP: i32 = 52;
 
 /// Gaps up to this use shift-and-subtract instead of a hardware divide.
@@ -175,14 +171,13 @@ fn remquo_small_gap(ax: u64, ay: u64, d: u32, sx: u64, qs: u64) -> (f64, i32) {
     // Round the quotient to nearest, ties to even.
     let twice_r = r << 1;
     let round_up = twice_r > my || (twice_r == my && (q & 1) != 0);
+    let mut quo = (q & 7) as i32 + round_up as i32;
     let (m, neg) = if round_up {
-        q += 1;
         (my - r, SIGN_MASK)
     } else {
         (r, 0)
     };
 
-    let mut quo = (q & 7) as i32;
     if qs != 0 {
         quo = -quo;
     }
@@ -199,6 +194,7 @@ fn remquo_small_gap(ax: u64, ay: u64, d: u32, sx: u64, qs: u64) -> (f64, i32) {
     (f64_from_bits(bits | (sx ^ neg)), quo)
 }
 
+/// `remainder(x, y)` and the low bits of the quotient with its sign (glibc's convention).
 #[inline(always)]
 pub fn remquo(x: f64, y: f64) -> (f64, i32) {
     let hx = x.to_bits();
@@ -359,10 +355,12 @@ mod tests {
             let even = if k % 2 == 0 { k } else { k + 1 };
             let (r, q) = remquo(x, y);
             assert_eq!(r, x - even as f64 * y, "remquo({x}, {y})");
-            assert_eq!(q, (even & 7) as i32, "remquo({x}, {y}) quotient");
+            // glibc's bits: trunc(x / y) mod 8, plus 1 when rounded up.
+            let bits = (k & 7) + (even - k);
+            assert_eq!(q, bits as i32, "remquo({x}, {y}) quotient");
             let (rn, qn) = remquo(-x, y);
             assert_eq!(rn, -r, "remquo({}, {y})", -x);
-            assert_eq!(qn, -((even & 7) as i32), "remquo({}, {y}) quotient", -x);
+            assert_eq!(qn, -(bits as i32), "remquo({}, {y}) quotient", -x);
         }
     }
 

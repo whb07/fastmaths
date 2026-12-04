@@ -5,7 +5,7 @@
 
 use super::exp::{exp_dd, exp_nontiny as exp};
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
-use super::{fma_t, two_sum};
+use super::{residual, two_sum};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
@@ -16,6 +16,7 @@ const SMALL_BITS: u64 = SMALL.to_bits();
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
+/// Hyperbolic cosine.
 #[inline]
 pub fn cosh(x: f64) -> f64 {
     dispatch_fma!(cosh_impl, cosh_fma, x)
@@ -48,7 +49,7 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
         // are positive.
         let (eh, el) = exp_dd::<HW>(ax);
         let inv = 1.0 / eh;
-        let inv_lo = (fma_t::<HW>(-inv, eh, 1.0) - inv * el) * inv;
+        let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
         let (sh, sl) = two_sum(eh, inv);
         return 0.5 * (sh + (sl + (el + inv_lo)));
     }
@@ -60,7 +61,7 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
     if ax <= SINH_OVERFLOW {
         return half_exp_near_overflow::<HW>(ax);
     }
-    f64::INFINITY
+    super::overflow(false)
 }
 
 #[cfg(test)]

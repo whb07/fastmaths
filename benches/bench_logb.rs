@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_logb};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_logb};
 
 fn bench_logb(c: &mut Criterion) {
     let inputs = [1e-300, 1e-10, 1e-6, 1.0, 2.0, 1024.0, 1e20];

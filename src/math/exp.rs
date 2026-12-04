@@ -4,7 +4,7 @@
 //! The small remainder r is approximated with a minimax polynomial (degree 5).
 //! Constants and tables are derived from glibc/core-math sources.
 
-use super::{f64_from_bits, f64_to_bits, fma_internal, is_inf_bits, is_nan_bits};
+use super::{f64_from_bits, f64_to_bits, is_inf_bits, is_nan_bits, mla};
 
 /// Biased exponents of 2^-54 and 512, for the single range test.
 const TOP_TINY: u32 = 0x3c9;
@@ -288,73 +288,68 @@ const EXP_C5: f64 = f64::from_bits(0x3f81111167a4d017);
 const EXP_HI: f64 = 709.782712893384;
 const EXP_LO: f64 = -745.1332191019411;
 
+/// The final scale * (1 + tmp) when the result is above 2^1023 or below
+/// 2^-895: there, scale or scale * tmp would overflow or underflow on its
+/// own (without FMA, scale * tmp rounded separately raised a spurious
+/// UNDERFLOW just above 2^-1022), so scale the product into range and back.
 #[cold]
 #[inline(never)]
-fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
+fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
     if k > 0 {
-        let sbits = sbits.wrapping_sub(1009u64 << 52);
-        let scale = f64_from_bits(sbits);
-        return f64::from_bits(0x7f00_0000_0000_0000) * (scale + scale * tmp);
+        let scale = f64_from_bits(sbits.wrapping_sub(1009u64 << 52));
+        return f64::from_bits(0x7f00_0000_0000_0000) * mla::<HW>(scale, tmp, scale);
     }
-
     let sbits = sbits.wrapping_add(1022u64 << 52);
     let scale = f64_from_bits(sbits);
-    let mut y = scale + scale * tmp;
-    if y < 1.0 {
-        let lo = scale - y + scale * tmp;
-        let hi = 1.0 + y;
-        let lo = 1.0 - hi + y + lo;
-        y = (hi + lo) - 1.0;
+    let mut y = mla::<HW>(scale, tmp, scale);
+    if y.abs() < 1.0 {
+        // Subnormal result: round y once, in one + y, at the subnormal
+        // precision (scaling y down would round it twice).
+        let one = if y < 0.0 { -1.0 } else { 1.0 };
+        let lo = mla::<HW>(scale, tmp, scale - y);
+        let hi = one + y;
+        let lo = one - hi + y + lo;
+        y = (hi + lo) - one;
         if y == 0.0 {
-            y = 0.0;
+            y = f64_from_bits(sbits & SIGN_BIT);
         }
     }
     f64::from_bits(0x0010_0000_0000_0000) * y
 }
 
-#[cfg(target_arch = "x86_64")]
-use super::fma_hw as fma_f64;
+const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn specialcase_fma(tmp: f64, sbits: u64, k: i64) -> f64 {
-    if k > 0 {
-        let sbits = sbits.wrapping_sub(1009u64 << 52);
-        let scale = f64_from_bits(sbits);
-        return f64::from_bits(0x7f00_0000_0000_0000) * unsafe { fma_f64(scale, tmp, scale) };
-    }
-
-    let sbits = sbits.wrapping_add(1022u64 << 52);
-    let scale = f64_from_bits(sbits);
-    let mut y = unsafe { fma_f64(scale, tmp, scale) };
-    if y < 1.0 {
-        let lo = unsafe { fma_f64(scale, tmp, scale - y) };
-        let hi = 1.0 + y;
-        let lo = 1.0 - hi + y + lo;
-        y = (hi + lo) - 1.0;
-        if y == 0.0 {
-            y = 0.0;
-        }
-    }
-    f64::from_bits(0x0010_0000_0000_0000) * y
-}
-
+/// e^(x + xtail), as glibc's exp: x = k ln2/N + r, e^x = 2^(k/N) e^r.
+/// `TAIL`: add a small `xtail` (pow's y log(x) tail) and negate the result
+/// if `negative` (so that it rounds in the right direction); otherwise both
+/// are ignored. `CHECK_TINY`: return 1 + x for |x| < 2^-54 (where the reduction
+/// would raise a spurious UNDERFLOW); internal callers that never pass tiny
+/// x skip it, which lets LLVM drop the range tests given the caller's range.
 #[inline(always)]
-fn exp_generic<const CHECK_TINY: bool>(x: f64) -> f64 {
+fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
+    x: f64,
+    xtail: f64,
+    negative: bool,
+) -> f64 {
+    let negative = TAIL && negative;
     let ux = f64_to_bits(x);
-    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
-    // inf or NaN. Tiny x returns early so the reduction cannot raise a
-    // spurious UNDERFLOW; 512 <= |x| in range falls through.
-    // Callers that never pass tiny x use CHECK_TINY = false, which keeps
-    // the separate checks below (LLVM can often drop those given the
-    // caller's known range, but not the integer test).
     let abstop = ((ux >> 52) & 0x7ff) as u32;
-    if !CHECK_TINY || abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
+    // One test for everything unusual (as in glibc): special values,
+    // overflow and underflow need |x| >= 512, tiny x |x| < 2^-54.
+    let unusual = if TAIL {
+        abstop >= TOP_512
+    } else if CHECK_TINY {
+        abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY
+    } else {
+        true
+    };
+    if unusual {
         if CHECK_TINY && abstop < TOP_TINY {
             return 1.0 + x;
         }
-        if is_nan_bits(ux) {
-            return x + x;
+        if is_nan_bits(ux) || (TAIL && xtail.is_nan()) {
+            // x + x quiets x (LLVM folds x + 0.0 to x, sNaN included).
+            return if TAIL { x + xtail } else { x + x };
         }
         if is_inf_bits(ux) {
             return if x.is_sign_negative() {
@@ -364,205 +359,78 @@ fn exp_generic<const CHECK_TINY: bool>(x: f64) -> f64 {
             };
         }
         if x > EXP_HI {
-            return f64::INFINITY;
+            return super::overflow(negative);
         }
         if x < EXP_LO {
-            return 0.0;
+            return super::underflow(negative);
         }
     }
 
+    // As glibc, k ignores the tail (|xtail| <= 2^-60 |x|): r just grows
+    // by xtail, which the polynomial covers.
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let ki = f64_to_bits(kd);
     let kd = kd - SHIFT;
     let k = kd as i32;
-    let mut r = fma_internal(kd, NEG_LN2_HI_N, x);
-    r = fma_internal(kd, NEG_LN2_LO_N, r);
+    let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
+    r = mla::<HW>(kd, NEG_LN2_LO_N, r);
+    if TAIL {
+        r += xtail;
+    }
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
     // idx is masked by N and doubled, so idx+1 is in-bounds.
     let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
-    let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
+    // The sign is added, not or-ed, as in glibc: for k < -1022 N the
+    // exponent field has wrapped into the sign bit, and specialcase's
+    // rescaling carries it back out.
+    let sign = if negative { SIGN_BIT } else { 0 };
+    let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }
+        .wrapping_add(top)
+        .wrapping_add(sign);
     let scale = f64_from_bits(sbits);
 
     let r2 = r * r;
-    let p1 = fma_internal(r, EXP_C3, EXP_C2);
-    let p2 = fma_internal(r, EXP_C5, EXP_C4);
-    let tmp = fma_internal(r2, p1, tail + r);
-    let tmp = fma_internal(r2 * r2, p2, tmp);
+    let p1 = mla::<HW>(r, EXP_C3, EXP_C2);
+    let p2 = mla::<HW>(r, EXP_C5, EXP_C4);
+    let tmp = mla::<HW>(r2, p1, tail + r);
+    let tmp = mla::<HW>(r2 * r2, p2, tmp);
     let k_adj = k + (1023 * N as i32);
-    if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (N as u32) {
-        return specialcase(tmp, sbits, k as i64);
+    if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (128 * N as u32) {
+        return specialcase::<HW>(tmp, sbits, k as i64);
     }
-    fma_internal(scale, tmp, scale)
+    mla::<HW>(scale, tmp, scale)
 }
 
 #[inline(always)]
-pub(crate) fn exp_with_tail_generic(x: f64, xtail: f64) -> f64 {
-    let ux = f64_to_bits(x);
-    // Special values and over/underflow only occur for |x| >= 512 (callers
-    // pass a tiny, finite xtail), so test them only there.
-    if ((ux >> 52) & 0x7ff) as u32 >= TOP_512 {
-        if is_nan_bits(ux) || xtail.is_nan() {
-            return f64::NAN;
-        }
-        if is_inf_bits(ux) {
-            return if x.is_sign_negative() {
-                0.0
-            } else {
-                f64::INFINITY
-            };
-        }
-        if x > EXP_HI {
-            return f64::INFINITY;
-        }
-        if x < EXP_LO {
-            return 0.0;
-        }
-    }
-
-    let mut z = x * INV_LN2_N;
-    z += xtail * INV_LN2_N;
-    let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
-    let k = kd as i32;
-    let mut r = fma_internal(kd, NEG_LN2_HI_N, x);
-    r = fma_internal(kd, NEG_LN2_LO_N, r);
-    r += xtail;
-
-    let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
-    let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
-    let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
-    let scale = f64_from_bits(sbits);
-
-    let r2 = r * r;
-    let p1 = fma_internal(r, EXP_C3, EXP_C2);
-    let p2 = fma_internal(r, EXP_C5, EXP_C4);
-    let tmp = fma_internal(r2, p1, tail + r);
-    let tmp = fma_internal(r2 * r2, p2, tmp);
-    let k_adj = k + (1023 * N as i32);
-    if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (N as u32) {
-        return specialcase(tmp, sbits, k as i64);
-    }
-    fma_internal(scale, tmp, scale)
+fn exp_impl<const HW: bool>(x: f64) -> f64 {
+    exp_core::<HW, true, false>(x, 0.0, false)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn exp_fma<const CHECK_TINY: bool>(x: f64) -> f64 {
-    let ux = f64_to_bits(x);
-    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
-    // inf or NaN. Tiny x returns early so the reduction cannot raise a
-    // spurious UNDERFLOW; 512 <= |x| in range falls through.
-    // Callers that never pass tiny x use CHECK_TINY = false, which keeps
-    // the separate checks below (LLVM can often drop those given the
-    // caller's known range, but not the integer test).
-    let abstop = ((ux >> 52) & 0x7ff) as u32;
-    if !CHECK_TINY || abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
-        if CHECK_TINY && abstop < TOP_TINY {
-            return 1.0 + x;
-        }
-        if is_nan_bits(ux) {
-            return x + x;
-        }
-        if is_inf_bits(ux) {
-            return if x.is_sign_negative() {
-                0.0
-            } else {
-                f64::INFINITY
-            };
-        }
-        if x > EXP_HI {
-            return f64::INFINITY;
-        }
-        if x < EXP_LO {
-            return 0.0;
-        }
-    }
-
-    let z = x * INV_LN2_N;
-    let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
-    let k = kd as i32;
-
-    let r = unsafe { fma_f64(kd, NEG_LN2_HI_N, x) };
-    let r = unsafe { fma_f64(kd, NEG_LN2_LO_N, r) };
-
-    let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
-    let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
-    let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
-    let scale = f64_from_bits(sbits);
-
-    let r2 = r * r;
-    let p1 = unsafe { fma_f64(r, EXP_C3, EXP_C2) };
-    let p2 = unsafe { fma_f64(r, EXP_C5, EXP_C4) };
-    let tmp = unsafe { fma_f64(r2, p1, tail + r) };
-    let tmp = unsafe { fma_f64(r2 * r2, p2, tmp) };
-
-    let k_adj = k + (1023 * N as i32);
-    if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (N as u32) {
-        return unsafe { specialcase_fma(tmp, sbits, k as i64) };
-    }
-    unsafe { fma_f64(scale, tmp, scale) }
+#[inline(always)]
+fn exp_nontiny_impl<const HW: bool>(x: f64) -> f64 {
+    exp_core::<HW, false, false>(x, 0.0, false)
 }
 
-#[cfg(target_arch = "x86_64")]
+/// e^(x + xtail), negated if `negative`, for pow: |xtail| is tiny relative
+/// to x, and the caller has handled |x| < 2^-54.
+#[inline(always)]
+pub(crate) fn exp_with_tail<const HW: bool>(x: f64, xtail: f64, negative: bool) -> f64 {
+    exp_core::<HW, false, true>(x, xtail, negative)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
-pub(crate) unsafe fn exp_with_tail_fma(x: f64, xtail: f64) -> f64 {
-    let ux = f64_to_bits(x);
-    // Special values and over/underflow only occur for |x| >= 512 (callers
-    // pass a tiny, finite xtail), so test them only there.
-    if ((ux >> 52) & 0x7ff) as u32 >= TOP_512 {
-        if is_nan_bits(ux) || xtail.is_nan() {
-            return f64::NAN;
-        }
-        if is_inf_bits(ux) {
-            return if x.is_sign_negative() {
-                0.0
-            } else {
-                f64::INFINITY
-            };
-        }
-        if x > EXP_HI {
-            return f64::INFINITY;
-        }
-        if x < EXP_LO {
-            return 0.0;
-        }
-    }
+unsafe fn exp_fma(x: f64) -> f64 {
+    exp_impl::<true>(x)
+}
 
-    let z = x * INV_LN2_N;
-    let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
-    let k = kd as i32;
-
-    let mut r = unsafe { fma_f64(kd, NEG_LN2_HI_N, x) };
-    r = unsafe { fma_f64(kd, NEG_LN2_LO_N, r) };
-    r += xtail;
-
-    let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
-    let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
-    let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
-    let scale = f64_from_bits(sbits);
-
-    let r2 = r * r;
-    let p1 = unsafe { fma_f64(r, EXP_C3, EXP_C2) };
-    let p2 = unsafe { fma_f64(r, EXP_C5, EXP_C4) };
-    let tmp = unsafe { fma_f64(r2, p1, tail + r) };
-    let tmp = unsafe { fma_f64(r2 * r2, p2, tmp) };
-
-    let k_adj = k + (1023 * N as i32);
-    if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (N as u32) {
-        return unsafe { specialcase_fma(tmp, sbits, k as i64) };
-    }
-    unsafe { fma_f64(scale, tmp, scale) }
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn exp_nontiny_fma(x: f64) -> f64 {
+    exp_nontiny_impl::<true>(x)
 }
 
 /// e^x as a double-double `hi + lo` (relative error ~2^-60), for
@@ -584,8 +452,11 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     let kd = z + SHIFT;
     let ki = f64_to_bits(kd);
     let kd = kd - SHIFT;
-    let r = super::fma_t::<HW>(kd, NEG_LN2_HI_N, x);
-    let r = super::fma_t::<HW>(kd, NEG_LN2_LO_N, r);
+    // kd * NEG_LN2_HI_N is exact (36-bit constant, |kd| < 2^18) and so is
+    // the sum, so the multiply-add needs no fusing; the second product's
+    // rounding (~2^-82) is far below the ~2^-62 of the polynomial.
+    let r = mla::<HW>(kd, NEG_LN2_HI_N, x);
+    let r = mla::<HW>(kd, NEG_LN2_LO_N, r);
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
@@ -595,26 +466,38 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
         .wrapping_add((e as i64 as u64) << 52);
     let scale = f64_from_bits(sbits);
 
+    // Polynomial terms: a separately rounded product adds at most ~2^-70
+    // relative to the result.
     let r2 = r * r;
-    let p1 = super::fma_t::<HW>(r, EXP_C3, EXP_C2);
-    let p2 = super::fma_t::<HW>(r, EXP_C5, EXP_C4);
-    let tmp = super::fma_t::<HW>(r2, p1, tail + r);
-    let tmp = super::fma_t::<HW>(r2 * r2, p2, tmp);
-    // |tmp| < 2^-7, so scale - hi is exact (Sterbenz) and the second fma
-    // gives the exact error of the first.
-    let hi = super::fma_t::<HW>(scale, tmp, scale);
-    let lo = super::fma_t::<HW>(scale, tmp, scale - hi);
-    (hi, lo)
+    let p1 = mla::<HW>(r, EXP_C3, EXP_C2);
+    let p2 = mla::<HW>(r, EXP_C5, EXP_C4);
+    let tmp = mla::<HW>(r2, p1, tail + r);
+    let tmp = mla::<HW>(r2 * r2, p2, tmp);
+    if HW {
+        // |tmp| < 2^-7, so scale - hi is exact (Sterbenz) and the second fma
+        // gives the exact error of the first.
+        let hi = super::fma_t::<HW>(scale, tmp, scale);
+        let lo = super::fma_t::<HW>(scale, tmp, scale - hi);
+        return (hi, lo);
+    }
+    // Without FMA: scale = 2^m t with t in [1, 2); t (1 + tmp) as an exact
+    // product (Dekker) and fast two-sum, then both parts scaled by 2^m, which
+    // is exact as they are normal (the caller keeps the result normal). On
+    // t rather than scale, the split cannot overflow (scale up to 2^1023) and
+    // the product's low part cannot underflow (scale down to ~2^-940).
+    let t = f64_from_bits((sbits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let s2 = f64_from_bits(sbits & 0xfff0_0000_0000_0000);
+    let p = t * tmp;
+    let pe = super::mul_err::<HW>(t, tmp, p);
+    let mut e = 0.0;
+    let hi = super::fasttwosum(t, p, &mut e);
+    (hi * s2, (e + pe) * s2)
 }
 
+/// e^x.
 #[inline(always)]
 pub fn exp(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { exp_fma::<true>(x) };
-    }
-    exp_generic::<true>(x)
+    dispatch_fma!(exp_impl, exp_fma, x)
 }
 
 /// `exp` for internal callers that never pass |x| < 2^-54 (which would
@@ -623,54 +506,49 @@ pub fn exp(x: f64) -> f64 {
 #[inline(always)]
 pub(crate) fn exp_nontiny(x: f64) -> f64 {
     debug_assert!(x.is_nan() || x.abs() >= f64::from_bits(0x3c90_0000_0000_0000));
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { exp_fma::<false>(x) };
-    }
-    exp_generic::<false>(x)
+    dispatch_fma!(exp_nontiny_impl, exp_nontiny_fma, x)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Distance in representable steps between two finite doubles.
+    fn steps(a: f64, b: f64) -> u64 {
+        let key = |v: f64| {
+            let u = v.to_bits() as i64;
+            if u < 0 { i64::MIN - u } else { u }
+        };
+        key(a).abs_diff(key(b))
+    }
+
+    // The reference is the platform libm (glibc's exp is within 0.51 ULP),
+    // so a result within 1 ULP is at most one step away.
     #[test]
     fn test_exp_near_limits() {
         let values = [EXP_HI, EXP_HI - 1e-10, EXP_LO, EXP_LO + 1e-10];
         for &x in &values {
-            let actual = exp(x);
-            let expected = x.exp();
-            if expected.is_infinite() {
-                assert!(actual.is_infinite());
-            } else {
-                let diff = (actual - expected).abs();
-                let rel_diff = diff / expected;
-                assert!(
-                    rel_diff < 1e-15,
-                    "exp({x}) failed: got {actual}, expected {expected}"
-                );
-            }
+            let (actual, expected) = (exp(x), x.exp());
+            assert!(
+                steps(actual, expected) <= 1,
+                "exp({x}) failed: got {actual:e}, expected {expected:e}"
+            );
         }
+        assert_eq!(exp(EXP_HI + 1e-10), f64::INFINITY);
+        assert_eq!(exp(EXP_LO - 1e-10), 0.0);
     }
 
     #[test]
     fn test_exp_subnormals() {
-        // Values that result in subnormal outputs
-        // e^x < 2^-1022 => x < -708.396...
-        for i in 0..100 {
-            let x = -708.4 - (i as f64) * 0.1;
-            if x < EXP_LO {
-                break;
-            }
-            let actual = exp(x);
-            let expected = x.exp();
-            let diff = (actual - expected).abs();
-            // For subnormals, absolute difference is more appropriate as relative diff can be large
+        // e^x < 2^-1022 for x < -708.396: subnormal results down to 2^-1074.
+        let mut x = -708.4;
+        while x > EXP_LO {
+            let (actual, expected) = (exp(x), x.exp());
             assert!(
-                diff < 1e-300,
-                "exp({x}) subnormal failed: got {actual}, expected {expected}"
+                steps(actual, expected) <= 1,
+                "exp({x}) subnormal failed: got {actual:e}, expected {expected:e}"
             );
+            x -= 0.1;
         }
     }
 }

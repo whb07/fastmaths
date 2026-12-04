@@ -52,6 +52,11 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
     let nz = normalize(z);
 
     if nx.e >= ZEROINFNAN || ny.e >= ZEROINFNAN {
+        if z.is_nan() && !x.is_nan() && !y.is_nan() {
+            // As hardware FMA: a quiet NaN z gives NaN without INVALID even
+            // for 0 * inf (z + z still signals for a signaling NaN).
+            return z + z;
+        }
         return x * y + z;
     }
     if nz.e >= ZEROINFNAN {
@@ -175,6 +180,7 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
     scalbn_internal(i as f64, e)
 }
 
+/// x * y + z with a single rounding.
 #[inline(always)]
 pub fn fma(a: f64, b: f64, c: f64) -> f64 {
     // Hardware FMA wherever available (x86 with FMA, aarch64), otherwise the

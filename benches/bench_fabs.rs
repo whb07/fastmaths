@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_fabs};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_fabs};
 
 fn bench_fabs(c: &mut Criterion) {
     let inputs = [-1e6, -100.5, -1.0, -0.0, 0.0, 0.5, 1.0, 100.5, 1e6];

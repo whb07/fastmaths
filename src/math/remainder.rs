@@ -1,7 +1,7 @@
 //! remainder(x,y) implementation.
 //!
-//! Implements IEEE-754 remainder with ties-to-even quotient selection. Internally
-//! uses remquo-style reduction to compute both remainder and rounding direction.
+//! IEEE remainder (quotient rounded to nearest, ties to even), exact: fmod's
+//! integer reduction of |x| modulo 2|y|, then at most one subtraction of |y|.
 
 use super::fmod::{into_sig_exp, reduction};
 
@@ -35,7 +35,8 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     } else {
         ax_bits + (1u64 << 52)
     };
-    if ax2_bits <= ay_bits {
+    // (y = +-inf: for |x| > 2^1023, 2|x| on the bits exceeds inf's bits.)
+    if ax2_bits <= ay_bits || ay_bits == EXP_MASK {
         return x;
     }
 

@@ -1,10 +1,11 @@
 //! Shared trig range reduction and kernels.
 //!
-//! sin/cos/sincos reduce like glibc: the 4-part Cody-Waite `reduce_sincos`
-//! below |x| ~ 1.05e8 and IBM's `branred` above, with fdlibm's `rem_pio2`
-//! (fast paths plus Payne-Hanek via `kernel_rem_pio2`) as the fallback for
-//! non-nearest rounding modes; `tan` uses `rem_pio2`. Kernel sin/cos
-//! polynomials are evaluated on |x| <= pi/4; FMA is used where available.
+//! sin/cos/sincos/tan reduce like glibc (`reduce_for_sincos`): the 4-part
+//! Cody-Waite `reduce_sincos` below |x| ~ 1.05e8 and IBM's `branred` above,
+//! with fdlibm's `rem_pio2` (fast paths plus Payne-Hanek via
+//! `kernel_rem_pio2`) as the fallback next to multiples of pi/2 and in
+//! directed rounding modes. Kernel sin/cos polynomials are evaluated on
+//! |x| <= pi/4; FMA is used where available.
 
 #![allow(
     clippy::collapsible_if,
@@ -483,7 +484,7 @@ pub(super) fn rem_pio2(x: f64) -> (i32, f64, f64) {
         }
     }
 
-    // medium: |x| <= 2^19*(pi/2)
+    // medium: |x| <= 2^20*(pi/2)
     if ix <= 0x4139_21fbu32 {
         let t = x.abs();
         #[cfg(target_feature = "fma")]
@@ -590,8 +591,8 @@ fn taylor_sin(xx: f64, x: f64, dx: f64) -> f64 {
 #[inline(always)]
 fn sincos_table_index_and_tail(absx: f64) -> (usize, f64) {
     // glibc's trick: adding 1.5 * 2^45 rounds |x| to a multiple of 1/128
-    // (ties to even, like the previous floor-based version), and the low bits
-    // of the sum are that multiple's table index. Both subtractions are exact.
+    // (ties to even), and the low bits of the sum are that multiple's table
+    // index. Both subtractions are exact.
     let u = IBM_BIG + absx;
     let k = (u.to_bits() & 0xffff_ffff) as usize;
     let tail = absx - (u - IBM_BIG);
@@ -775,32 +776,41 @@ unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
     retval
 }
 
-/// Argument reduction for sin/cos/sincos (glibc's choice of reducers): the
-/// 4-part Cody-Waite `reduce_sincos` below |x| ~ 1.05e8, IBM's `branred`
-/// above. Both assume round-to-nearest; in other rounding modes the quadrant
-/// can come out off by one, leaving |a| up to ~3pi/4, which the table-driven
-/// kernels must not see (that once caused index panics), so fall back to
-/// fdlibm's `rem_pio2` there. `k` is the high word of |x|.
+/// Argument reduction for sin/cos/sincos/tan (glibc's choice of reducers):
+/// the 4-part Cody-Waite `reduce_sincos` below |x| ~ 1.05e8, IBM's `branred`
+/// above, with fdlibm's `rem_pio2` (Payne-Hanek, exact in every rounding
+/// mode) as the fallback. `k` is the high word of |x|.
+///
+/// Both fast reducers assume round-to-nearest. In other modes Cody-Waite can
+/// land in the neighbouring quadrant (|a| > 0.8) and its absolute error grows
+/// to ~2^-105, too much only when |a| < 2^-40; `branred` can be off by two
+/// quadrants, so directed modes skip it. In round-to-nearest, `branred`'s
+/// absolute error (~2^-93) is too large when |a| < 2^-20 (sin/cos/tan were
+/// 1e5 ULP off next to multiples of pi/2, as in glibc); about one random huge
+/// argument in a million takes the fallback there.
 #[inline(always)]
 pub(super) fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
-    let cody_waite = k < 0x4199_21fb;
-    let (n, a, da) = if cody_waite {
-        reduce_sincos(x)
-    } else {
-        branred(x)
-    };
-    // branred's error is absolute (~2^-93): next to a multiple of pi/2, where
-    // the reduced argument is tiny, it is a large relative error (sin, cos
-    // and tan were 1e5 ULP off for x near CORE-MATH's hardest cases, as in
-    // glibc). rem_pio2's Payne-Hanek keeps full relative precision there;
-    // only about one random huge argument in a million needs it.
-    if a.abs() <= 0.8 && (cody_waite || a.abs() >= TWO_POW_M20) {
-        (n, a, da)
-    } else {
-        rem_pio2(x)
+    if k < 0x4199_21fb {
+        let (n, a, da) = reduce_sincos(x);
+        if a.abs() <= 0.8 && (a.abs() >= TWO_POW_M40 || round_to_nearest()) {
+            return (n, a, da);
+        }
+    } else if round_to_nearest() {
+        let (n, a, da) = branred(x);
+        if a.abs() <= 0.8 && a.abs() >= TWO_POW_M20 {
+            return (n, a, da);
+        }
     }
+    rem_pio2(x)
 }
 
+#[cold]
+#[inline(always)]
+fn round_to_nearest() -> bool {
+    super::arch::rounding_mode() == super::arch::Rounding::Nearest
+}
+
+const TWO_POW_M40: f64 = f64::from_bits(0x3d70_0000_0000_0000);
 const TWO_POW_M20: f64 = f64::from_bits(0x3eb0_0000_0000_0000);
 
 #[inline(always)]
@@ -1050,7 +1060,8 @@ pub(super) fn cos(x: f64) -> f64 {
 fn sincos_generic(x: f64) -> (f64, f64) {
     let k = hi_word(x) & 0x7fff_ffff;
     if k < 0x3e50_0000 {
-        return (x, 1.0);
+        // sin(x) rounds to x here; cos(x) to 1 only below 2^-27 (as in cos).
+        return (x, if k < 0x3e40_0000 { 1.0 } else { do_cos(x, 0.0) });
     }
     if k < 0x3feb_6000 {
         return (do_sin(x, 0.0), do_cos(x, 0.0));
@@ -1077,7 +1088,13 @@ fn sincos_generic(x: f64) -> (f64, f64) {
 unsafe fn sincos_fma(x: f64) -> (f64, f64) {
     let k = hi_word(x) & 0x7fff_ffff;
     if k < 0x3e50_0000 {
-        return (x, 1.0);
+        // sin(x) rounds to x here; cos(x) to 1 only below 2^-27 (as in cos).
+        let c = if k < 0x3e40_0000 {
+            1.0
+        } else {
+            unsafe { do_cos_fma(x, 0.0) }
+        };
+        return (x, c);
     }
     if k < 0x3feb_6000 {
         return (unsafe { do_sin_fma(x, 0.0) }, unsafe { do_cos_fma(x, 0.0) });
@@ -1101,6 +1118,7 @@ unsafe fn sincos_fma(x: f64) -> (f64, f64) {
     (nan, nan)
 }
 
+/// (sin(x), cos(x)), sharing the argument reduction.
 #[inline(always)]
 pub fn sincos(x: f64) -> (f64, f64) {
     #[cfg(target_arch = "x86_64")]

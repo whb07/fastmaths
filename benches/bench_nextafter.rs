@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs2, configure_criterion, gen_pairs, glibc_nextafter};
+mod common;
+use common::{bench_inputs2, configure_criterion, gen_pairs, glibc_nextafter};
 
 fn bench_nextafter(c: &mut Criterion) {
     let inputs = [

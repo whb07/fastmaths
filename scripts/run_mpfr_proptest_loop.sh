@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Runs the test binaries (MPFR proptests included) repeatedly, in parallel,
+# stopping at the first failure.
+#   scripts/run_mpfr_proptest_loop.sh [RUNS (default 10)] [TEST_FILTER]
+# Environment: PARALLEL (default: half the CPUs), PROPTEST_CASES (default
+# 100000), MODE (release or debug; default release), FEATURES (extra cargo
+# features besides mpfr, e.g. soft-fma), LOG_DIR (default proptest-runs).
 set -euo pipefail
 
 runs="${1:-10}"
@@ -25,9 +31,11 @@ proptest_cases="${PROPTEST_CASES:-100000}"
 mkdir -p "$log_dir"
 
 mode="${MODE:-release}"
-build_cmd=(cargo test --features mpfr --no-run --message-format=json)
+# Extra cargo features (comma-separated), e.g. FEATURES=soft-fma.
+features="mpfr${FEATURES:+,$FEATURES}"
+build_cmd=(cargo test --features "$features" --no-run --message-format=json)
 if [[ "$mode" == "release" ]]; then
-    build_cmd=(cargo test --release --features mpfr --no-run --message-format=json)
+    build_cmd=(cargo test --release --features "$features" --no-run --message-format=json)
 fi
 fail_file="$(mktemp)"
 build_log="$log_dir/build.json"
@@ -41,7 +49,7 @@ cleanup() {
 
 trap cleanup INT TERM EXIT
 
-echo "Building test binaries (mode=$mode)..."
+echo "Building test binaries (mode=$mode, features=$features)..."
 if ! "${build_cmd[@]}" >"$build_log" 2>&1; then
     echo "Build failed. Showing errors from $build_log:" >&2
     if command -v rg >/dev/null 2>&1; then

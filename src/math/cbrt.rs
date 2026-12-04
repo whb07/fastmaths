@@ -38,6 +38,7 @@ const TWO_M75: f64 = f64::from_bits(0x3b40_0000_0000_0000);
 const TWO_M98: f64 = f64::from_bits(0x39d0_0000_0000_0000);
 const SIG_MASK: u64 = (1 << 52) - 1;
 
+/// Cube root, correctly rounded in every rounding mode.
 #[inline]
 pub fn cbrt(x: f64) -> f64 {
     dispatch_fma!(cbrt_impl, cbrt_fma, x)
@@ -115,11 +116,13 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
 
     let mut cvt3 = y1.to_bits();
     cvt3 = cvt3.wrapping_add((et.wrapping_sub(342).wrapping_sub(1023) as u64) << 52);
+    // The low 34 bits of y1 within 2^30 of a multiple of 2^34 (either side:
+    // m1 is all ones when m0 is just below one): y1 may be an exact cube
+    // root carrying a rounding error, so snap it to the 2^16 grid.
     let m0 = cvt3 << 30;
-    let m1 = m0 >> 63;
+    let m1 = ((m0 as i64) >> 63) as u64;
     if (m0 ^ m1) <= (1 << 30) {
-        // y1 may be an exact cube root carrying a rounding error: snap it.
-        let cvt4 = (y1.to_bits() + (164 << 15)) & 0xffff_ffff_ffff_0000;
+        let cvt4 = (y1.to_bits() + (1 << 15)) & 0xffff_ffff_ffff_0000;
         if ((f64::from_bits(cvt4) - y1) - dy).abs() < TWO_M60 || zz.abs() == 1.0 {
             cvt3 = (cvt3 + (1 << 15)) & 0xffff_ffff_ffff_0000;
         }

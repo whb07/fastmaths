@@ -10,14 +10,12 @@
 //! recovered by a two-sum, so the result is rounded essentially once
 //! (correctly rounded except in rare hard cases). Small |x| needs no
 //! special path: there k = i = 0, S = 1, and the result is q itself.
-//! (The fdlibm algorithm used before, also glibc's, misrounded ~9% of
-//! inputs in [-1, 1].)
 
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
 use super::{fasttwosum, mla, mul_err, two_sum};
 
 const HUGE: f64 = 1.0e300;
-const TINY: f64 = 1.0e-300;
+static TINY: f64 = 1.0e-300;
 const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 /// |x| < 2^-54: expm1(x) rounds to x.
 const TINY_BITS: u64 = 0x3c90_0000_0000_0000;
@@ -35,6 +33,7 @@ const E5: f64 = 1.0 / 120.0;
 const E6: f64 = 1.0 / 720.0;
 const E7: f64 = 1.0 / 5040.0;
 
+/// e^x - 1, accurate also for x near 0.
 #[inline(always)]
 pub fn expm1(x: f64) -> f64 {
     dispatch_fma!(expm1_impl, expm1_fma, x)
@@ -113,11 +112,13 @@ fn expm1_special(x: f64) -> Option<f64> {
         return Some(if x > 0.0 { x } else { -1.0 });
     }
     if x < 0.0 {
-        // e^x < 2^-55: -1 + e^x rounds to -1 (raising INEXACT).
-        return Some(TINY - 1.0);
+        // e^x < 2^-55: -1 + e^x rounds to -1 (or its neighbour toward zero),
+        // raising INEXACT. The volatile read keeps LLVM from folding it.
+        // SAFETY: a read of a valid static.
+        return Some(unsafe { core::ptr::read_volatile(&TINY) } - 1.0);
     }
     if x > O_THRESHOLD {
-        return Some(HUGE * HUGE);
+        return Some(super::overflow(false));
     }
     None
 }

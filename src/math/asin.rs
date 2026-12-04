@@ -99,6 +99,7 @@ pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     (h, mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h) + sl * gh))
 }
 
+/// Arcsine, in [-pi/2, pi/2]; NaN for |x| > 1.
 #[inline]
 pub fn asin(x: f64) -> f64 {
     dispatch_fma!(asin_impl, asin_fma, x)

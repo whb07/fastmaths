@@ -13,6 +13,7 @@ use super::floor_f64;
 use super::{copysign, f64_from_bits, f64_to_bits};
 
 const TOINT: f64 = 4503599627370496.0; // 2^52
+const TWO63: f64 = 9_223_372_036_854_775_808.0;
 
 #[inline(always)]
 fn trunc_bits(x: f64) -> f64 {
@@ -34,6 +35,7 @@ fn trunc_bits(x: f64) -> f64 {
 // trunc/floor/ceil: one SSE4.1 `roundsd` (fixed rounding direction, no
 // INEXACT), as glibc does when SSE4.1 is available; bit-level otherwise.
 
+/// x rounded toward zero to an integer.
 #[inline(always)]
 pub fn trunc(x: f64) -> f64 {
     #[cfg(all(
@@ -49,12 +51,13 @@ pub fn trunc(x: f64) -> f64 {
     )))]
     {
         if !x.is_finite() {
-            return x;
+            return x + x; // inf, or NaN quieted
         }
         trunc_bits(x)
     }
 }
 
+/// Largest integer not greater than x.
 #[inline(always)]
 pub fn floor(x: f64) -> f64 {
     #[cfg(all(
@@ -73,6 +76,7 @@ pub fn floor(x: f64) -> f64 {
     }
 }
 
+/// Smallest integer not less than x.
 #[inline(always)]
 pub fn ceil(x: f64) -> f64 {
     #[cfg(all(
@@ -88,13 +92,14 @@ pub fn ceil(x: f64) -> f64 {
     )))]
     {
         if !x.is_finite() {
-            return x;
+            return x + x; // inf, or NaN quieted
         }
         let t = trunc_bits(x);
         if x > t { t + 1.0 } else { t }
     }
 }
 
+/// x rounded to the nearest integer, halfway cases away from zero.
 #[inline(always)]
 pub fn round(x: f64) -> f64 {
     let ax = x.abs();
@@ -113,6 +118,7 @@ pub fn round(x: f64) -> f64 {
     if x.is_nan() { x + x } else { x }
 }
 
+/// x rounded to an integer in the current rounding mode.
 #[inline(always)]
 pub fn rint(x: f64) -> f64 {
     let ax = x.abs();
@@ -277,10 +283,10 @@ fn clamp_i64(x: f64) -> i64 {
                 i64::MAX
             };
         }
-        if x > i64::MAX as f64 {
+        if x >= TWO63 {
             return i64::MAX;
         }
-        if x < i64::MIN as f64 {
+        if x < -TWO63 {
             return i64::MIN;
         }
         x as i64
@@ -290,7 +296,8 @@ fn clamp_i64(x: f64) -> i64 {
         if !x.is_finite() {
             return i64::MIN;
         }
-        if x > i64::MAX as f64 || x < i64::MIN as f64 {
+        // i64::MAX as f64 is 2^63, itself out of range.
+        if x >= TWO63 || x < -TWO63 {
             i64::MIN
         } else {
             x as i64
@@ -298,11 +305,13 @@ fn clamp_i64(x: f64) -> i64 {
     }
 }
 
+/// x rounded to an integer in the current rounding mode, as i64 (C `long` on LP64).
 #[inline(always)]
 pub fn lrint(x: f64) -> i64 {
     clamp_i64(rint(x))
 }
 
+/// x rounded to an integer in the current rounding mode, as i64.
 #[inline(always)]
 pub fn llrint(x: f64) -> i64 {
     clamp_i64(rint(x))
@@ -374,6 +383,7 @@ fn lround_via_round(x: f64) -> i64 {
     r as i64
 }
 
+/// x rounded to the nearest integer (halfway away from zero), as i64.
 #[inline(always)]
 pub fn llround(x: f64) -> i64 {
     lround(x)

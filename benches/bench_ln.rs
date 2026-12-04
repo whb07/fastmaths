@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, glibc_log};
+mod common;
+use common::{bench_inputs, configure_criterion, glibc_log};
 
 fn bench_ln(c: &mut Criterion) {
     let inputs = [

@@ -7,8 +7,9 @@
 //! well below an ULP.
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
-use super::{LN2_HI, LN2_LO, fma_t, sqrt, two_sum};
+use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
+/// Inverse hyperbolic cosine; NaN for x < 1.
 #[inline]
 pub fn acosh(x: f64) -> f64 {
     dispatch_fma!(acosh_impl, acosh_fma, x)
@@ -38,7 +39,7 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
         (sh, se + (ll + LN2_LO))
     } else {
         let zh = x * x;
-        let zl = fma_t::<HW>(x, x, -zh);
+        let zl = mul_err::<HW>(x, x, zh);
         let (wh, we) = two_sum(zh, -1.0);
         let wl = we + zl;
         if wh == 0.0 {
@@ -46,7 +47,7 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
         }
         // s = sqrt(wh), err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
         let s = sqrt(wh);
-        let err = fma_t::<HW>(-s, s, wh) + wl;
+        let err = residual::<HW>(s, s, wh) + wl;
         if x < 2.0 {
             // Argument 1 + u with u = (x - 1) + s; x - 1 is exact here.
             let (uh, ue) = two_sum(x - 1.0, s);

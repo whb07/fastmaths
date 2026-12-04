@@ -65,6 +65,7 @@ fn atan_with_correction_careful(r: f64, r_lo: f64) -> f64 {
     z + r_lo / denom
 }
 
+/// Arctangent of y/x using the signs of both to pick the quadrant, in [-pi, pi] (C99 Annex F special cases).
 #[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {

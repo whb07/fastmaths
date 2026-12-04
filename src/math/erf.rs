@@ -4,33 +4,66 @@
 //! double-double arithmetic for correctly rounded results (<= 1 ULP).
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
-use super::{asdouble, copysign, fasttwosum, fma_t, ldexp, roundeven_finite, two_sum};
+use super::{
+    asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
+};
 use super::{erf_data, erfc_data};
 use core::hint::black_box;
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
 const INF_BITS: u64 = f64::INFINITY.to_bits();
 
-// Multiply exactly a and b, such that *hi + *lo = a * b.
+// Multiply exactly a and b, such that *hi + *lo = a * b. Without FMA this is
+// Dekker's product, exact for every call here: no operand reaches 2^995, and
+// the products are far enough from underflow (ulp(a) ulp(b) >= 2^-1074) that
+// the split halves' products are exact too, except in erfc's last products
+// for results below ~2^-969, where the low parts underflow (and raise
+// UNDERFLOW) with or without FMA anyway.
 #[inline(always)]
 fn a_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
     *hi = a * b;
-    *lo = fma_t::<HW>(a, b, -*hi);
+    *lo = mul_err::<HW>(a, b, *hi);
 }
 
-// Multiply a double with a double-double: a * (bh + bl).
+// Multiply a double with a double-double: a * (bh + bl). (s_mul and d_mul
+// serve only fast paths; the cross terms are ~2^-53 of the product, so a
+// separately rounded multiply adds ~2^-106 relative, far below their bounds.)
 #[inline(always)]
 fn s_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, bh: f64, bl: f64) {
     a_mul::<HW>(hi, lo, a, bh);
-    *lo = fma_t::<HW>(a, bl, *lo);
+    *lo = mla::<HW>(a, bl, *lo);
 }
 
 // Returns (ah + al) * (bh + bl) - (al * bl).
 #[inline(always)]
 fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, bl: f64) {
     a_mul::<HW>(hi, lo, ah, bh);
+    *lo = mla::<HW>(ah, bl, *lo);
+    *lo = mla::<HW>(al, bh, *lo);
+}
+
+// d_mul with every operation fused (the software fma without FMA), for
+// operands so small that Dekker's product would underflow.
+#[cold]
+#[inline(never)]
+fn d_mul_fused<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, bl: f64) {
+    *hi = ah * bh;
+    *lo = fma_t::<HW>(ah, bh, -*hi);
     *lo = fma_t::<HW>(ah, bl, *lo);
     *lo = fma_t::<HW>(al, bh, *lo);
+}
+
+/// A fast path's error bound, enlarged by 1/64 (2^-75 relative) without
+/// FMA. The no-FMA forms (`mla`) round the polynomial terms' products
+/// separately, which adds below 2^-81 relative to the result in
+/// cr_erf_fast (the largest, C0[5] z^2 in c5, is damped by z^4 <= 2^-16)
+/// and below 2^-95 in erfc_asympt_fast (~2^-106 per cross term), against
+/// bounds of ~2^-69 and ~2^-68; the margin also covers the separately
+/// rounded err * |h| of erf's rounding test. (Every extra 1/64 sends more
+/// inputs to the slow accurate paths, which keep exact fused operations.)
+#[inline(always)]
+fn fast_bound<const HW: bool>(err: f64) -> f64 {
+    if HW { err } else { err * (1.0 + 1.0 / 64.0) }
 }
 
 // Add a + (bh + bl), assuming |a| >= |bh|.
@@ -48,9 +81,9 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         let mut z2l = 0.0;
         a_mul::<HW>(&mut z2h, &mut z2l, z, z);
         let z4 = z2h * z2h;
-        let c9 = fma_t::<HW>(erf_data::C0[7], z2h, erf_data::C0[6]);
-        let c5 = fma_t::<HW>(erf_data::C0[5], z2h, erf_data::C0[4]);
-        let c5 = fma_t::<HW>(c9, z4, c5);
+        let c9 = mla::<HW>(erf_data::C0[7], z2h, erf_data::C0[6]);
+        let c5 = mla::<HW>(erf_data::C0[5], z2h, erf_data::C0[4]);
+        let c5 = mla::<HW>(c9, z4, c5);
         let mut th = 0.0;
         let mut tl = 0.0;
         a_mul::<HW>(&mut th, &mut tl, z2h, c5);
@@ -58,12 +91,12 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         *l += tl + erf_data::C0[3];
         let h_copy = *h;
         a_mul::<HW>(&mut th, &mut tl, z2h, *h);
-        tl += fma_t::<HW>(z2h, *l, erf_data::C0[1]);
+        tl += mla::<HW>(z2h, *l, erf_data::C0[1]);
         *h = fasttwosum(erf_data::C0[0], th, l);
-        *l += fma_t::<HW>(z2l, h_copy, tl);
+        *l += mla::<HW>(z2l, h_copy, tl);
         a_mul::<HW>(h, &mut tl, *h, z);
-        *l = fma_t::<HW>(*l, z, tl);
-        return f64::from_bits(0x3ba7800000000000);
+        *l = mla::<HW>(*l, z, tl);
+        return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000));
     }
 
     // z >= 0, so truncation is floor: reuse the index instead of calling floor.
@@ -73,12 +106,12 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     let c = &erf_data::C[i - 1];
     let z2 = z * z;
     let z4 = z2 * z2;
-    let c9 = fma_t::<HW>(c[12], z, c[11]);
-    let c7 = fma_t::<HW>(c[10], z, c[9]);
-    let c5 = fma_t::<HW>(c[8], z, c[7]);
+    let c9 = mla::<HW>(c[12], z, c[11]);
+    let c7 = mla::<HW>(c[10], z, c[9]);
+    let c5 = mla::<HW>(c[8], z, c[7]);
     let mut c3l = 0.0;
     let mut c3h = fasttwosum(c[5], z * c[6], &mut c3l);
-    let c7 = fma_t::<HW>(c9, z2, c7);
+    let c7 = mla::<HW>(c9, z2, c7);
     let mut tl = 0.0;
     let c3h0 = c3h;
     c3h = fasttwosum(c3h0, c5 * z2, &mut tl);
@@ -91,15 +124,15 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     a_mul::<HW>(&mut th, &mut tl2, z, c3h);
     let mut c2l = 0.0;
     let c2h = fasttwosum(c[4], th, &mut c2l);
-    c2l += fma_t::<HW>(z, c3l, tl2);
+    c2l += mla::<HW>(z, c3l, tl2);
     a_mul::<HW>(&mut th, &mut tl2, z, c2h);
     *h = fasttwosum(c[2], th, l);
-    *l += tl2 + fma_t::<HW>(z, c2l, c[3]);
+    *l += tl2 + mla::<HW>(z, c2l, c[3]);
     a_mul::<HW>(&mut th, &mut tl2, z, *h);
-    tl2 = fma_t::<HW>(z, *l, tl2);
+    tl2 = mla::<HW>(z, *l, tl2);
     *h = fasttwosum(c[0], th, l);
     *l += tl2 + c[1];
-    f64::from_bits(0x3ba1100000000000)
+    fast_bound::<HW>(f64::from_bits(0x3ba1100000000000))
 }
 
 // For |z| < 1/8, assuming z >= 2^-61, thus no underflow can occur.
@@ -194,6 +227,7 @@ fn cr_erf_accurate<const HW: bool>(h: &mut f64, l: &mut f64, z: f64) {
     }
 }
 
+/// The error function.
 #[inline]
 pub fn erf(x: f64) -> f64 {
     dispatch_fma!(erf_impl, erf_fma, x)
@@ -228,8 +262,10 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
         let mut h = 0.0;
         let mut l = 0.0;
         a_mul::<HW>(&mut h, &mut l, erf_data::C0[0], sx);
-        l = fma_t::<HW>(erf_data::C0[1], sx, l);
+        l = mla::<HW>(erf_data::C0[1], sx, l);
         l += h - y * f64::from_bits(0x4690000000000000);
+        // The final rounding stays fused: l 2^-106 is subnormal (inexact)
+        // for the smallest x. Only |x| < 2^-61 comes here.
         return fma_t::<HW>(l, f64::from_bits(0x3950000000000000), y);
     }
 
@@ -243,8 +279,10 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
     v ^= t & SIGN_MASK;
     let uf = asdouble(u);
     let vf = asdouble(v);
-    let left = uf + fma_t::<HW>(err, -uf, vf);
-    let right = uf + fma_t::<HW>(err, uf, vf);
+    // Without FMA err * uf is rounded separately; err carries the margin of
+    // fast_bound, so the interval still contains the fused one.
+    let left = uf + mla::<HW>(err, -uf, vf);
+    let right = uf + mla::<HW>(err, uf, vf);
     if left == right {
         return left;
     }
@@ -256,8 +294,8 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
 #[inline(always)]
 fn q_1<const HW: bool>(hi: &mut f64, lo: &mut f64, zh: f64, zl: f64) {
     let z = zh + zl;
-    let mut q = fma_t::<HW>(erf_data::Q_1[4], zh, erf_data::Q_1[3]);
-    q = fma_t::<HW>(q, z, erf_data::Q_1[2]);
+    let mut q = mla::<HW>(erf_data::Q_1[4], zh, erf_data::Q_1[3]);
+    q = mla::<HW>(q, z, erf_data::Q_1[2]);
     *hi = fasttwosum(erf_data::Q_1[1], q * z, lo);
     d_mul::<HW>(hi, lo, zh, zl, *hi, *lo);
     fast_sum(hi, lo, erf_data::Q_1[0], *hi, *lo);
@@ -349,7 +387,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     a_mul::<HW>(&mut uh, &mut ul, x, x);
     exp_1::<HW>(&mut eh, &mut el, -uh, -ul);
     let yh = 1.0 / x;
-    let yl = yh * fma_t::<HW>(-x, yh, 1.0);
+    let yl = yh * residual::<HW>(x, yh, 1.0);
     const THRESHOLD: [f64; 6] = [
         f64::from_bits(0x3fbd500000000000),
         f64::from_bits(0x3fc59da6ca291ba6),
@@ -364,7 +402,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     }
     let p = &erfc_data::T[i];
     a_mul::<HW>(&mut uh, &mut ul, yh, yh);
-    ul = fma_t::<HW>(2.0 * yh, yl, ul);
+    ul = mla::<HW>(2.0 * yh, yl, ul);
     // P(u) = (p0 + p1) + u Q(u), Q = p2 + p3 u + ... + p9 u^7 + u^8 T(u) with
     // T = p10 + p11 u + p12 u^2 in double, all else in double-double. Q is
     // evaluated as a Horner scheme in u^2 over the pairs E_k = p_k + p_{k+1} u
@@ -382,7 +420,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
         let sh = fasttwosum(p[k], ph, &mut e);
         (sh, e + pl)
     };
-    let t = fma_t::<HW>(fma_t::<HW>(p[12], uh, p[11]), uh, p[10]);
+    let t = mla::<HW>(mla::<HW>(p[12], uh, p[11]), uh, p[10]);
     let (mut rh, mut rl) = (0.0, 0.0);
     s_mul::<HW>(&mut rh, &mut rl, t, u2h, u2l);
     let (e8h, e8l) = pair(8);
@@ -399,9 +437,16 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     zh = fasttwosum(p[0], *h, &mut zl);
     zl += *l + p[1];
     d_mul::<HW>(&mut uh, &mut ul, zh, zl, yh, yl);
-    d_mul::<HW>(h, l, uh, ul, eh, el);
+    if !HW && eh < f64::from_bits(0x07b0_0000_0000_0000) {
+        // e^-x^2 < 2^-900 (x > ~25): the split products and the cross terms
+        // of the last product would underflow and raise UNDERFLOW for still
+        // normal results, so keep it fused (as glibc's core-math does).
+        d_mul_fused::<HW>(h, l, uh, ul, eh, el);
+    } else {
+        d_mul::<HW>(h, l, uh, ul, eh, el);
+    }
     if *h >= f64::from_bits(0x044151b9a3fdd5c9) {
-        return f64::from_bits(0x3bbd900000000000) * *h;
+        return fast_bound::<HW>(f64::from_bits(0x3bbd900000000000)) * *h;
     }
     f64::from_bits(0x0010000000000000)
 }
@@ -457,7 +502,7 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
     let mut e = 0i32;
     exp_accurate::<HW>(&mut eh, &mut el, &mut e, -uh, -ul);
     let yh = 1.0 / x;
-    let yl = yh * fma_t::<HW>(-x, yh, 1.0);
+    let yl = yh * residual::<HW>(x, yh, 1.0);
     const THRESHOLD: [f64; 10] = [
         f64::from_bits(0x3fb4500000000000),
         f64::from_bits(0x3fbe000000000000),
@@ -576,6 +621,7 @@ fn erfc_large(x: f64) -> f64 {
     black_box(f64::from_bits(1)) * 0.25
 }
 
+/// The complementary error function, 1 - erf(x), accurate also where it is tiny.
 #[inline]
 pub fn erfc(x: f64) -> f64 {
     dispatch_fma!(erfc_impl, erfc_fma, x)
@@ -587,6 +633,17 @@ unsafe fn erfc_fma(x: f64) -> f64 {
     erfc_impl::<true>(x)
 }
 
+/// erfc(x) = 1 - x 2^-54 rounded once, for |x| < ~2^-53. x 2^-54 is exact
+/// when normal, so there the separate multiply rounds identically; the fused
+/// form remains for |x| < 2^-960 (where it would be subnormal and inexact).
+#[inline(always)]
+fn erfc_tiny<const HW: bool>(x: f64) -> f64 {
+    if HW || x.abs() >= f64::from_bits(0x03f0_0000_0000_0000) {
+        return mla::<HW>(-x, f64::from_bits(0x3c90000000000000), 1.0);
+    }
+    fma_t::<HW>(-x, f64::from_bits(0x3c90000000000000), 1.0)
+}
+
 #[inline(always)]
 fn erfc_impl<const HW: bool>(x: f64) -> f64 {
     let t = x.to_bits();
@@ -595,14 +652,14 @@ fn erfc_impl<const HW: bool>(x: f64) -> f64 {
             return erfc_large(x);
         }
         if f64::from_bits(0xbc9c5bf891b4ef6a) <= x {
-            return fma_t::<HW>(-x, f64::from_bits(0x3c90000000000000), 1.0);
+            return erfc_tiny::<HW>(x);
         }
     } else {
         if t >= 0x403b_39dc_41e4_8bfd {
             return erfc_large(x);
         }
         if x <= f64::from_bits(0x3c8c5bf891b4ef6a) {
-            return fma_t::<HW>(-x, f64::from_bits(0x3c90000000000000), 1.0);
+            return erfc_tiny::<HW>(x);
         }
     }
     let mut h = 0.0;

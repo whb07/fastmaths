@@ -38,6 +38,7 @@ const A11: f64 = f64::from_bits(0x3f19_67e1_8afc_afad);
 const A12: f64 = f64::from_bits(0xbf04_97d8_eea2_5259);
 const A13: f64 = f64::from_bits(0x3ef0_b132_d39a_6050);
 
+/// Hyperbolic tangent, correctly rounded except in rare hard cases.
 #[inline(always)]
 pub fn tanh(x: f64) -> f64 {
     dispatch_fma!(tanh_impl, tanh_fma, x)

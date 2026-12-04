@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs3, configure_criterion, gen_triples, glibc_fma};
+mod common;
+use common::{bench_inputs3, configure_criterion, gen_triples, glibc_fma};
 
 fn bench_fma(c: &mut Criterion) {
     let inputs = [

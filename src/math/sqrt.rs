@@ -1,96 +1,114 @@
 //! sqrt(x) implementation.
 //!
-//! On x86_64 this is the correctly rounded `sqrtsd` instruction. Elsewhere it
-//! uses a bit-level initial approximation followed by Newton-Raphson
-//! refinement and a final one-ULP adjustment; subnormals are scaled first.
+//! The correctly rounded hardware instruction where Rust exposes one without
+//! std (x86 with SSE2, aarch64), which implements every IEEE 754 special
+//! case and flag. Elsewhere (wasm32 included: its `f64.sqrt` is not exposed
+//! on stable without std), a correctly rounded (to nearest) square root: a
+//! Newton estimate, corrected exactly in integer arithmetic.
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
-use super::scalbn_internal;
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn sqrt_sse(x: f64) -> f64 {
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[inline(always)]
+fn sqrt_hw(x: f64) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
-    _mm_cvtsd_f64(_mm_sqrt_sd(_mm_set_sd(0.0), _mm_set_sd(x)))
+    // SAFETY: SSE2 is part of the x86_64 baseline, and required by the cfg
+    // on x86.
+    unsafe { _mm_cvtsd_f64(_mm_sqrt_sd(_mm_set_sd(0.0), _mm_set_sd(x))) }
 }
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
-#[inline]
-fn sqrt_fallback(x: f64) -> f64 {
-    let mut ax = x;
-    let mut scale = 0;
-    let mut ux = ax.to_bits();
-    if ((ux >> 52) & 0x7ff) == 0 {
-        // Normalize subnormals.
-        ax = scalbn_internal(ax, 54);
-        scale = -27;
-        ux = ax.to_bits();
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn sqrt_hw(x: f64) -> f64 {
+    let r: f64;
+    // SAFETY: FSQRT only reads and writes the given FP registers (and FPSR).
+    unsafe {
+        core::arch::asm!(
+            "fsqrt {r:d}, {x:d}",
+            r = lateout(vreg) r,
+            x = in(vreg) x,
+            options(pure, nomem, nostack)
+        );
     }
-
-    let mut y = f64::from_bits((ux >> 1) + 0x1ff8_0000_0000_0000);
-    y = 0.5 * (y + ax / y);
-    y = 0.5 * (y + ax / y);
-    y = 0.5 * (y + ax / y);
-    y = 0.5 * (y + ax / y);
-    y = 0.5 * (y + ax / y);
-    y = 0.5 * (y + ax / y);
-
-    if scale != 0 {
-        y = scalbn_internal(y, scale);
-    }
-
-    let y2 = y * y;
-    if y2 < x {
-        let y_next = y.next_up();
-        if y_next * y_next <= x {
-            y = y_next;
-        }
-    } else if y2 > x {
-        let y_prev = y.next_down();
-        if y_prev * y_prev >= x {
-            y = y_prev;
-        }
-    }
-
-    y
+    r
 }
 
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2"),
+    target_arch = "aarch64"
+)))]
+#[inline(always)]
+fn sqrt_hw(x: f64) -> f64 {
+    sqrt_portable(x)
+}
+
+/// Square root, correctly rounded.
 #[inline]
 pub fn sqrt(x: f64) -> f64 {
-    // SSE2 is baseline on x86_64, and `sqrtsd` is correctly rounded and
-    // implements every IEEE 754 special case itself: NaN propagation, +-0,
-    // +inf, and NaN with FE_INVALID for any negative input (including -inf).
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: SSE2 is part of the x86_64 baseline.
-        unsafe { sqrt_sse(x) }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        sqrt_portable(x)
-    }
+    sqrt_hw(x)
 }
 
-/// Special cases plus [`sqrt_fallback`], for targets without a sqrt
-/// instruction wrapper.
-#[cfg(any(not(target_arch = "x86_64"), test))]
-#[inline]
+/// Correctly rounded (to nearest) sqrt for targets without a sqrt
+/// instruction wrapper. Raises INVALID for x < 0 and INEXACT (also for exact
+/// squares, from the estimate; wasm has no flags).
+#[cfg_attr(
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ),
+    allow(dead_code)
+)]
 fn sqrt_portable(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
+    let ux = x.to_bits();
+    if ux.wrapping_sub(1) >= 0x7ff0_0000_0000_0000 - 1 {
+        // +-0, +inf, NaN (quieted), or negative.
+        if x == 0.0 || x == f64::INFINITY || x.is_nan() {
+            return x + x;
+        }
+        return super::domain_nan(x);
     }
-    if x == 0.0 {
-        return x;
+    // x = m 2^e with m an integer in [2^52, 2^53).
+    let mut e = (ux >> 52) as i32;
+    let mut m = ux & ((1u64 << 52) - 1);
+    if e == 0 {
+        let s = m.leading_zeros() as i32 - 11;
+        m <<= s;
+        e = 1 - s;
+    } else {
+        m |= 1 << 52;
     }
-    // Check the sign before infinity so that sqrt(-inf) is NaN, not +inf.
-    if x < 0.0 {
-        return f64::NAN;
+    let mut e = e - 1075;
+    if e & 1 != 0 {
+        m <<= 1;
+        e -= 1;
     }
-    if x.is_infinite() {
-        return x;
+    // sqrt(x) = sqrt(n) 2^((e - 52) / 2) with n = m 2^52 in [2^104, 2^106),
+    // so r = floor(sqrt(n)) has 53 bits. r comes from a Newton estimate of
+    // sqrt(m) 2^26 (within a few units), made exact with integer squares.
+    let n = (m as u128) << 52;
+    let mf = m as f64;
+    let mut y = f64::from_bits((mf.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+    for _ in 0..5 {
+        y = 0.5 * (y + mf / y);
     }
-    sqrt_fallback(x)
+    let mut r = (y * 67_108_864.0) as u128;
+    while r * r > n {
+        r -= 1;
+    }
+    while (r + 1) * (r + 1) <= n {
+        r += 1;
+    }
+    // Round up iff n - r^2 > r (sqrt is never exactly halfway); r = 2^53
+    // then carries into the exponent, as it should.
+    let r = r as u64 + (n - r * r > r) as u64;
+    let k = (e - 52) / 2;
+    f64::from_bits((((k + 52 + 1023) as u64) << 52) + (r - (1 << 52)))
 }
 
 #[cfg(test)]
@@ -123,5 +141,35 @@ mod tests {
     #[test]
     fn sqrt_portable_special_cases() {
         check_special_cases(sqrt_portable, "sqrt_portable");
+    }
+
+    /// The portable version is correctly rounded: bit-identical to the
+    /// hardware instruction (x86_64's is the reference where it runs).
+    #[test]
+    fn sqrt_portable_matches_hardware() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..200_000u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            // Random bit patterns, perfect squares, and their neighbours.
+            let x = match i % 3 {
+                0 => f64::from_bits(s >> 1),
+                1 => {
+                    let r = (s >> 38) as f64;
+                    r * r
+                }
+                _ => f64::from_bits(((s >> 1) & !0xff) | (i & 1)),
+            };
+            if !x.is_finite() {
+                continue;
+            }
+            assert_eq!(
+                sqrt_portable(x).to_bits(),
+                sqrt(x).to_bits(),
+                "sqrt_portable({x:e}) [{:#x}]",
+                x.to_bits()
+            );
+        }
     }
 }

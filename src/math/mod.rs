@@ -125,8 +125,8 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, TWO54, asdouble, domain_nan, domain_nan2, fasttwosum,
-    fma_t, mla, mul_err, residual, roundeven_finite, two_sum,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, asdouble, domain_nan, domain_nan2, fasttwosum, fma_t,
+    mla, mul_err, overflow, residual, roundeven_finite, two_sum, underflow,
 };
 
 // For tests: the rounding-mode reader and the bit-level nearbyint, which
@@ -172,8 +172,8 @@ fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
 ///
 /// A compile-time constant when the target guarantees FMA (aarch64, or x86
 /// built with the `fma` target feature, e.g. `-C target-cpu=native` or
-/// `x86-64-v3`). On other x86 builds it is detected at run time, so a generic
-/// build no longer executes FMA instructions (SIGILL) on CPUs without them.
+/// `x86-64-v3`). On other x86 builds it is detected at run time (once), so a
+/// generic build never executes FMA instructions on CPUs without them.
 /// The `soft-fma` feature forces the software paths. Other targets have no
 /// hardware FMA path, so there is nothing to ask.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
@@ -203,6 +203,13 @@ fn lo_word(x: f64) -> u32 {
 #[inline(always)]
 fn with_hi_lo(hi: u32, lo: u32) -> f64 {
     f64_from_bits(((hi as u64) << 32) | (lo as u64))
+}
+
+/// Whether x is a signaling NaN (quiet bit clear).
+#[inline(always)]
+fn is_snan(x: f64) -> bool {
+    let u = x.to_bits();
+    (u & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 && u & (1 << 51) == 0
 }
 
 #[inline(always)]
@@ -243,7 +250,7 @@ pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
     const TINY: f64 = 1.0e-300;
 
     if n == 0 {
-        return x;
+        return if x.is_nan() { x + x } else { x };
     }
 
     let mut ix = f64_to_bits(x);
@@ -285,8 +292,8 @@ pub(crate) fn floor_f64(x: f64) -> f64 {
     let sx = u >> 63;
     let e = ((u >> 52) & 0x7ff) as i32;
     if e == 0x7ff {
-        return x;
-    } // NaN/Inf
+        return x + x; // inf, or NaN quieted
+    }
     if e == 0 {
         // |x| < 2^-1022: +-0 are returned unchanged (floor(-0) = -0).
         if (u << 1) == 0 {

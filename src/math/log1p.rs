@@ -4,7 +4,7 @@
 //! log(1+x) with compensated argument reduction. Coefficients are derived from
 //! glibc/fdlibm minimax fits.
 
-use super::{LN2_HI, LN2_LO, TWO54, hi_word, lo_word, with_hi_lo};
+use super::{LN2_HI, LN2_LO, hi_word, lo_word, with_hi_lo};
 const LP: [f64; 8] = [
     0.0,
     6.666_666_666_666_735_130e-01,
@@ -16,6 +16,7 @@ const LP: [f64; 8] = [
     1.479_819_860_511_658_591e-01,
 ];
 
+/// ln(1 + x), accurate also for x near 0.
 #[inline]
 pub fn log1p(x: f64) -> f64 {
     let hx = hi_word(x) as i32;
@@ -38,7 +39,6 @@ pub fn log1p(x: f64) -> f64 {
             };
         }
         if ax < 0x3e20_0000 {
-            let _ = TWO54 + x;
             if ax < 0x3c90_0000 {
                 return x;
             }

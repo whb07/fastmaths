@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_floor};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_floor};
 
 fn bench_floor(c: &mut Criterion) {
     let inputs = [

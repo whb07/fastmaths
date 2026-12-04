@@ -72,10 +72,10 @@ fn exp2_generic(x: f64) -> f64 {
             };
         }
         if x >= 1024.0 {
-            return f64::INFINITY;
+            return super::overflow(false);
         }
         if x <= -1075.0 {
-            return 0.0;
+            return super::underflow(false);
         }
     }
 
@@ -127,10 +127,10 @@ unsafe fn exp2_fma(x: f64) -> f64 {
             };
         }
         if x >= 1024.0 {
-            return f64::INFINITY;
+            return super::overflow(false);
         }
         if x <= -1075.0 {
-            return 0.0;
+            return super::underflow(false);
         }
     }
 
@@ -161,6 +161,7 @@ unsafe fn exp2_fma(x: f64) -> f64 {
     unsafe { fma_f64(scale, tmp, scale) }
 }
 
+/// 2^x.
 #[inline]
 pub fn exp2(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]

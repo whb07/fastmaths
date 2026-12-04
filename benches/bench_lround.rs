@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs_i64, configure_criterion, gen_range, glibc_lround};
+mod common;
+use common::{bench_inputs_i64, configure_criterion, gen_range, glibc_lround};
 
 fn bench_lround(c: &mut Criterion) {
     let inputs = [

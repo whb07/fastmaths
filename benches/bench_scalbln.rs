@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs_i64_arg, configure_criterion, gen_range, glibc_scalbln};
+mod common;
+use common::{bench_inputs_i64_arg, configure_criterion, gen_range, glibc_scalbln};
 
 fn bench_scalbln(c: &mut Criterion) {
     let inputs = [

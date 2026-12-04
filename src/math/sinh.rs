@@ -5,7 +5,7 @@
 //! overflowing near the threshold.
 
 use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny as exp};
-use super::{fma_t, two_sum};
+use super::{fasttwosum, mla, mul_err, residual, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
 const SINH_C: [f64; 10] = [
@@ -21,6 +21,9 @@ const SINH_C: [f64; 10] = [
     f64::from_bits(0x3bd7_1b8e_f6dc_f572),
 ];
 
+/// 1/3! - SINH_C[0].
+const SINH_C0_LO: f64 = f64::from_bits(0x3c65_5555_5555_5555);
+
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
 /// Largest |x| for which sinh(x) and cosh(x) are finite.
@@ -29,6 +32,7 @@ const SMALL: f64 = 22.0;
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
+/// Hyperbolic sine.
 #[inline]
 pub fn sinh(x: f64) -> f64 {
     dispatch_fma!(sinh_impl, sinh_fma, x)
@@ -52,26 +56,35 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         return x;
     }
     if ax < 1.0 {
-        // Odd Taylor series x + x^3 * P(x^2), truncated after x^21/21!
-        // (next term < 2^-74 relative). The tail is at most 0.18 |x| and is
-        // added with one fma, so the error stays below ~0.8 ULP (the previous
-        // expm1-based forms reached 1.3 ULP).
+        // Odd Taylor series x + x^3 P(x^2), truncated after x^21/21! (next
+        // term < 2^-74 relative). The tail, up to 0.18 |x|, is formed in
+        // double-double (x^3, and P's leading 1/3!) so that its error stays
+        // far below the final rounding in every rounding mode (in one double,
+        // rounding toward zero reached 1.43 ULP).
         let z = x * x;
-        let mut p = SINH_C[9];
-        let mut i = 9;
-        while i > 0 {
-            i -= 1;
-            p = fma_t::<HW>(p, z, SINH_C[i]);
+        let zl = mul_err::<HW>(x, x, z);
+        let x3 = z * x;
+        let x3l = mla::<HW>(zl, x, mul_err::<HW>(z, x, x3));
+        let mut q = SINH_C[9];
+        for &c in SINH_C[1..9].iter().rev() {
+            q = mla::<HW>(q, z, c);
         }
-        return fma_t::<HW>(z * x, p, x);
+        let mut pl = 0.0;
+        let ph = fasttwosum(SINH_C[0], z * q, &mut pl);
+        let pl = pl + SINH_C0_LO;
+        let th = x3 * ph;
+        let tl = mla::<HW>(x3, pl, mla::<HW>(x3l, ph, mul_err::<HW>(x3, ph, th)));
+        let mut e = 0.0;
+        let s = fasttwosum(x, th, &mut e);
+        return s + (e + tl);
     }
     if ax < SMALL {
         // (e^x - e^-x) / 2 with e^x as a double-double, so its rounding is
-        // not amplified by the subtraction (the previous single-double forms
-        // reached 1.17 ULP near x = 1.4).
+        // not amplified by the subtraction (in single double it reaches
+        // 1.17 ULP near x = 1.4).
         let (eh, el) = exp_dd::<HW>(ax);
         let inv = 1.0 / eh;
-        let inv_lo = (fma_t::<HW>(-inv, eh, 1.0) - inv * el) * inv;
+        let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
         let (dh, dl) = two_sum(eh, -inv);
         let s = 0.5 * (dh + (dl + (el - inv_lo)));
         return if x.is_sign_negative() { -s } else { s };
@@ -85,11 +98,7 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         let s = half_exp_near_overflow::<HW>(ax);
         return if x.is_sign_negative() { -s } else { s };
     }
-    if x.is_sign_negative() {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
-    }
+    super::overflow(x.is_sign_negative())
 }
 
 /// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows

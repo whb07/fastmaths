@@ -7,6 +7,7 @@ const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 const MANT_MASK: u64 = 0x000f_ffff_ffff_ffffu64;
 
+/// The unbiased exponent of x as a float.
 #[inline(always)]
 pub fn logb(x: f64) -> f64 {
     let ux = x.to_bits() & !SIGN_MASK;

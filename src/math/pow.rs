@@ -1,15 +1,15 @@
 //! pow(x,y) implementation.
 //!
-//! Handles special cases (negative bases, integer exponents, NaN/Inf) and reduces
-//! to exp(y*log(x)) for the general case. Uses ln/exp cores with split constants
-//! for accuracy.
+//! glibc's algorithm: exp(y log|x|) with log|x| in double-double from its own
+//! 128-entry table (`POW_LOG_*`) and exp's core taking the low part as a tail
+//! (`exp::exp_with_tail`). Negative x with |y| <= 64 an integer uses exact
+//! double-double repeated multiplication (`powi`).
 
 use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fma_internal};
 
 const POW_LOG_TABLE_BITS: u32 = 7;
 const POW_LOG_N: u64 = 1u64 << POW_LOG_TABLE_BITS;
 const POW_LOG_OFF: u64 = 0x3fe6_9555_0000_0000u64;
-const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
 
 const POWI_EXP_CUTOFF: i64 = 64;
 const TWO_POW_M65: f64 = f64::from_bits(0x3be0_0000_0000_0000);
@@ -476,7 +476,7 @@ fn dd_recip(a_hi: f64, a_lo: f64) -> f64 {
     }
     for _ in 0..2 {
         let (p_hi, p_lo) = dd_mul(a_hi, a_lo, r, 0.0);
-        let mut err = fma_internal(-p_hi, 1.0, 1.0);
+        let mut err = 1.0 - p_hi;
         err -= p_lo;
         r = r + r * err;
     }
@@ -622,7 +622,7 @@ unsafe fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn pow_exp_generic(x: f64, y: f64) -> f64 {
+fn pow_exp_generic(x: f64, y: f64, negative: bool) -> f64 {
     let mut ix = f64_to_bits(x);
     if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
         // Normalize the subnormal on the bits (an FP multiply here can be
@@ -637,12 +637,12 @@ fn pow_exp_generic(x: f64, y: f64) -> f64 {
     let mut lo = 0.0;
     let hi = log_inline_generic(ix, &mut lo);
     let (ehi, elo) = mul_log_generic(y, hi, lo);
-    super::exp::exp_with_tail_generic(ehi, elo)
+    super::exp::exp_with_tail::<false>(ehi, elo, negative)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn pow_exp_fma(x: f64, y: f64) -> f64 {
+unsafe fn pow_exp_fma(x: f64, y: f64, negative: bool) -> f64 {
     let mut ix = f64_to_bits(x);
     if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
         // Normalize the subnormal on the bits (an FP multiply here can be
@@ -657,28 +657,22 @@ unsafe fn pow_exp_fma(x: f64, y: f64) -> f64 {
     let mut lo = 0.0;
     let hi = unsafe { log_inline_fma(ix, &mut lo) };
     let (ehi, elo) = unsafe { mul_log_fma(y, hi, lo) };
-    unsafe { super::exp::exp_with_tail_fma(ehi, elo) }
+    super::exp::exp_with_tail::<true>(ehi, elo, negative)
 }
 
+/// |x|^y (x > 0), negated if `negative`: the sign is applied inside exp so
+/// that the result rounds in the right direction.
 #[inline]
-fn pow_exp(x: f64, y: f64) -> f64 {
+fn pow_exp(x: f64, y: f64, negative: bool) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if super::fma_available() {
         // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { pow_exp_fma(x, y) };
+        return unsafe { pow_exp_fma(x, y, negative) };
     }
-    pow_exp_generic(x, y)
+    pow_exp_generic(x, y, negative)
 }
 
-#[inline]
-fn apply_sign(x: f64, neg: bool) -> f64 {
-    if neg {
-        f64_from_bits(x.to_bits() | SIGN_BIT)
-    } else {
-        x
-    }
-}
-
+/// x^y (C99 Annex F special cases).
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
     if y == 0.0 {
@@ -749,27 +743,30 @@ pub fn pow(x: f64, y: f64) -> f64 {
         if x > 0.0 {
             return if x > 1.0 { 1.0 + y } else { 1.0 - y };
         }
-        return f64::NAN;
+        return super::domain_nan(x);
     }
     if ay >= TWO_POW_63 {
-        // y is an even integer and |y * ln|x|| >= 2^63 * 2^-53 = 1024 for any
-        // |x| != 1 (|x| = 1 was handled above), so the result overflows or
+        // y is an even integer, so pow(-1, y) = 1; for any other x,
+        // |y * ln|x|| >= 2^63 * 2^-53 = 1024 and the result overflows or
         // underflows. Returning directly avoids y * log(x) overflowing, which
         // raised OVERFLOW even where the result underflows.
+        if x == -1.0 {
+            return 1.0;
+        }
         return if (x.abs() > 1.0) == (y > 0.0) {
-            f64::INFINITY
+            super::overflow(false)
         } else {
-            0.0
+            super::underflow(false)
         };
     }
 
     if x > 0.0 {
-        return pow_exp(x, y);
+        return pow_exp(x, y, false);
     }
 
     let (y_is_int, y_is_odd) = classify_integer(y);
     if !y_is_int {
-        return f64::NAN;
+        return super::domain_nan(x); // NaN, raising INVALID
     }
     let sign_neg = y_is_odd;
     let ax = -x;
@@ -783,15 +780,14 @@ pub fn pow(x: f64, y: f64) -> f64 {
         let field = (ax.to_bits() >> 52) as i64;
         let e = if field == 0 { -1075 } else { field - 1023 };
         if yi.abs() > POWI_EXP_CUTOFF || (e.abs() + 1) * yi.abs() > 900 {
-            let res = pow_exp(ax, y);
-            return apply_sign(res, sign_neg);
+            return pow_exp(ax, y, sign_neg);
         }
-        let res = powi(ax, yi);
-        return apply_sign(res, sign_neg);
+        // With x itself (not |x|) the sign is in every partial product, so
+        // the final rounding goes the right way in directed modes.
+        return powi(x, yi);
     }
 
-    let res = pow_exp(ax, y);
-    apply_sign(res, sign_neg)
+    pow_exp(ax, y, sign_neg)
 }
 
 #[cfg(test)]

@@ -12,17 +12,19 @@ This crate aims to implement **fast, correct** replacements for glibc `libm` rou
 ## Project Structure & Module Organization
 
 - `Cargo.toml` / `Cargo.lock`: Rust crate metadata (edition **2024**) and dependency lockfile.
-- `src/lib.rs`: Crate entry point and basic unit tests.
-- `src/maths.rs`: Low-level `f64` math routines (table-driven/bit-level code intended to be usable in `no_std` contexts).
-- `benches/`: Criterion benchmarks (e.g., `benches/math_bench.rs`).
-- `MATHS_GLIBC*.md`: Reference notes comparing algorithms/assembly with glibc’s `libm`.
+- `src/lib.rs`: Crate entry point (re-exports `src/math`) and the main test suite (references, MPFR, rounding modes, flags, glibc comparisons, proptests).
+- `src/math/`: The `f64` routines, one module per function family (table-driven/bit-level, `no_std`), with inline `#[cfg(test)]` modules.
+- `src/worst_cases.rs`: Hard-to-round inputs (CORE-MATH lists) used by the tests.
+- `tests/`: Integration tests (`mpfr_exp.rs`).
+- `benches/`: `vs_glibc.rs` (per-call throughput/latency against glibc), per-function Criterion benches (`bench_*.rs`), shared helpers in `benches/common/`.
+- `proptest-regressions/`: Saved proptest failure seeds (committed; replayed on every run).
 - `target/`: Build artifacts (ignored by Git).
 
 ## Build, Test, and Development Commands
 
 - `cargo build` / `cargo build --release`: Compile the crate (debug/release).
-- `cargo test`: Run unit tests (currently located in `src/lib.rs`).
-- `cargo bench`: Run Criterion benchmarks (Cargo auto-discovers `./benches/`).
+- `cargo test`: Run the tests (`src/lib.rs`, inline modules in `src/math/`, `tests/`); without `mpfr` the references are the system libm.
+- `cargo bench --bench vs_glibc`: Compare with glibc (see below); `cargo bench --bench bench_<fn>` for one function's Criterion bench.
 - `cargo fmt`: Auto-format Rust code with `rustfmt`.
 - `cargo clippy --all-targets --all-features`: Lint for correctness/performance issues.
 - `cargo doc --no-deps`: Generate local API docs.
@@ -40,13 +42,12 @@ CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glib
 
 ## Benchmarking & glibc Inspection Tools
 
-- Use **Criterion** to validate wins and catch regressions: compare `fastmaths::*` against `f64::{exp,ln,sin,cos}`.
+- Use `benches/vs_glibc.rs` to validate wins and catch regressions; the Criterion benches compare `fastmaths::*` with glibc loaded by dlopen (`FASTMATHS_GLIBC_LIBM` selects the libm), both called through black-boxed function pointers.
 - For building a reference glibc with AVX/FMA optimizations, use:
     - `./build_libm.sh` (builds libm from source with `-march=native`)
 - When debugging parity/perf vs glibc, inspect the system `libm.so.6` or the newly built one with:
     - `nm -D /path/to/libm.so.6 | rg ' (exp|log|sin|cos)$'` (symbol discovery)
   - `objdump -d -C /path/to/libm.so.6` (assembly inspection)
-- Keep investigation notes in `MATHS_GLIBC*.md`.
 
 ## Coding Style & Naming Conventions
 
@@ -59,17 +60,18 @@ CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glib
 - Prefer unit tests close to the code under test (inline `#[cfg(test)]` modules).
 - Name tests descriptively (e.g., `exp_matches_std_for_small_inputs`).
 - When adding numeric tests, include edge cases: `±0.0`, subnormals, `NaN`, `±∞`, and large-magnitude arguments.
-- **MPFR Validation:** Accuracy tests using the `mpfr` feature must be run in a loop of at least 50 iterations to ensure thorough validation across the input distribution.
+- Exact and correctly rounded functions are compared bit for bit; never weaken an existing assertion.
+- **MPFR Validation:** Accuracy tests using the `mpfr` feature must be run in a loop of at least 50 iterations locally to ensure thorough validation across the input distribution. CI's loop (2 iterations) is only a smoke run.
 
 ## MPFR Proptest Loop Verification
 
 - Use the loop runner to validate repeated MPFR proptest runs and fail fast on regressions:
-    - `scripts/run_mpfr_proptest_loop.sh` (parallel by default; override with `PARALLEL=...`, default 8)
-    - Optional: pass a run count (default 10), e.g. `scripts/run_mpfr_proptest_loop.sh 50`
+    - `scripts/run_mpfr_proptest_loop.sh 50` (run count, default 10; optional second argument: a test filter)
+    - Parallel by default (`PARALLEL=...`, default half the CPUs); `PROPTEST_CASES` (default 100000); `MODE=debug|release`; `FEATURES=soft-fma` adds features to `mpfr`
     - Logs are saved under `proptest-runs/` (override with `LOG_DIR=/path`)
 
 ## Commit & Pull Request Guidelines
 
-- This repository has no commits yet; use a consistent convention such as Conventional Commits (`feat: …`, `fix: …`, `docs: …`).
+- Use Conventional Commits (`feat: …`, `fix: …`, `perf: …`, `docs: …`).
 - PRs should include: a short problem statement, the approach, and how it was validated (commands + key outputs).
 - For behavior/perf changes in math code, include before/after accuracy notes or benchmark results (if available).

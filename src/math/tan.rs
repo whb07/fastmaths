@@ -1,10 +1,9 @@
 //! tan(x) implementation.
 //!
-//! Performs argument reduction to [-pi/4, pi/4] and evaluates an odd rational
-//! polynomial. Quadrant selection and reciprocal identities handle |x|>pi/4,
-//! with arguments beyond the direct small/table region reduced through the
-//! shared trig `rem_pio2` path. Constants and tables follow fdlibm/glibc
-//! conventions.
+//! glibc's (IBM) tan: an odd polynomial for small |x|, otherwise a table
+//! point near |x| (`UTAN_XFG`) with a correction term, cotangent identities
+//! in odd quadrants. Arguments beyond the direct range are reduced with the
+//! sin/cos reducer `reduce_for_sincos`.
 
 use super::SPLIT;
 #[cfg(not(all(
@@ -219,12 +218,9 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
 /// (the last UTAN_XFG entry) iff 256 |a| < 201.5.
 const TABLE_ARG_LIMIT: f64 = 201.5 / 256.0;
 
-/// Argument reduction for tan: the sin/cos reducers (branch-free 4-part
-/// Cody-Waite below ~1.05e8, `branred` above; fdlibm's `rem_pio2`, with its
-/// integer quotient and up to three refinement rounds, was slower). The
-/// table path needs |a| < TABLE_ARG_LIMIT, so fall back to `rem_pio2` if
-/// the fast reducer's result is outside that (only possible outside
-/// round-to-nearest). `k` is the high word of |x|.
+/// Argument reduction for tan: the sin/cos reducer. The table path needs
+/// |a| < TABLE_ARG_LIMIT, slightly above the reducer's pi/4 (+ rounding), so
+/// the `rem_pio2` fallback is a guard. `k` is the high word of |x|.
 #[inline(always)]
 fn reduce(x: f64, k: u32) -> (i32, f64, f64) {
     let (n, a, da) = reduce_for_sincos(x, k);
@@ -245,6 +241,7 @@ fn tan_generic(x: f64) -> f64 {
     tan_impl::<false>(x)
 }
 
+/// Tangent (x in radians).
 #[inline(always)]
 pub fn tan(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]

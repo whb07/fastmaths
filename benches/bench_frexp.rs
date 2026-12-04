@@ -1,7 +1,7 @@
 use criterion::{Criterion, black_box};
 
-mod bench_util;
-use bench_util::{configure_criterion, gen_range, glibc_frexp};
+mod common;
+use common::{configure_criterion, gen_range, glibc_frexp};
 
 fn bench_frexp(c: &mut Criterion) {
     let inputs = [
@@ -15,7 +15,7 @@ fn bench_frexp(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_e = 0i32;
             for &x in &inputs {
-                let (m, e) = fastmaths::frexp(black_box(x));
+                let (m, e) = black_box(fastmaths::frexp as fn(f64) -> (f64, i32))(black_box(x));
                 acc += m;
                 acc_e ^= e;
             }
@@ -27,7 +27,7 @@ fn bench_frexp(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_e = 0i32;
             for &x in &inputs {
-                let (m, e) = glibc_frexp(black_box(x));
+                let (m, e) = black_box(glibc_frexp as fn(f64) -> (f64, i32))(black_box(x));
                 acc += m;
                 acc_e ^= e;
             }
@@ -42,7 +42,7 @@ fn bench_frexp(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_e = 0i32;
             for &x in &common {
-                let (m, e) = fastmaths::frexp(black_box(x));
+                let (m, e) = black_box(fastmaths::frexp as fn(f64) -> (f64, i32))(black_box(x));
                 acc += m;
                 acc_e ^= e;
             }
@@ -54,7 +54,7 @@ fn bench_frexp(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_e = 0i32;
             for &x in &common {
-                let (m, e) = glibc_frexp(black_box(x));
+                let (m, e) = black_box(glibc_frexp as fn(f64) -> (f64, i32))(black_box(x));
                 acc += m;
                 acc_e ^= e;
             }

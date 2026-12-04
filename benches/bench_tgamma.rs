@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_tgamma};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_tgamma};
 
 fn bench_tgamma(c: &mut Criterion) {
     let inputs = [-10.5, -3.5, -1.5, -0.5, 0.5, 1.0, 1.5, 2.0, 3.0, 10.0];

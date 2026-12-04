@@ -43,6 +43,7 @@ fn kernel<const HW: bool>(ax: f64, ay: f64) -> f64 {
     h
 }
 
+/// sqrt(x^2 + y^2) without undue overflow or underflow.
 #[inline]
 pub fn hypot(x: f64, y: f64) -> f64 {
     dispatch_fma!(hypot_impl, hypot_fma, x, y)
@@ -59,9 +60,12 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
     let mut ax = x.abs();
     let mut ay = y.abs();
 
-    // C99 F.9.4.3: hypot(+-inf, y) is +inf even if y is NaN, so check
-    // infinity before NaN.
+    // C99 F.9.4.3: hypot(+-inf, y) is +inf even if y is a quiet NaN, so
+    // check infinity before NaN (a signaling NaN still gives NaN, INVALID).
     if ax.is_infinite() || ay.is_infinite() {
+        if super::is_snan(x) || super::is_snan(y) {
+            return x + y;
+        }
         return f64::INFINITY;
     }
     if ax.is_nan() || ay.is_nan() {

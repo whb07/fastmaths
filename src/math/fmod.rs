@@ -1,8 +1,8 @@
 //! fmod(x,y) implementation.
 //!
-//! Computes the remainder with truncation toward zero by aligning exponents and
-//! iterative subtraction using bit operations. Avoids libm division while
-//! preserving IEEE edge cases.
+//! Exact, in integer arithmetic: the significand of |x| shifted by the
+//! exponent gap, reduced modulo |y|'s (`%` and, on x86_64, 128/64-bit `div`
+//! for large gaps), or a float x / y when y is a power of two.
 
 use super::{f64_from_bits, floor_f64};
 
@@ -58,6 +58,7 @@ fn shl_mod(x: u64, s: u32, y: u64) -> u64 {
     }
 }
 
+/// Remainder of x / y with the quotient truncated toward zero (sign of x), exact.
 #[inline(always)]
 pub fn fmod(x: f64, y: f64) -> f64 {
     let sx = x.to_bits() & SIGN_MASK;

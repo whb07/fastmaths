@@ -5,6 +5,7 @@
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 
+/// (fractional part, integral part) of x, both with the sign of x.
 #[inline(always)]
 pub fn modf(x: f64) -> (f64, f64) {
     let ux = x.to_bits();

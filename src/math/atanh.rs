@@ -1,12 +1,12 @@
 //! atanh(x) implementation.
 //!
-//! Small |x| uses the core-math polynomial with double-double correction.
-//! For the remaining range, use log1p-difference or log-ratio to keep
-//! <= 1 ULP accuracy with good throughput.
+//! |x| < 0.25: CORE-MATH's polynomial with double-double correction.
+//! 0.25 <= |x| < 1: ln((1 + |x|) / (1 - |x|)) / 2, with the quotient and its
+//! logarithm in double-double.
 
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
-use super::{asdouble, copysign, fasttwosum, fma_t, two_sum};
+use super::{asdouble, copysign, fasttwosum, fma_t, mla, mul_err, residual, two_sum};
 use core::hint::black_box;
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
@@ -29,6 +29,11 @@ const SMALL_C: [f64; 9] = [
 const SMALL_T: f64 = f64::from_bits(0x3c75_5555_5555_5555); // 0x1.5555555555555p-56
 const SMALL_BASE: f64 = f64::from_bits(0x3fd5_5555_5555_5555); // 0x1.5555555555555p-2
 const EPS_X4: f64 = f64::from_bits(0x3cad_0000_0000_0000); // 0x1.dp-53
+// EPS_X4 plus the separately rounded x2 p of the no-FMA path: |p| < 0.2095, so
+// up to 0.419 * 2^-53 x^4 more (one ulp, in any rounding mode).
+const EPS_X4_SOFT: f64 = f64::from_bits(0x3cb2_0000_0000_0000); // 0x1.2p-52
+// x 2^-55 is normal (so exact) from here on.
+const TINY_EXACT_BITS: u64 = 0x03d0_0000_0000_0000; // 0x1p-962
 const EPS_TINY: f64 = f64::from_bits(0x3980_0000_0000_0000); // 0x1p-103
 
 #[inline(always)]
@@ -36,7 +41,7 @@ fn muldd_acc<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) ->
     let ahlh = ch * xl;
     let alhh = cl * xh;
     let ahhh = ch * xh;
-    let mut ahhl = fma_t::<HW>(ch, xh, -ahhh);
+    let mut ahhl = mul_err::<HW>(ch, xh, ahhh);
     ahhl += alhh + ahlh;
     let chh = ahhh + ahhl;
     *l = (ahhh - chh) + ahhl;
@@ -48,7 +53,7 @@ fn muldd_acc2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -
     let ahlh = ch * xl;
     let alhh = cl * xh;
     let ahhh = ch * xh;
-    let mut ahhl = fma_t::<HW>(ch, xh, -ahhh);
+    let mut ahhl = mul_err::<HW>(ch, xh, ahhh);
     ahhl += alhh + ahlh;
     fasttwosum(ahhh, ahhl, l)
 }
@@ -56,7 +61,7 @@ fn muldd_acc2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -
 #[inline(always)]
 fn mulddd3<const HW: bool>(xh: f64, xl: f64, ch: f64, l: &mut f64) -> f64 {
     let hh = xh * ch;
-    *l = fma_t::<HW>(ch, xh, -hh) + xl * ch;
+    *l = mul_err::<HW>(ch, xh, hh) + xl * ch;
     hh
 }
 
@@ -81,7 +86,7 @@ fn polydd3<const HW: bool>(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f
 #[inline(always)]
 fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
     let x2 = x * x;
-    let x2l = fma_t::<HW>(x, x, -x2);
+    let x2l = mul_err::<HW>(x, x, x2);
     let y2 = x2 * (CL[0] + x2 * (CL[1] + x2 * (CL[2] + x2 * (CL[3] + x2 * (CL[4])))));
     let mut y2v = y2;
     let mut y1 = polydd3::<HW>(x2, x2l, CH.len(), CH, &mut y2v);
@@ -118,6 +123,7 @@ fn atanh_special(x: f64, aix: u64) -> f64 {
     0.0 / (x + -x)
 }
 
+/// Inverse hyperbolic tangent; +-inf at +-1, NaN for |x| > 1.
 #[inline]
 pub fn atanh(x: f64) -> f64 {
     dispatch_fma!(atanh_impl, atanh_fma, x)
@@ -142,27 +148,34 @@ fn atanh_impl<const HW: bool>(x: f64) -> f64 {
 
     if aix < SMALL_BITS {
         if aix < TINY_BITS {
+            // x + x 2^-55, rounded once (x in round-to-nearest, else the
+            // neighbour in the direction of the rounding). x 2^-55 is exact
+            // when normal, so then the separate multiply rounds identically.
+            if HW || aix >= TINY_EXACT_BITS {
+                return mla::<HW>(x, f64::from_bits(0x3c80_0000_0000_0000), x);
+            }
             return fma_t::<HW>(x, f64::from_bits(0x3c80_0000_0000_0000), x);
         }
         let x2 = x * x;
-        let dx2 = fma_t::<HW>(x, x, -x2);
+        let dx2 = mul_err::<HW>(x, x, x2);
         let x4 = x2 * x2;
         let x3 = x2 * x;
         let x8 = x4 * x4;
-        let dx3 = fma_t::<HW>(x2, x, -x3) + dx2 * x;
+        let dx3 = mul_err::<HW>(x2, x, x3) + dx2 * x;
         let p = (SMALL_C[0] + x2 * SMALL_C[1])
             + x4 * (SMALL_C[2] + x2 * SMALL_C[3])
             + x8 * ((SMALL_C[4] + x2 * SMALL_C[5])
                 + x4 * (SMALL_C[6] + x2 * SMALL_C[7])
                 + x8 * SMALL_C[8]);
-        let t = fma_t::<HW>(x2, p, SMALL_T);
+        // Without FMA x2 p is rounded on its own; EPS_X4_SOFT covers that.
+        let t = mla::<HW>(x2, p, SMALL_T);
         let mut pl = 0.0;
         let mut ph = fasttwosum(SMALL_BASE, t, &mut pl);
         ph = muldd_acc::<HW>(ph, pl, x3, dx3, &mut pl);
         let mut tl = 0.0;
         ph = fasttwosum(x, ph, &mut tl);
         pl += tl;
-        let eps = x * (x4 * EPS_X4 + EPS_TINY);
+        let eps = x * (x4 * if HW { EPS_X4 } else { EPS_X4_SOFT } + EPS_TINY);
         let lb = ph + (pl - eps);
         let ub = ph + (pl + eps);
         if lb == ub {
@@ -173,12 +186,12 @@ fn atanh_impl<const HW: bool>(x: f64) -> f64 {
 
     // 0.25 <= |x| < 1: atanh = ln((1 + |x|) / (1 - |x|)) / 2, with the
     // numerator, denominator and quotient as double-doubles and the log taken
-    // of the double-double quotient (the previous log1p difference / single
-    // log forms reached 1.3 ULP).
+    // of the double-double quotient (a log1p difference or a single-double
+    // log reaches 1.3 ULP).
     let (nh, nl) = two_sum(1.0, ax);
     let (dh, dl) = two_sum(1.0, -ax);
     let qh = nh / dh;
-    let ql = (fma_t::<HW>(-qh, dh, nh) + nl - qh * dl) / dh;
+    let ql = (residual::<HW>(qh, dh, nh) + nl - qh * dl) / dh;
     let (lh, ll) = ln_of_dd::<HW>(qh, ql);
     copysign(0.5 * (lh + ll), x)
 }

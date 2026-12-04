@@ -1,11 +1,13 @@
-//! lgamma/tgamma implementation (core-math port).
+//! lgamma and tgamma, ported from CORE-MATH, in double-double arithmetic.
 //!
-//! Implements lgamma via table-driven log/sinpi reductions, reflection formula,
-//! and asymptotic expansions. Uses double-double arithmetic (ddcoremath) to keep
-//! error below 1 ULP in difficult regions. Constants and tables are sourced from
-//! glibc/core-math (see glibc/ directory).
+//! lgamma: table-driven log and sinpi reductions, the reflection formula and
+//! asymptotic expansions. tgamma: a fast path (exact factorials, a
+//! polynomial around [2, 4] with recurrences, exp of the asymptotic lgamma
+//! for larger |x|, reflection for x < -3) whose error bound decides whether
+//! a slower, more accurate path (also covering half- and quarter-integers)
+//! is needed.
 
-use super::{asdouble, exp, expm1, fasttwosum, fma_t, roundeven_finite};
+use super::{asdouble, exp, expm1, fasttwosum, fma_t, mla, mul_err, residual, roundeven_finite};
 use super::{copysign, floor, rint};
 
 // === ddcoremath helpers (ported) ===
@@ -39,17 +41,47 @@ fn sumdd(xh: f64, xl: f64, yh: f64, yl: f64, e: &mut f64) -> f64 {
     sh
 }
 
+const TWO_POW_995: f64 = f64::from_bits(0x7e20_0000_0000_0000);
+const TWO_POW_128: f64 = f64::from_bits(0x47f0_0000_0000_0000);
+const TWO_POW_M128: f64 = f64::from_bits(0x37f0_0000_0000_0000);
+
+/// The exact error a * b - p of p = RN(a * b) (`mul_err`), also for an
+/// operand above 2^995 (lgamma's x up to 2^1014, factorials and Gamma(1 - x)
+/// up to 2^1023), where Dekker's split would overflow: the larger operand is
+/// then scaled by 2^-128 first, and p and the error with it (all exact, the
+/// product being huge). Callers keep the products far from underflow (the
+/// one place with a possibly subnormal operand, exp_dd_parts' overflow and
+/// underflow branch, stays fused).
+#[inline(always)]
+fn mul_err_g<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
+    if !HW && a.abs().max(b.abs()) > TWO_POW_995 {
+        return mul_err_huge(a, b, p);
+    }
+    mul_err::<HW>(a, b, p)
+}
+
+#[cold]
+#[inline(never)]
+fn mul_err_huge(a: f64, b: f64, p: f64) -> f64 {
+    let (a, b) = if a.abs() > b.abs() {
+        (a * TWO_POW_M128, b)
+    } else {
+        (a, b * TWO_POW_M128)
+    };
+    mul_err::<false>(a, b, p * TWO_POW_M128) * TWO_POW_128
+}
+
 #[inline(always)]
 fn muldd2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * xh;
-    *l = (ch * xl + cl * xh) + fma_t::<HW>(ch, xh, -ahhh);
+    *l = (ch * xl + cl * xh) + mul_err_g::<HW>(ch, xh, ahhh);
     ahhh
 }
 
 #[inline(always)]
 fn mulddd2<const HW: bool>(x: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
     let ahhh = ch * x;
-    *l = cl * x + fma_t::<HW>(ch, x, -ahhh);
+    *l = cl * x + mul_err_g::<HW>(ch, x, ahhh);
     ahhh
 }
 
@@ -93,7 +125,7 @@ fn polyddd<const HW: bool>(x: f64, n: usize, c: &[[f64; 2]], l: &mut f64) -> f64
 #[inline(always)]
 fn polydd5_pairs<const HW: bool>(z: f64, c: &[[f64; 2]], l: &mut f64) -> f64 {
     let z2h = z * z;
-    let z2l = fma_t::<HW>(z, z, -z2h);
+    let z2l = mul_err::<HW>(z, z, z2h);
     let mut t = 0.0;
     let p1 = mulddd2::<HW>(z, c[1][0], c[1][1], &mut t);
     let mut e0l = 0.0;
@@ -4438,9 +4470,15 @@ fn as_logd<const HW: bool>(x: f64, l: &mut f64) -> f64 {
     let r = LOG_R1[i1] * LOG_R2[i2];
     let tf = asdouble(t);
     let o = r * tf;
-    let dxl = fma_t::<HW>(r, tf, -o);
+    let dxl = mul_err::<HW>(r, tf, o);
     let dxh = o - 1.0;
-    let dx = fma_t::<HW>(r, tf, -1.0);
+    // r tf - 1 rounded once: o - 1 is exact (o is near 1), so without FMA
+    // dxh + dxl is the same single rounding of the same exact value.
+    let dx = if HW {
+        fma_t::<HW>(r, tf, -1.0)
+    } else {
+        dxh + dxl
+    };
     let dx2 = dx * dx;
     let f = dx2 * ((LOG_C[0] + dx * LOG_C[1]) + dx2 * (LOG_C[2] + dx * LOG_C[3]));
     let lt = (LOG_L1[i1][1] + LOG_L2[i2][1]) + ed * f64::from_bits(0x3fe62e42fef80000);
@@ -4476,7 +4514,7 @@ fn as_logd_accurate<const HW: bool>(x: f64, l: &mut f64, l2: &mut f64) -> f64 {
     let r = LOG_R1[i1] * LOG_R2[i2];
     let tf = asdouble(t);
     let o = r * tf;
-    let dxl = fma_t::<HW>(r, tf, -o);
+    let dxl = mul_err::<HW>(r, tf, o);
     let mut dxh = o - 1.0;
 
     let mut dxl2 = 0.0;
@@ -4515,7 +4553,7 @@ fn as_sinpipid<const HW: bool>(mut x: f64, l: &mut f64) -> f64 {
     if kx < 2 {
         let z = 0.5 - ax;
         let z2 = z * z;
-        let z2l = fma_t::<HW>(z, z, -z2);
+        let z2l = mul_err::<HW>(z, z, z2);
         let mut fl = z2 * (SINPID_CL_NEAR[0] + z2 * (SINPID_CL_NEAR[1] + z2 * SINPID_CL_NEAR[2]));
         let mut e = 0.0;
         let mut fh = fasttwosum(SINPID_C_NEAR[0], fl, &mut fl);
@@ -4574,7 +4612,7 @@ fn as_sinpipid_accurate<const HW: bool>(mut x: f64, l: &mut f64) -> f64 {
     let mut cl = STPI[ky as usize][0];
 
     let d2h = d * d;
-    let d2l = fma_t::<HW>(d, d, -d2h);
+    let d2l = mul_err::<HW>(d, d, d2h);
     let mut pl = 0.0;
     let mut ph = polydd2::<HW>(d2h, d2l, SINPID_ACC_C.len(), &SINPID_ACC_C, &mut pl);
     let mut ql = 0.0;
@@ -4684,7 +4722,7 @@ const LGAMMA_ASYM_C_SMALL: [[f64; 2]; 13] = [
 fn as_lgamma_asym<const HW: bool>(xh: f64, xl: &mut f64) -> f64 {
     let zh = 1.0 / xh;
     let dz = *xl * zh;
-    let zl = (fma_t::<HW>(zh, -xh, 1.0) - dz) * zh;
+    let zl = (residual::<HW>(zh, xh, 1.0) - dz) * zh;
     let mut ll = 0.0;
     let mut lh = as_logd::<HW>(xh, &mut ll);
     ll += dz;
@@ -4733,10 +4771,10 @@ fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -
         // 0x1p120
         let zh = 1.0 / xh;
         let dz = *xl * zh;
-        let zl = (fma_t::<HW>(zh, -xh, 1.0) - dz) * zh;
+        let zl = (residual::<HW>(zh, xh, 1.0) - dz) * zh;
         if *xl != 0.0 {
             let mut dl2 = 0.0;
-            let dl1 = mulddd2::<HW>(*xl, zh, fma_t::<HW>(zh, -xh, 1.0) * zh, &mut dl2);
+            let dl1 = mulddd2::<HW>(*xl, zh, residual::<HW>(zh, xh, 1.0) * zh, &mut dl2);
             dl2 -= dl1 * dl1 * 0.5;
             l1 = sumdd(l1, l2, dl1, dl2, &mut l2);
         }
@@ -4749,9 +4787,9 @@ fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -
         l0 -= 1.0;
 
         l0x = l0 * wh;
-        let l0xl = fma_t::<HW>(l0, wh, -l0x);
+        let l0xl = mul_err::<HW>(l0, wh, l0x);
         l1x = l1 * wh;
-        let l1xl = fma_t::<HW>(l1, wh, -l1x);
+        let l1xl = mul_err::<HW>(l1, wh, l1x);
         l2x = l2 * wh;
 
         l1x = sumdd(l1x, l2x, l0xl, l1xl, &mut l2x);
@@ -4818,10 +4856,11 @@ fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -
     } else {
         let wl = *xl - 0.5;
         l0 -= 1.0;
+        // xh >= 2^120 (up to 2^1014).
         l0x = l0 * xh;
-        let l0xl = fma_t::<HW>(l0, xh, -l0x);
+        let l0xl = mul_err_g::<HW>(l0, xh, l0x);
         l1x = l1 * xh;
-        let l1xl = fma_t::<HW>(l1, xh, -l1x);
+        let l1xl = mul_err_g::<HW>(l1, xh, l1x);
         l2x = l2 * xh;
         l1x = sumdd(l1x, l2x, l0xl, l1xl, &mut l2x);
         l1x = sumdd(l1x, l2x, l0 * wl, l1 * wl, &mut l2x);
@@ -4832,23 +4871,37 @@ fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -
     l0x
 }
 
+/// eh em1 + el, the low part of (eh + el)(1 + em1) for |em1| < ~2^-16 and
+/// eh >= 2^-940. Without FMA eh em1 is rounded separately (at most ~2^-69
+/// relative to eh, against exp_dd's ~2^-62) and dropped for |em1| < 2^-80
+/// (below 2^-80 relative), where it could underflow and raise a spurious
+/// UNDERFLOW.
+#[inline(always)]
+fn exp_l_corr<const HW: bool>(eh: f64, em1: f64, el: f64) -> f64 {
+    if !HW && em1.abs() < f64::from_bits(0x3af0_0000_0000_0000) {
+        return el;
+    }
+    mla::<HW>(eh, em1, el)
+}
+
 #[inline(always)]
 fn exp_dd_parts<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
-    if (-650.0..=709.78).contains(&h) {
+    if (-650.0..=709.79).contains(&h) {
         // e^h as a double-double (relative error ~2^-60) times e^l. A rounded
         // exp(h) here would leave its 0.5 ULP error uncompensated (tgamma
         // reached 1.4 ULP). l is not necessarily tiny (lgamma's split can
         // leave |l| ~ 1e-5), so e^l - 1 needs a real expm1. e^h is formed as
         // 2 * (e^h / 2), which is exact and keeps exp_dd's scale finite up to
-        // the overflow threshold; h >= -650 keeps its low part normal (no
-        // spurious UNDERFLOW). Smaller results go through
+        // the overflow threshold and slightly past it (h up to 709.79, for
+        // results just below DBL_MAX once e^l < 1 is applied; doubling last
+        // overflows only when the result does). h >= -650 keeps the low part
+        // normal (no spurious UNDERFLOW). Smaller results go through
         // exp_dd_sum_tiny_safe.
         let (eh, el) = super::exp::exp_dd_scaled::<HW>(h, -1);
-        let (eh, el) = (2.0 * eh, 2.0 * el);
         let em1 = expm1(l);
         let mut lo = 0.0;
-        let hi = fasttwosum(eh, fma_t::<HW>(eh, em1, el), &mut lo);
-        return (hi, lo);
+        let hi = fasttwosum(eh, exp_l_corr::<HW>(eh, em1, el), &mut lo);
+        return (2.0 * hi, 2.0 * lo);
     }
     // Overflow (or NaN): no double-double needed.
     let eh = exp(h);
@@ -4858,8 +4911,10 @@ fn exp_dd_parts<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
     let em1 = expm1(l);
     let ch = 1.0 + em1;
     let cl = em1 - (ch - 1.0);
-    let mut pl = 0.0;
-    let ph = muldd2::<HW>(eh, 0.0, ch, cl, &mut pl);
+    // eh may be subnormal (or huge), outside Dekker's range: muldd2 with
+    // the exact error kept fused.
+    let ph = ch * eh;
+    let pl = (ch * 0.0 + cl * eh) + fma_t::<HW>(ch, eh, -ph);
     (ph, pl)
 }
 
@@ -4875,7 +4930,7 @@ fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64) -> f64 {
         // (all parts normal) and scale back with a single rounding.
         let (eh, el) = super::exp::exp_dd_scaled::<HW>(h, 200);
         let mut sl = 0.0;
-        let sh = fasttwosum(eh, fma_t::<HW>(eh, expm1(l), el), &mut sl);
+        let sh = fasttwosum(eh, exp_l_corr::<HW>(eh, expm1(l), el), &mut sl);
         if sh >= TWO_POW_M822 {
             // Normal result: scaling back is exact.
             return sh * TWO_POW_M200;
@@ -5152,7 +5207,13 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
             return Some(fh);
         }
         // 1 - fh * x is exact, so fl recovers 1/x - fh to working precision.
-        let fl = fma_t::<HW>(fh, -x, 1.0) * fh;
+        // Without FMA, on fh 2^-128 and x 2^128 (exact; same product), as fh
+        // can exceed Dekker's 2^995.
+        let fl = if HW {
+            fma_t::<HW>(fh, -x, 1.0) * fh
+        } else {
+            residual::<HW>(fh * TWO_POW_M128, x * TWO_POW_128, 1.0) * fh
+        };
         return Some(fh + (fl - EULER_GAMMA));
     }
     if ax < 0.25 {
@@ -5169,9 +5230,11 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         let mut cl = x * c0;
         let ch = polyddd::<HW>(x, TGAMMA_SMALL_CC.len(), &TGAMMA_SMALL_CC, &mut cl);
         let mut fh = 1.0 / x;
-        let dh = fma_t::<HW>(fh, -x, 1.0);
+        let dh = residual::<HW>(fh, x, 1.0);
         let mut fl = dh * fh;
-        let mut fll = fma_t::<HW>(fl, -x, dh) * fh;
+        // dh - fl x: dh - RN(fl x) is exact (Sterbenz), so `residual` rounds
+        // the exact value once, as the fused form does.
+        let mut fll = residual::<HW>(fl, x, dh) * fh;
         fl = sumdd(fl, fll, ch, cl, &mut fll);
         fl = twosum(fl, fll, &mut fll);
         fh = fasttwosum(fh, fl, &mut fl);
@@ -5190,17 +5253,12 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
     }
 
     if x >= f64::from_bits(0x406573fae561f648) {
-        return Some(f64::INFINITY);
+        return Some(super::overflow(false));
     }
 
     let fx = floor(x);
     if fx == x {
-        if x == 0.0 {
-            return Some(f64::INFINITY);
-        }
-        if x < 0.0 {
-            return Some(f64::NAN);
-        }
+        // A positive integer (tgamma_impl has handled zeros and poles).
         let n = x as i64;
         if n <= 20 {
             let mut acc: u128 = 1;
@@ -5219,10 +5277,6 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
             x0 += 1.0;
         }
         return Some(hi + lo);
-    }
-
-    if x <= -184.0 {
-        return None;
     }
 
     if x < -3.0 {
@@ -5246,7 +5300,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
             // for normal results; let the slow path handle these.
             return None;
         }
-        let rl = (fma_t::<HW>(rh, -ph, 1.0) - pl * rh) * rh;
+        let rl = (residual::<HW>(rh, ph, 1.0) - pl * rh) * rh;
         let eps =
             rh * (f64::from_bits(0x3bbeb2049057bc61) - x * f64::from_bits(0x3b661019f74442b7));
         let ub = rh + (rl + eps);
@@ -5300,7 +5354,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         }
     }
     let rh = 1.0 / wh;
-    let rl = (fma_t::<HW>(rh, -wh, 1.0) - wl * rh) * rh;
+    let rl = (residual::<HW>(rh, wh, 1.0) - wl * rh) * rh;
     fh = muldd2::<HW>(rh, rl, fh, fl, &mut fl);
     let eps = fh * TGAMMA_EPS;
     let ub = fh + (fl + eps);
@@ -5323,21 +5377,9 @@ fn sinpi_parts<const HW: bool>(x: f64, sl: &mut f64) -> f64 {
     sh
 }
 
-#[inline(always)]
-fn tgamma_half(x: f64) -> f64 {
-    let n = rint(x - 0.5) as i32;
-    let mut y = f64::from_bits(0x3ffc5bf891b4ef6a); // sqrt(pi)
-    if n >= 0 {
-        for i in 0..n {
-            y *= i as f64 + 0.5;
-        }
-    } else {
-        for k in 1..=(-n) {
-            y /= 0.5 - k as f64;
-        }
-    }
-    y
-}
+/// sqrt(pi) = Gamma(1/2) as a double-double.
+const SQRT_PI_HI: f64 = f64::from_bits(0x3ffc5bf891b4ef6b);
+const SQRT_PI_LO: f64 = f64::from_bits(0xbc9618f13eb7ca89);
 
 #[inline(always)]
 fn tgamma_quarter<const HW: bool>(x: f64, frac: f64) -> f64 {
@@ -5345,16 +5387,21 @@ fn tgamma_quarter<const HW: bool>(x: f64, frac: f64) -> f64 {
     hi + lo
 }
 
+/// Gamma(x) for x = n + frac, frac in {1/4, 1/2, 3/4}, as a double-double:
+/// Gamma(frac) times (or divided by) the factors frac + i in double-double.
 #[inline(always)]
 fn tgamma_quarter_dd<const HW: bool>(x: f64, frac: f64) -> (f64, f64) {
-    let base = if frac == 0.25 { 0.25 } else { 0.75 };
-    let (mut hi, mut lo) = if frac == 0.25 {
+    let (base, mut hi, mut lo) = if frac == 0.25 {
         (
+            0.25,
             f64::from_bits(0x400d013fc47eeeea), // gamma(1/4)
             f64::from_bits(0x3c9e6ce29429451b),
         )
+    } else if frac == 0.5 {
+        (0.5, SQRT_PI_HI, SQRT_PI_LO)
     } else {
         (
+            0.75,
             f64::from_bits(0x3ff39b4e8b50f62c), // gamma(3/4)
             f64::from_bits(0x3c43d7a9256698c6),
         )
@@ -5370,7 +5417,12 @@ fn tgamma_quarter_dd<const HW: bool>(x: f64, frac: f64) -> (f64, f64) {
         for k in 1..=(-n) {
             let d = base - k as f64;
             let inv = 1.0 / d;
-            let inv_err = fma_t::<HW>(inv, d, -1.0) * inv;
+            // 1/d - inv = (1 - inv d) / d, with 1 - inv d exact.
+            let inv_err = if HW {
+                -fma_t::<HW>(inv, d, -1.0) * inv
+            } else {
+                residual::<HW>(inv, d, 1.0) * inv
+            };
             let mut l = 0.0;
             hi = muldd2::<HW>(hi, lo, inv, inv_err, &mut l);
             lo = l;
@@ -5817,7 +5869,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
         if (t >> 63) != 0 {
             return f64::INFINITY;
         }
-        return f64::from_bits(0x7fe0000000000000) * f64::from_bits(0x7fe0000000000000);
+        return super::overflow(false);
     }
 
     let fx = floor(x);
@@ -5916,7 +5968,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
             if ax < f64::from_bits(0x47b0000000000000) {
                 // 0x1p100
                 let zh = 1.0 / ax;
-                let zl = fma_t::<HW>(zh, -ax, 1.0) * zh;
+                let zl = residual::<HW>(zh, ax, 1.0) * zh;
                 let z2h = zh * zh;
                 let z4h = z2h * z2h;
                 let q0 = LGAMMA_ASYM_Q[0] + z2h * LGAMMA_ASYM_Q[1];
@@ -5985,6 +6037,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
     }
     ub
 }
+/// ln|Gamma(x)|.
 #[inline]
 pub fn lgamma(x: f64) -> f64 {
     dispatch_fma!(lgamma_impl, lgamma_fma, x)
@@ -6004,30 +6057,12 @@ fn lgamma_impl<const HW: bool>(x: f64) -> f64 {
 
 #[inline(always)]
 fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
-    if x.is_nan() {
-        return x + x;
-    }
-    if x == 0.0 {
-        return if x.is_sign_negative() {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    if x.is_infinite() {
-        return if x.is_sign_positive() {
-            f64::INFINITY
-        } else {
-            f64::NAN
-        };
-    }
-    if x <= 0.0 && x == floor(x) {
-        return f64::NAN;
-    }
+    // tgamma_impl has handled NaN, inf, zeros, poles and x <= -184.
+    debug_assert!(x.is_finite() && (x > 0.0 || x != floor(x)));
     let ax = x.abs();
     let frac = x - floor(x);
     if ax < 64.0 && frac == 0.5 {
-        return tgamma_half(x);
+        return tgamma_quarter::<HW>(x, 0.5);
     }
     if x > 0.0 && ax < 64.0 && (frac == 0.25 || frac == 0.75) {
         return tgamma_quarter::<HW>(x, frac);
@@ -6054,6 +6089,8 @@ fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
             ph *= scale;
             pl *= scale;
             let mut r = 1.0 / ph;
+            // Kept fused: unscaled ph can exceed Dekker's 2^995 here (and
+            // only exact negative quarter-integers come here).
             let mut e = fma_t::<HW>(ph, r, -1.0) + pl * r;
             r -= r * e;
             e = fma_t::<HW>(ph, r, -1.0) + pl * r;
@@ -6070,6 +6107,7 @@ fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
     tgamma_pos::<HW>(x)
 }
 
+/// The gamma function.
 #[inline]
 pub fn tgamma(x: f64) -> f64 {
     dispatch_fma!(tgamma_impl, tgamma_fma, x)
@@ -6087,7 +6125,7 @@ fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
         return x + x;
     }
     if x == 0.5 {
-        return f64::from_bits(0x3ffc5bf891b4ef6a);
+        return SQRT_PI_HI + SQRT_PI_LO; // rounded in the current mode
     }
     if x == 0.0 {
         return if x.is_sign_negative() {
@@ -6114,7 +6152,7 @@ fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
         // Gamma(x) is negative on (k, k + 1) for odd k = floor(x).
         let k = floor(x);
         let k_is_odd = (k * 0.5) != floor(k * 0.5);
-        return if k_is_odd { -0.0 } else { 0.0 };
+        return super::underflow(k_is_odd);
     }
     if let Some(v) = tgamma_fast::<HW>(x) {
         return v;
@@ -6133,7 +6171,7 @@ fn tgamma_pos_dd<const HW: bool>(x: f64) -> (f64, f64) {
     if x < 64.0 {
         let frac = x - floor(x);
         if frac == 0.5 {
-            return (tgamma_half(x), 0.0);
+            return tgamma_quarter_dd::<HW>(x, 0.5);
         }
         if frac == 0.25 || frac == 0.75 {
             return tgamma_quarter_dd::<HW>(x, frac);

@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs2, configure_criterion, gen_pairs, glibc_copysign};
+mod common;
+use common::{bench_inputs2, configure_criterion, gen_pairs, glibc_copysign};
 
 fn bench_copysign(c: &mut Criterion) {
     let inputs = [

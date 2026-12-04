@@ -1,8 +1,10 @@
-//! Natural logarithm ln(x) implementation.
+//! ln, log2 and log10, and the double-double logarithms other functions use
+//! (`ln_dd`, `ln_of_dd`, `ln_sum_with_sqrt_corr`).
 //!
-//! Decomposes x = 2^k * m, uses table-driven reciprocal/log segments for m
-//! (7-bit index, 128 entries) and a minimax polynomial in the reduced variable. FMA is used
-//! where available for error-compensated evaluation; constants from glibc/core-math.
+//! x = 2^k z, z near a table point c (128 entries), r = z/c - 1:
+//! ln x = k ln2 + ln c + log1p(r) with a polynomial for log1p, in
+//! double-double; near 1 a direct polynomial in x - 1. log2 and log10 use the
+//! same reduction with their own tables (`log2_or_log10`).
 
 use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fasttwosum};
 
@@ -1618,9 +1620,12 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
     let mut ix = f64_to_bits(x);
     let top = (ix >> 48) as u32;
     if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
+        if ix == f64_to_bits(1.0) {
+            return 0.0; // +0 in every rounding mode
+        }
         let (h, l) = ln_dd::<HW>(x);
         let p = h * mh;
-        let e = super::fma_t::<HW>(h, mh, -p) + (h * ml + l * mh);
+        let e = super::mul_err::<HW>(h, mh, p) + (h * ml + l * mh);
         return p + e;
     }
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
@@ -1634,6 +1639,9 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
     let tmp = ix.wrapping_sub(OFF);
     let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
+    if !TEN && ix << 12 == 0 {
+        return k as f64; // log2(2^k), exact (and without INEXACT)
+    }
     let iz = ix.wrapping_sub(tmp & (0xfff_u64 << 52));
     let invc = f64_from_bits(LOG_INVC_U64[i]);
     let z = f64_from_bits(iz);
@@ -1661,7 +1669,7 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
     // r / ln(b) as a double-double; outside the near-1 window |r / ln(b)|
     // <= 2^-7.4 is below |t| (at least ~0.03), so the fast two-sum is exact.
     let hi = r * mh;
-    let lo = super::fma_t::<HW>(r, mh, -hi) + r * ml;
+    let lo = super::mul_err::<HW>(r, mh, hi) + r * ml;
     let mut e = 0.0;
     let sh = fasttwosum(th, hi, &mut e);
     let poly = eval_poly::<HW>(r, r * r);
@@ -1771,10 +1779,11 @@ pub(crate) fn ln_sum_with_sqrt_corr<const HW: bool>(
 ) -> (f64, f64) {
     let (lh, ll) = ln_dd::<HW>(ah);
     let two_s = 2.0 * s;
-    let c = super::fma_t::<HW>(two_s, ae, err) / (two_s * ah);
+    let c = super::mla::<HW>(two_s, ae, err) / (two_s * ah);
     (lh, ll + c)
 }
 
+/// Natural logarithm (C `log`).
 #[inline]
 pub fn ln(x: f64) -> f64 {
     dispatch_fma!(ln_impl, ln_fma, x)
@@ -1840,19 +1849,27 @@ fn log_special(ix: u64) -> (u64, Option<f64>) {
 mod tests {
     use super::*;
 
+    /// Distance in representable steps between two finite doubles.
+    fn steps(a: f64, b: f64) -> u64 {
+        let key = |v: f64| {
+            let u = v.to_bits() as i64;
+            if u < 0 { i64::MIN - u } else { u }
+        };
+        key(a).abs_diff(key(b))
+    }
+
+    // The references are the platform libm (glibc's ln is within 0.52 ULP),
+    // so a correctly rounded-ish result is at most one step away.
     #[test]
     fn test_ln_near_one() {
         let values = [
             0.9375, // LO boundary
             0.94, 0.99, 1.0, 1.01, 1.06, 1.0625, // Near HI boundary
         ];
-
         for &x in &values {
-            let actual = ln(x);
-            let expected = x.ln();
-            let diff = (actual - expected).abs();
+            let (actual, expected) = (ln(x), x.ln());
             assert!(
-                diff < 1e-15,
+                steps(actual, expected) <= 1,
                 "ln({x}) failed: got {actual}, expected {expected}"
             );
         }
@@ -1860,21 +1877,12 @@ mod tests {
 
     #[test]
     fn test_ln_table_boundaries() {
-        // Test values that cross table indices
-        for i in 0..127 {
-            let tmp = (i as u64) << (52 - LOG_TABLE_BITS);
-            let ix = tmp + OFF;
-            let x = f64_from_bits(ix);
-            let actual = ln(x);
-            let expected = x.ln();
-            let diff = (actual - expected).abs();
-            assert!(diff < 1e-15, "ln({x}) at index {i} failed");
-
-            // Just above boundary
-            let x_plus = f64_from_bits(ix + 1);
-            let actual_plus = ln(x_plus);
-            let expected_plus = x_plus.ln();
-            assert!((actual_plus - expected_plus).abs() < 1e-15);
+        // Each table index's lower boundary, and the double just above it.
+        for i in 0..N {
+            let ix = (i << (52 - LOG_TABLE_BITS)) + OFF;
+            for x in [f64_from_bits(ix), f64_from_bits(ix + 1)] {
+                assert!(steps(ln(x), x.ln()) <= 1, "ln({x}) at index {i} failed");
+            }
         }
     }
 }

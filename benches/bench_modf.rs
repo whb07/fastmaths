@@ -1,7 +1,7 @@
 use criterion::{BenchmarkGroup, Criterion, black_box};
 
-mod bench_util;
-use bench_util::{configure_criterion, gen_range, glibc_modf};
+mod common;
+use common::{configure_criterion, gen_range, glibc_modf};
 
 fn bench_modf_group(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
@@ -11,7 +11,7 @@ fn bench_modf_group(
         b.iter(|| {
             let mut acc = 0.0;
             for &x in inputs {
-                let (frac, int) = fastmaths::modf(black_box(x));
+                let (frac, int) = black_box(fastmaths::modf as fn(f64) -> (f64, f64))(black_box(x));
                 acc += frac + int;
             }
             black_box(acc)
@@ -21,7 +21,7 @@ fn bench_modf_group(
         b.iter(|| {
             let mut acc = 0.0;
             for &x in inputs {
-                let (frac, int) = glibc_modf(black_box(x));
+                let (frac, int) = black_box(glibc_modf as fn(f64) -> (f64, f64))(black_box(x));
                 acc += frac + int;
             }
             black_box(acc)

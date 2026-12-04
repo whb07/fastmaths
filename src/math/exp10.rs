@@ -26,6 +26,7 @@ const OFLOW_BOUND: f64 = f64::from_bits(0x4073_4413_509f_79ff);
 const UFLOW_BOUND: f64 = -350.0;
 const TINY_BOUND: f64 = f64::from_bits(0x3c70_0000_0000_0000);
 
+/// 10^x.
 #[inline(always)]
 pub fn exp10(x: f64) -> f64 {
     // One test for everything unusual: |x| < 2^-56, |x| >= 256, inf or NaN
@@ -45,10 +46,10 @@ pub fn exp10(x: f64) -> f64 {
             return 1.0 + x;
         }
         if x >= OFLOW_BOUND {
-            return f64::INFINITY;
+            return super::overflow(false);
         }
         if x < UFLOW_BOUND {
-            return 0.0;
+            return super::underflow(false);
         }
     }
 

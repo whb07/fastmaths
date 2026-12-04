@@ -1,3 +1,7 @@
+//! Shared benchmark helpers (a module, not a bench target): input
+//! generators, the glibc libm loaded with dlopen, and loops that call the
+//! function under test through a black-boxed function pointer.
+
 #![allow(dead_code)]
 
 use criterion::{BenchmarkGroup, Criterion, black_box};
@@ -53,16 +57,16 @@ pub fn gen_triples(count: usize, min: f64, max: f64, seed: u64) -> Vec<(f64, f64
     values
 }
 
-pub fn bench_inputs<F, G>(
+pub fn bench_inputs(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[f64],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64) -> f64 + Copy,
-    G: Fn(f64) -> f64 + Copy,
-{
+    fast: fn(f64) -> f64,
+    glibc: fn(f64) -> f64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
             for &x in inputs {
@@ -72,6 +76,7 @@ pub fn bench_inputs<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc = 0.0;
             for &x in inputs {
@@ -82,16 +87,16 @@ pub fn bench_inputs<F, G>(
     });
 }
 
-pub fn bench_inputs_i64<F, G>(
+pub fn bench_inputs_i64(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[f64],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64) -> i64 + Copy,
-    G: Fn(f64) -> i64 + Copy,
-{
+    fast: fn(f64) -> i64,
+    glibc: fn(f64) -> i64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc: i64 = 0;
             for &x in inputs {
@@ -101,6 +106,7 @@ pub fn bench_inputs_i64<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc: i64 = 0;
             for &x in inputs {
@@ -111,16 +117,16 @@ pub fn bench_inputs_i64<F, G>(
     });
 }
 
-pub fn bench_inputs2<F, G>(
+pub fn bench_inputs2(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, f64)],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64, f64) -> f64 + Copy,
-    G: Fn(f64, f64) -> f64 + Copy,
-{
+    fast: fn(f64, f64) -> f64,
+    glibc: fn(f64, f64) -> f64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y) in inputs {
@@ -130,6 +136,7 @@ pub fn bench_inputs2<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y) in inputs {
@@ -140,16 +147,16 @@ pub fn bench_inputs2<F, G>(
     });
 }
 
-pub fn bench_inputs3<F, G>(
+pub fn bench_inputs3(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, f64, f64)],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64, f64, f64) -> f64 + Copy,
-    G: Fn(f64, f64, f64) -> f64 + Copy,
-{
+    fast: fn(f64, f64, f64) -> f64,
+    glibc: fn(f64, f64, f64) -> f64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y, z) in inputs {
@@ -159,6 +166,7 @@ pub fn bench_inputs3<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y, z) in inputs {
@@ -169,16 +177,16 @@ pub fn bench_inputs3<F, G>(
     });
 }
 
-pub fn bench_inputs_i32_arg<F, G>(
+pub fn bench_inputs_i32_arg(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, i32)],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64, i32) -> f64 + Copy,
-    G: Fn(f64, i32) -> f64 + Copy,
-{
+    fast: fn(f64, i32) -> f64,
+    glibc: fn(f64, i32) -> f64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {
@@ -188,6 +196,7 @@ pub fn bench_inputs_i32_arg<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {
@@ -198,16 +207,16 @@ pub fn bench_inputs_i32_arg<F, G>(
     });
 }
 
-pub fn bench_inputs_i64_arg<F, G>(
+pub fn bench_inputs_i64_arg(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, i64)],
-    fast: F,
-    glibc: G,
-) where
-    F: Fn(f64, i64) -> f64 + Copy,
-    G: Fn(f64, i64) -> f64 + Copy,
-{
+    fast: fn(f64, i64) -> f64,
+    glibc: fn(f64, i64) -> f64,
+) {
     group.bench_function("fastmaths", |b| {
+        // Through an opaque function pointer, so the call is not inlined
+        // into the loop (as glibc's cannot be).
+        let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {
@@ -217,6 +226,7 @@ pub fn bench_inputs_i64_arg<F, G>(
         })
     });
     group.bench_function("glibc", |b| {
+        let glibc = black_box(glibc);
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {

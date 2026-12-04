@@ -3,6 +3,7 @@
 //! k + log2(1/invc) + log2(1 + r) on ln's table reduction, rounded once (see
 //! `log::log2_or_log10`).
 
+/// Base-2 logarithm.
 #[inline]
 pub fn log2(x: f64) -> f64 {
     dispatch_fma!(log2_impl, log2_fma, x)

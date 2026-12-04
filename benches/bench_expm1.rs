@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, glibc_expm1};
+mod common;
+use common::{bench_inputs, configure_criterion, glibc_expm1};
 
 fn bench_expm1(c: &mut Criterion) {
     let inputs = [-50.0, -10.0, -1.0, -1e-6, 0.0, 1e-6, 0.5, 1.0, 10.0, 50.0];

@@ -1,8 +1,8 @@
 //! fdim(x,y) implementation.
 //!
-//! Computes max(x-y, 0) with IEEE NaN propagation rules. This is a thin helper
-//! but kept for libm parity.
+//! x - y if x > y, else +0; a NaN argument is returned quieted.
 
+/// Positive difference: x - y if x > y, else +0.
 #[inline(always)]
 pub fn fdim(x: f64, y: f64) -> f64 {
     if x > y {

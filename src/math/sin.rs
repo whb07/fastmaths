@@ -3,6 +3,7 @@
 //! Thin wrapper around trig.rs: table-driven IBM kernels for small |x|, and
 //! glibc's reducers (`reduce_sincos`, `branred`) for larger arguments.
 
+/// Sine (x in radians).
 #[inline(always)]
 pub fn sin(x: f64) -> f64 {
     super::trig::sin(x)

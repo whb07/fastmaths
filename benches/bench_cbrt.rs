@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_cbrt};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_cbrt};
 
 fn bench_cbrt(c: &mut Criterion) {
     let inputs = [0.0, -1e-300, -1.0, -8.0, 1.0, 8.0, 1e-6, 1e6, 1e300];

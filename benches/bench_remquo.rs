@@ -1,7 +1,7 @@
 use criterion::{Criterion, black_box};
 
-mod bench_util;
-use bench_util::{configure_criterion, gen_pairs, glibc_remquo};
+mod common;
+use common::{configure_criterion, gen_pairs, glibc_remquo};
 
 fn bench_remquo(c: &mut Criterion) {
     let inputs = vec![
@@ -25,7 +25,10 @@ fn bench_remquo(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_q = 0i32;
             for &(x, y) in &inputs {
-                let (r, q) = fastmaths::remquo(black_box(x), black_box(y));
+                let (r, q) = black_box(fastmaths::remquo as fn(f64, f64) -> (f64, i32))(
+                    black_box(x),
+                    black_box(y),
+                );
                 acc += r;
                 acc_q ^= q;
             }
@@ -37,7 +40,10 @@ fn bench_remquo(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_q = 0i32;
             for &(x, y) in &inputs {
-                let (r, q) = glibc_remquo(black_box(x), black_box(y));
+                let (r, q) = black_box(glibc_remquo as fn(f64, f64) -> (f64, i32))(
+                    black_box(x),
+                    black_box(y),
+                );
                 acc += r;
                 acc_q ^= q;
             }
@@ -52,7 +58,10 @@ fn bench_remquo(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_q = 0i32;
             for &(x, y) in &common {
-                let (r, q) = fastmaths::remquo(black_box(x), black_box(y));
+                let (r, q) = black_box(fastmaths::remquo as fn(f64, f64) -> (f64, i32))(
+                    black_box(x),
+                    black_box(y),
+                );
                 acc += r;
                 acc_q ^= q;
             }
@@ -64,7 +73,10 @@ fn bench_remquo(c: &mut Criterion) {
             let mut acc = 0.0;
             let mut acc_q = 0i32;
             for &(x, y) in &common {
-                let (r, q) = glibc_remquo(black_box(x), black_box(y));
+                let (r, q) = black_box(glibc_remquo as fn(f64, f64) -> (f64, i32))(
+                    black_box(x),
+                    black_box(y),
+                );
                 acc += r;
                 acc_q ^= q;
             }

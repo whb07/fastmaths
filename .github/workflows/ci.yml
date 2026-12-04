@@ -45,6 +45,8 @@ jobs:
           - name: soft-fma
             rustflags: ""
             features: mpfr,soft-fma
+            extra_features: soft-fma
+            glibc: true
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
@@ -57,10 +59,12 @@ jobs:
         run: cargo test
       - name: Tests (release, MPFR references)
         run: cargo test --release --features ${{ matrix.features }}
+      # A smoke run (2 iterations); local validation needs >= 50 (AGENTS.md).
       - name: MPFR proptest loop
         run: PROPTEST_CASES=20000 scripts/run_mpfr_proptest_loop.sh 2
         env:
           MODE: release
+          FEATURES: ${{ matrix.extra_features }}
       - name: glibc comparisons (opt-in tests)
         if: matrix.glibc
         run: cargo test --release --features ${{ matrix.features }} glibc

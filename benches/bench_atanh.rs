@@ -1,7 +1,7 @@
 use criterion::Criterion;
 
-mod bench_util;
-use bench_util::{bench_inputs, configure_criterion, gen_range, glibc_atanh};
+mod common;
+use common::{bench_inputs, configure_criterion, gen_range, glibc_atanh};
 
 fn bench_atanh(c: &mut Criterion) {
     let inputs = [-0.99, -0.5, -1e-6, 0.0, 1e-6, 0.5, 0.99];

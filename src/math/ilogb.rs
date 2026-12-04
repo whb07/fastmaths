@@ -19,6 +19,8 @@ pub(crate) const FP_ILOGB0: i32 = -i32::MAX;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub(crate) const FP_ILOGBNAN: i32 = i32::MAX;
 
+/// The unbiased exponent of x as an integer. As glibc: `i32::MAX` for inf;
+/// for 0 and NaN `i32::MIN` on x86, -`i32::MAX` and `i32::MAX` elsewhere.
 #[inline(always)]
 pub fn ilogb(x: f64) -> i32 {
     let ux = x.to_bits() & !SIGN_MASK;

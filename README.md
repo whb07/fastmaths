@@ -1,86 +1,99 @@
 # fastmaths
 
-A high-performance, `no_std` Rust math library aiming for **glibc parity**, **speed**, and **strict accuracy** (≤ 1.0 ULP).
+Fast, accurate `f64` math for `no_std` Rust: a self-contained replacement for
+the C library's `libm` (it never calls the system `libm`) that aims to match
+glibc's behaviour (NaNs, signed zeros, infinities, subnormals, huge
+arguments, rounding modes, exception flags) and to be as fast or faster.
 
-## Features
+## Functions
 
-- **Glibc Parity:** Implements core `libm` functions with behavior matching the GNU C Library (NaNs, infinity, subnormals, and edge cases).
-- **High Accuracy:** Functions are verified against **MPFR** (Multiple Precision Floating-Point Reliably) to ensure an error of ≤ 1.0 ULP (Units in the Last Place).
-- **Optimized for Speed:** Uses table-driven algorithms and hardware intrinsics (e.g., FMA, SSE2) where available to meet or exceed the performance of the system `libm`.
-- **`no_std` Support:** Designed for embedded, kernel, or other environments where the standard library is not available.
-- **Zero External Dependencies:** Self-contained implementation (does not link to the system `libm`).
+The names follow C's `libm`, except that the natural logarithm (C's `log`)
+is `ln`. Out parameters are returned: `frexp(x) -> (mantissa, exponent)`,
+`modf(x) -> (fractional, integral)`, `remquo(x, y) -> (remainder, quotient
+bits)`, `sincos(x) -> (sin, cos)`.
 
-## Implemented Functions
-
-### Elementary & Power
-
-- **Exponential:** `exp`, `exp2`, `expm1`, `exp10`
-- **Logarithmic:** `ln`/`log`, `log2`, `log10`, `log1p`
-- **Trigonometric:** `sin`, `cos`, `tan`, `atan`, `atan2`, `sincos`
-- **Power/Root:** `pow`, `sqrt`, `cbrt`, `hypot`
-
-### Hyperbolic & Inverse Hyperbolic
-
-- **Hyperbolic:** `sinh`, `cosh`, `tanh`
-- **Inverse Hyperbolic:** `asinh`, `acosh`, `atanh`
-
-### Special Functions
-
-- **Gamma family:** `lgamma`, `tgamma`
-- **Error functions:** `erf`, `erfc`
-
-### IEEE-754 Helpers & Bit-Level Utilities
-
-- **Classification:** `fpclassify`, `isfinite`, `isinf`, `isnan`, `signbit`
-- **Rounding:** `rint`, `nearbyint`, `round`, `trunc`, `floor`, `ceil`, `lrint`, `llrint`, `lround`, `llround`
-- **Scaling:** `frexp`, `ldexp`, `scalbn`, `scalbln`
-- **Min/Max/Delta:** `fmin`, `fmax`, `fdim`
+- **Exponential:** `exp`, `exp2`, `exp10`, `expm1`
+- **Logarithmic:** `ln`, `log2`, `log10`, `log1p`
+- **Trigonometric:** `sin`, `cos`, `tan`, `sincos`, `asin`, `acos`, `atan`, `atan2`
+- **Hyperbolic:** `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`
+- **Power and root:** `pow`, `sqrt`, `cbrt`, `hypot`
+- **Special:** `erf`, `erfc`, `lgamma`, `tgamma`
+- **Rounding:** `floor`, `ceil`, `trunc`, `round`, `rint`, `nearbyint`,
+  `lrint`, `llrint`, `lround`, `llround`
 - **Remainders:** `fmod`, `remainder`, `remquo`
-- **Adjacency:** `nextafter`
-- **Exponent access:** `logb`, `ilogb`
-- **FMA:** `fma`
-- **Decomposition:** `modf`
+- **Scaling and decomposition:** `frexp`, `ldexp`, `scalbn`, `scalbln`,
+  `logb`, `ilogb`, `modf`
+- **Other:** `fma`, `fdim`, `fmax`, `fmin`, `nextafter`, `copysign`, `fabs`
+- **Classification:** `fpclassify` (with `FP_NAN`, `FP_INFINITE`, `FP_ZERO`,
+  `FP_SUBNORMAL`, `FP_NORMAL`), `isfinite`, `isinf`, `isnan`, `signbit`
 
-## Accuracy Standards
+## Accuracy
 
-Accuracy is the primary goal of this project. Every function is tested using:
-1. **Deterministic Tests:** Checking specific edge cases and known difficult values.
-2. **Property-based Testing:** Using `proptest` to verify thousands of random inputs across the entire floating-point range.
-3. **MPFR Verification:** Results are compared against the "ground truth" provided by the MPFR library to guarantee ≤ 1.0 ULP accuracy.
+Measured against MPFR (true error in ULP):
 
-Recent precision improvements:
+- **Round-to-nearest:** every function within 1 ULP, most within about 0.5.
+  `cbrt`, `sqrt` and `fma` are correctly rounded; the rounding, scaling,
+  remainder, min/max and classification functions are exact.
+- **Directed rounding modes:** most functions within 1 ULP. Those built on
+  `exp` (the exp family, `pow`, `sinh`/`cosh` for |x| >= 1, `tgamma`) reach
+  about 1.25 ULP, `log1p` 1.22, `ln`/`log2`/`log10` near 1 1.07,
+  `asinh`/`acosh` 1.04, `sin`/`cos`/`tan` 1.05: the same as or better than
+  glibc. The exact functions stay exact, and overflow and underflow round as
+  the mode says.
 
-- **`acosh` near 1.0:** uses a log1p-based path with compensated summation for `x < 1.1192` to keep errors within ≤ 1.0 ULP.
-
-## Performance
-
-`fastmaths` is designed to be faster than the system `glibc` implementation. Benchmark results are machine- and toolchain-dependent, so run them locally for current numbers.
-
-To run the full suite of benchmarks:
-```bash
-cargo bench
-```
-
-*Note: For maximum performance, compile with `RUSTFLAGS="-C target-cpu=native"` to enable hardware-specific optimizations like FMA and SSE2 instructions. On x86/x86_64, fastmaths **assumes FMA at compile-time** unless the `soft-fma` feature is enabled (use it for deterministic builds or legacy CPUs). For glibc comparisons, point the benches at a locally-built `libm` via `FASTMATHS_GLIBC_LIBM` or use `./build_libm.sh`.*
+Results may differ from glibc's where they are closer to the exact value.
 
 ## Usage
-
-Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 fastmaths = "0.1.0"
 ```
 
-Example usage:
-
 ```rust
-use fastmaths::exp;
-
-let x = 2.0_f64;
-let result = exp(x);
-println!("e^{} = {}", x, result);
+let y = fastmaths::exp(2.0);
+let (s, c) = fastmaths::sincos(0.5);
 ```
+
+### Features
+
+- `soft-fma`: always use the software (non-FMA) code paths. By default
+  hardware FMA is used where the target guarantees it (aarch64, or x86 built
+  with the `fma` target feature) and otherwise detected at run time, so a
+  generic x86-64 build runs on CPUs without FMA.
+- `mpfr`: test-only; makes the test suite use MPFR reference values (needs
+  GMP/MPFR to build, through `rug`). Not for use as a dependency feature.
+
+## Testing
+
+```bash
+cargo test --release --features mpfr          # MPFR references
+cargo test --release --features mpfr,soft-fma # the non-FMA paths
+cargo test                                    # system-libm references
+scripts/run_mpfr_proptest_loop.sh 50          # repeated proptest runs
+```
+
+The MPFR-based tests (unit, property-based and worst-case inputs from
+CORE-MATH's lists, in all four rounding modes) cover the transcendental
+functions; the exact functions are compared bit for bit with exact
+references. Comparisons with glibc (results and exception flags) are
+opt-in: `FASTMATHS_GLIBC_TEST=1 FASTMATHS_GLIBC_DIST=1
+FASTMATHS_GLIBC_LIBM=/usr/lib/x86_64-linux-gnu/libm.so.6 cargo test --release
+--features mpfr glibc`.
+
+## Performance
+
+Benchmark against the system glibc (both called through function pointers,
+glibc loaded with dlopen):
+
+```bash
+RUSTFLAGS="-C target-cpu=native" taskset -c 2 cargo bench --bench vs_glibc
+```
+
+Results depend on the machine and toolchain; run them locally. The
+per-function Criterion benches (`cargo bench --bench bench_exp`, ...) take
+the libm to compare against from `FASTMATHS_GLIBC_LIBM` (e.g. one built with
+`./build_libm.sh`).
 
 ## License
 

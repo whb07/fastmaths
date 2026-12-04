@@ -7,8 +7,8 @@
 //! comes from a double-double table, so the result is rounded essentially
 //! once (correctly rounded except in rare hard cases).
 //! - |x| <= 1: c = i/64.
-//! - 1 < |x| <= 128: c = |x| rounded to 5 fraction bits (the index comes from
-//!   the bits, so no division is needed to pick it).
+//! - 1 < |x| <= 128: c = |x| rounded to 5 mantissa bits, c = (1 + j/32) 2^e
+//!   (the index comes from the bits, so no division is needed to pick it).
 //! - |x| > 128: atan(|x|) = pi/2 - atan(1/|x|) with c = 0.
 
 use super::invtrig_data::{ACOT_I64, ATAN_GRID, ATAN_I64};
@@ -94,6 +94,7 @@ fn sum_dd((bh, bl): (f64, f64), th: f64, tail: f64) -> (f64, f64) {
     (h, e + (bl + tail))
 }
 
+/// Arctangent, in [-pi/2, pi/2].
 #[inline]
 pub fn atan(x: f64) -> f64 {
     dispatch_fma!(atan_impl, atan_fma, x)
@@ -127,7 +128,7 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
     let (h, l) = if ax <= 1.0 {
         atan_frac_dd::<HW>(ax, 0.0, 1.0, 0.0, ax, false)
     } else if ax <= 128.0 {
-        // c = |x| rounded to 5 fraction bits (on the bits), atan(|x|) =
+        // c = |x| rounded to 5 mantissa bits (on the bits), atan(|x|) =
         // atan(c) + atan((|x| - c) / (1 + |x| c)), with |t| <= 1/128 since
         // |x - c| <= c / 64. |x| - c is exact.
         let cb = (ax.to_bits() + (1 << 46)) & !((1u64 << 47) - 1);

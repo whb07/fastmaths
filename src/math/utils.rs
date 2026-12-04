@@ -11,7 +11,6 @@ pub(crate) const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 pub(crate) const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 
 pub(crate) const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
-pub(crate) const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
 
 #[inline(always)]
 pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -110,8 +109,8 @@ pub(crate) fn asdouble(x: u64) -> f64 {
     f64::from_bits(x)
 }
 
-/// The NaN of a domain error, raising INVALID: super::domain_nan(x) is 0/0 for
-/// finite x and NaN from inf - inf otherwise; a NaN x comes back quieted.
+/// The NaN of a domain error, raising INVALID: 0/0 for finite x, inf - inf
+/// for infinite x; a NaN x comes back quieted.
 #[allow(clippy::eq_op)]
 #[inline(always)]
 pub(crate) fn domain_nan(x: f64) -> f64 {
@@ -124,6 +123,28 @@ pub(crate) fn domain_nan(x: f64) -> f64 {
 #[inline(always)]
 pub(crate) fn domain_nan2(x: f64, y: f64) -> f64 {
     (x * y) / (x * y)
+}
+
+static OVERFLOW_SCALE: f64 = f64::from_bits(0x7e70_0000_0000_0000); // 2^999
+static UNDERFLOW_SCALE: f64 = f64::from_bits(0x0170_0000_0000_0000); // 2^-999
+
+/// An overflowing result, rounded in the current mode (+-inf, or +-DBL_MAX
+/// when rounding toward zero), raising OVERFLOW and INEXACT. The volatile
+/// read keeps LLVM from folding the product to inf, which raises nothing.
+#[cold]
+pub(crate) fn overflow(negative: bool) -> f64 {
+    // SAFETY: a read of a valid static.
+    let h = unsafe { core::ptr::read_volatile(&OVERFLOW_SCALE) };
+    (if negative { -h } else { h }) * OVERFLOW_SCALE
+}
+
+/// A result too small for any subnormal, rounded in the current mode (+-0,
+/// or +-2^-1074 when rounding away from zero), raising UNDERFLOW and INEXACT.
+#[cold]
+pub(crate) fn underflow(negative: bool) -> f64 {
+    // SAFETY: a read of a valid static.
+    let t = unsafe { core::ptr::read_volatile(&UNDERFLOW_SCALE) };
+    (if negative { -t } else { t }) * UNDERFLOW_SCALE
 }
 
 /// Exact fused multiply-add for code specialised on `HW` (see `mla`): the

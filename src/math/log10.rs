@@ -1,9 +1,9 @@
 //! log10(x) implementation.
 //!
 //! k log10(2) + log10(1/invc) + log10(1 + r) on ln's table reduction, rounded
-//! once (see `log::log2_or_log10`). The fdlibm form used before (ln of the
-//! mantissa times 1/ln(10), plus k log10(2)) misrounded ~8% of inputs.
+//! once (see `log::log2_or_log10`).
 
+/// Base-10 logarithm.
 #[inline]
 pub fn log10(x: f64) -> f64 {
     dispatch_fma!(log10_impl, log10_fma, x)
