@@ -6,8 +6,10 @@
 
 use super::{asdouble, copysign, fasttwosum, fma_internal, ldexp, roundeven_finite, two_sum};
 use super::{erf_data, erfc_data};
+use core::hint::black_box;
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
+const INF_BITS: u64 = f64::INFINITY.to_bits();
 
 // Multiply exactly a and b, such that *hi + *lo = a * b.
 #[inline(always)]
@@ -524,32 +526,40 @@ fn cr_erfc_accurate(x: f64) -> f64 {
     erfc_asympt_accurate(x)
 }
 
+#[cold]
+#[inline(never)]
+fn erfc_large(x: f64) -> f64 {
+    let at = x.to_bits() & !SIGN_MASK;
+    if at > INF_BITS {
+        return x + 0.0;
+    }
+    if x.is_sign_negative() {
+        if at == INF_BITS {
+            return 2.0;
+        }
+        // Keep the subtraction at run time to raise INEXACT.
+        return 2.0 - black_box(f64::from_bits(0x3c90_0000_0000_0000));
+    }
+    if at == INF_BITS {
+        return 0.0;
+    }
+    // The tiny positive result rounds to zero, raising UNDERFLOW and INEXACT.
+    black_box(f64::from_bits(1)) * 0.25
+}
+
 #[inline(always)]
 pub fn erfc(x: f64) -> f64 {
-    let t = (x).to_bits();
-    let at = t & 0x7fff_ffff_ffff_ffffu64;
-    if t >= 0x8000_0000_0000_0000u64 {
-        if t >= 0xc017_744f_8f74_e94bu64 {
-            if t >= 0xfff0_0000_0000_0000u64 {
-                if t == 0xfff0_0000_0000_0000u64 {
-                    return 2.0;
-                }
-                return x + x;
-            }
-            return 2.0 - f64::from_bits(0x3c90000000000000);
+    let t = x.to_bits();
+    if t >= SIGN_MASK {
+        if t >= 0xc017_744f_8f74_e94b {
+            return erfc_large(x);
         }
         if f64::from_bits(0xbc9c5bf891b4ef6a) <= x {
             return fma_internal(-x, f64::from_bits(0x3c90000000000000), 1.0);
         }
     } else {
-        if at >= 0x403b_39dc_41e4_8bfdu64 {
-            if at >= 0x7ff0_0000_0000_0000u64 {
-                if at == 0x7ff0_0000_0000_0000u64 {
-                    return 0.0;
-                }
-                return x + x;
-            }
-            return f64::from_bits(0x0000000000000001) * 0.25;
+        if t >= 0x403b_39dc_41e4_8bfd {
+            return erfc_large(x);
         }
         if x <= f64::from_bits(0x3c8c5bf891b4ef6a) {
             return fma_internal(-x, f64::from_bits(0x3c90000000000000), 1.0);

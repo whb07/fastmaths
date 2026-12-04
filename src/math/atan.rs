@@ -25,7 +25,8 @@ const TWO46: f64 = 70_368_744_177_664.0;
 ///
 /// `ratio` is any approximation of p / q in [0, 1]; it only picks the table
 /// point c = i/64, and the result stays accurate if c is a neighbour of the
-/// nearest point (as it can be in directed rounding modes).
+/// nearest point (as it can be in directed rounding modes), except that
+/// c = 0 is kept for ratio < 1/128.
 ///
 /// The caller keeps p and q away from the underflow range: p / q >= 2^-70
 /// or p = 0, and q in [2^-70, 2^70].
@@ -40,8 +41,14 @@ pub(super) fn atan_frac_dd<const HW: bool>(
 ) -> (f64, f64) {
     // c = ratio rounded to a multiple of 1/64: adding 2^46 (ULP 2^-6) rounds
     // it, in any rounding mode to a neighbour, so c is in [0, 1] and the
-    // index i = 64 c (the low mantissa bits of s) is in 0..=64.
-    let s = ratio + TWO46;
+    // index i = 64 c (the low mantissa bits of s) is in 0..=64. Below 1/128
+    // c must be 0, which round-to-nearest gives but rounding upward does
+    // not: atan(1/64) + atan(t) would then cancel to a far smaller result.
+    let s = if ratio < 1.0 / 128.0 {
+        TWO46
+    } else {
+        ratio + TWO46
+    };
     let c = s - TWO46;
     let i = (s.to_bits() & 0x7f) as usize;
     let (th, tail) = atan_reduced::<HW>(ph, pl, qh, ql, c);

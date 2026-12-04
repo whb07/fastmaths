@@ -55,6 +55,8 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     const FE_TONEAREST: i32 = 0x0000;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    const FE_DOWNWARD: i32 = 0x0400;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     const FE_UPWARD: i32 = 0x0800;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     const FE_TOWARDZERO: i32 = 0x0c00;
@@ -3070,6 +3072,140 @@ mod tests {
 
         unsafe {
             assert_eq!(fegetround(), FE_TONEAREST, "rounding mode was not restored");
+        }
+    }
+
+    /// True error below 1 ULP in the directed rounding modes (MPFR), where
+    /// asin and acos reached 1.02 ULP and tanh 2 to 3 ULP for tiny |x|: rounding the table-point selection
+    /// up or down could pick a point 1/64 away, beyond the polynomial's
+    /// range. Inputs around the table edges at |x| = 1/2 (both paths) and
+    /// 3/4, and the small arguments of expm1 and atan.
+    #[cfg(all(feature = "mpfr", target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn directed_rounding_true_error_below_one_ulp() {
+        use core::hint::black_box;
+        type Case = (fn(f64) -> f64, fn(f64) -> f64, &'static str, f64);
+        let cases: [Case; 9] = [
+            (fastmaths::asin, mpfr_asin_f64, "asin", 0.5),
+            (fastmaths::asin, mpfr_asin_f64, "asin", 0.75),
+            (fastmaths::acos, mpfr_acos_f64, "acos", 0.5),
+            (fastmaths::acos, mpfr_acos_f64, "acos", 0.75),
+            (fastmaths::expm1, mpfr_expm1_f64, "expm1", 1.0e-10),
+            (fastmaths::atan, mpfr_atan_f64, "atan", 1.0e-8),
+            // tanh: the tiny path (x (1 + x) once rounded up two steps, up
+            // to three below 2^-960) and the top of the series path.
+            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 1.5e-17),
+            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 1.03e-289),
+            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 0.2377),
+        ];
+        for (f, mp, name, center) in cases {
+            for k in -400i64..=400 {
+                for x in [center, -center] {
+                    let x = f64::from_bits((x.to_bits() as i64 + k) as u64);
+                    let want = mp(x);
+                    for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                        let got = with_rounding_mode(mode, || f(black_box(x)));
+                        let err = true_ulp_error(got, want).unwrap_or_else(|| ulp_error(got, want));
+                        // <= rather than <: a correctly rounded result of
+                        // a tiny x is 1 - 1e-18 ULP away, which the f64
+                        // measure rounds to 1.
+                        assert!(
+                            err <= 1.0,
+                            "{name}({x:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// In the directed rounding modes the result may differ from the
+    /// round-to-nearest one (correctly rounded for these functions) by at
+    /// most one step. The table-index and reduction-count tricks in atan,
+    /// atan2 and expm1 once picked a far-off point there for small
+    /// arguments, losing up to all bits (expm1(2^-54) was ~7e13 ULP off).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn directed_rounding_within_one_step_of_nearest() {
+        use core::hint::black_box;
+        type Unary = (fn(f64) -> f64, &'static str);
+        type Binary = (fn(f64, f64) -> f64, &'static str);
+        let unary: [Unary; 5] = [
+            (fastmaths::expm1, "expm1"),
+            (fastmaths::atan, "atan"),
+            (fastmaths::asin, "asin"),
+            (fastmaths::acos, "acos"),
+            (fastmaths::tanh, "tanh"),
+        ];
+        let binary: [Binary; 2] = [(fastmaths::atan2, "atan2"), (fastmaths::hypot, "hypot")];
+        // |x| from 2^-70 to 2^6 in half binades, both signs, plus the
+        // reported inputs and the edges of the expm1 and atan reductions.
+        let mut xs = vec![
+            f64::from_bits(0x3c90_0000_0000_0000), // 2^-54
+            7.450_580_596_924_005e-9,
+            0.002_707_606_174_060_057,
+            0.001_953_125,
+            0.007_812_5,
+            0.015_625,
+            0.984_375,
+        ];
+        for b in -140..=12 {
+            xs.push(1.37 * 2f64.powf(f64::from(b) / 2.0));
+        }
+        let xs: Vec<f64> = xs.iter().flat_map(|&x| [x, -x]).collect();
+        let steps = |a: f64, b: f64| {
+            let key = |v: f64| {
+                let u = v.to_bits() as i64;
+                if u < 0 { i64::MIN - u } else { u }
+            };
+            (i128::from(key(a)) - i128::from(key(b))).unsigned_abs()
+        };
+        for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for (f, name) in unary {
+                for &x in &xs {
+                    if (name == "asin" || name == "acos") && x.abs() > 1.0 {
+                        continue;
+                    }
+                    let near = f(black_box(x));
+                    let got = with_rounding_mode(mode, || f(black_box(x)));
+                    assert!(
+                        steps(got, near) <= 1,
+                        "{name}({x:e}) in mode {mode:#x}: {got:e}, nearest {near:e}"
+                    );
+                }
+            }
+            for (f, name) in binary {
+                for &x in &xs {
+                    for k in [1.25, -3.5, 7.0e-3, 1.0e60] {
+                        let (y, x) = (x, x.abs() * k);
+                        let near = f(black_box(y), black_box(x));
+                        let got = with_rounding_mode(mode, || f(black_box(y), black_box(x)));
+                        assert!(
+                            steps(got, near) <= 1,
+                            "{name}({y:e}, {x:e}) in mode {mode:#x}: {got:e}, nearest {near:e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // asin(+-1) = +-pi/2 rounded in the current mode (pi/2 is just above
+        // FRAC_PI_2). A constant tiny addend rounded -pi/2 the wrong way.
+        let pio2 = core::f64::consts::FRAC_PI_2;
+        let above = pio2.next_up();
+        for (mode, pos, neg) in [
+            (FE_DOWNWARD, pio2, -above),
+            (FE_UPWARD, above, -pio2),
+            (FE_TOWARDZERO, pio2, -pio2),
+        ] {
+            let (p, n) = with_rounding_mode(mode, || {
+                (
+                    fastmaths::asin(black_box(1.0)),
+                    fastmaths::asin(black_box(-1.0)),
+                )
+            });
+            assert_eq!(p, pos, "asin(1) in mode {mode:#x}");
+            assert_eq!(n, neg, "asin(-1) in mode {mode:#x}");
         }
     }
 

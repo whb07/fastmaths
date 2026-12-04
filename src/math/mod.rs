@@ -336,6 +336,39 @@ pub(crate) mod test_fenv {
 mod tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn atanh_and_erfc_extreme_inputs_raise_expected_flags() {
+        use core::hint::black_box;
+        use test_fenv::with_ieee_flags;
+
+        const INVALID: u32 = 1;
+        const DIVBYZERO: u32 = 4;
+        const UNDERFLOW: u32 = 16;
+        const INEXACT: u32 = 32;
+
+        for x in [f64::MAX, -f64::MAX, f64::INFINITY, f64::NEG_INFINITY] {
+            let (result, flags) = with_ieee_flags(|| atanh(black_box(x)));
+            assert!(result.is_nan(), "atanh({x:e}) = {result:e}");
+            assert_eq!(flags, INVALID, "atanh({x:e})");
+        }
+        for x in [-1.0, 1.0] {
+            let (result, flags) = with_ieee_flags(|| atanh(black_box(x)));
+            assert_eq!(result, copysign(f64::INFINITY, x));
+            assert_eq!(flags, DIVBYZERO, "atanh({x})");
+        }
+        for (x, expected, expected_flags) in [
+            (f64::MAX, 0.0, UNDERFLOW | INEXACT),
+            (-f64::MAX, 2.0, INEXACT),
+            (f64::INFINITY, 0.0, 0),
+            (f64::NEG_INFINITY, 2.0, 0),
+        ] {
+            let (result, flags) = with_ieee_flags(|| erfc(black_box(x)));
+            assert_eq!(result, expected, "erfc({x:e})");
+            assert_eq!(flags, expected_flags, "erfc({x:e})");
+        }
+    }
+
     /// A flag is spurious if the result rules it out: OVERFLOW with a finite
     /// result, UNDERFLOW with a normal one, INVALID without a NaN, or
     /// DIVBYZERO with a finite result. Run in release mode too (the MPFR loop

@@ -23,8 +23,9 @@ const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 const TINY_BITS: u64 = 0x3c90_0000_0000_0000;
 /// |x| >= 38.8 (hi word 0x4043687a): for x < 0, expm1(x) rounds to -1.
 const BIG_BITS: u64 = 0x4043_687a_0000_0000;
+/// |x| < 2^-9: the reduction uses k = 0 (see exp_add_dd).
+const SMALL_BITS: u64 = 0x3f60_0000_0000_0000;
 const TWO64: f64 = 18_446_744_073_709_551_616.0;
-const TWO_M64: f64 = 1.0 / TWO64;
 
 // Taylor coefficients of e^r - 1 beyond r + r^2/2; with |r| <= 2^-8.5 the
 // first omitted term, r^8/8!, is below 2^-74 relative to r.
@@ -53,7 +54,42 @@ fn expm1_impl<const HW: bool>(x: f64) -> f64 {
             return r;
         }
     }
+    if ax < SMALL_BITS {
+        return expm1_small::<HW>(x);
+    }
     expm1_main::<HW>(x)
+}
+
+/// expm1 for 2^-54 <= |x| < 2^-9: the main path with k = 0, where S = 1
+/// and the table tail is 0, so the result is q = e^x - 1 itself (the same
+/// operations, bit for bit, without the reduction, the table and the
+/// scaling).
+#[inline(always)]
+fn expm1_small<const HW: bool>(x: f64) -> f64 {
+    let (qh, ql) = expm1_q::<HW>(x, 0.0);
+    qh + ql
+}
+
+/// q = e^r - 1 for r = rh + rl, |r| <= ln2/128, as qh + ql with qh =
+/// rh + rh^2/2 rounded.
+#[inline(always)]
+fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
+    // q = r + r^2/2 + r^3 (1/6 + r/24 + ...), with r + r^2/2 in
+    // double-double (|r| >= r^2/2, so the fast two-sum is exact).
+    let r2 = rh * rh;
+    let mut e0 = 0.0;
+    let qh = fasttwosum(rh, 0.5 * r2, &mut e0);
+    let poly = mla::<HW>(
+        r2,
+        mla::<HW>(rh, mla::<HW>(rh, E7, E6), E5),
+        mla::<HW>(rh, E4, E3),
+    );
+    let ql = mla::<HW>(
+        rh * r2,
+        poly,
+        e0 + mla::<HW>(rh, rl, rl + 0.5 * mul_err::<HW>(rh, rh, r2)),
+    );
+    (qh, ql)
 }
 
 /// expm1 for |x| < 2^-54 or |x| >= 38.8 (including inf and NaN); None for
@@ -86,57 +122,63 @@ fn expm1_special(x: f64) -> Option<f64> {
     None
 }
 
-/// expm1 for 2^-54 <= |x| < 38.8 and 38.8 <= x <= the overflow threshold.
+/// expm1 for 2^-9 <= |x| < 38.8 and 38.8 <= x <= the overflow threshold.
 #[inline(always)]
 fn expm1_main<const HW: bool>(x: f64) -> f64 {
-    let z = x * INV_LN2_N;
+    let (h, l) = exp_add_dd::<HW, 64>(x, -1.0 / TWO64);
+    (h + l) * TWO64
+}
+
+/// e^x * 2^-SCALE + addend as a high part and a lower-order correction.
+/// The scale must keep the intermediate products and splits in range.
+/// Callers use an addend of ±2^-SCALE.
+#[inline(always)]
+pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) -> (f64, f64) {
+    // k = 0 for |x| < 2^-9. Round-to-nearest gives that anyway, but in a
+    // directed rounding mode the shift below can round a tiny z to +-1:
+    // then x - k ln2/N is no longer exact and S + addend + S w cancels to a
+    // tiny result (expm1 of a tiny x), losing nearly every bit. For
+    // |x| >= 2^-9 any k it yields (the floor or ceiling of z) keeps the
+    // reduction exact and |r| <= ln2/N.
+    let z = if x.to_bits() & 0x7fff_ffff_ffff_ffff < SMALL_BITS {
+        0.0
+    } else {
+        x * INV_LN2_N
+    };
     let kd = z + SHIFT;
     let ki = kd.to_bits();
     let kd = kd - SHIFT;
     // r = x - kd ln2/N as rh + rl. kd * NEG_LN2_HI_N is exact (the constant
-    // has 36 bits and |kd| < 2^17) and so is its sum with x (the result is
-    // small), with or without a fused operation.
+    // has 36 bits and |kd| < 2^17) and so is its sum with x (x is within a
+    // factor of 2 of kd ln2/N when kd != 0), with or without a fused
+    // operation.
     let r1 = mla::<HW>(kd, NEG_LN2_HI_N, x);
     let p = kd * NEG_LN2_LO_N;
     let (rh, re) = two_sum(r1, p);
     let rl = re + mul_err::<HW>(kd, NEG_LN2_LO_N, p);
 
-    // S = 2^k H_i, scaled by 2^-64 so it stays finite up to the overflow
-    // threshold (and Dekker's split of it cannot overflow); the result is
-    // scaled back at the end, exactly.
+    // S = 2^k H_i. expm1 scales it by 2^-64 to keep both it and Dekker's
+    // split finite up to the overflow threshold. Bounded callers can use 0.
     let idx = ((ki & 127) << 1) as usize;
     let tail = f64::from_bits(EXP_TAB_U64[idx]);
     let s = f64::from_bits(
         EXP_TAB_U64[idx + 1]
             .wrapping_add(ki << 45)
-            .wrapping_sub(64 << 52),
+            .wrapping_sub(SCALE << 52),
     );
 
-    // q = e^r - 1 = r + r^2/2 + r^3 (1/6 + r/24 + ...), with r + r^2/2 in
-    // double-double (|r| >= r^2/2, so the fast two-sum is exact).
-    let r2 = rh * rh;
-    let mut e0 = 0.0;
-    let qh = fasttwosum(rh, 0.5 * r2, &mut e0);
-    let poly = mla::<HW>(
-        r2,
-        mla::<HW>(rh, mla::<HW>(rh, E7, E6), E5),
-        mla::<HW>(rh, E4, E3),
-    );
-    let ql = mla::<HW>(
-        rh * r2,
-        poly,
-        e0 + mla::<HW>(rh, rl, rl + 0.5 * mul_err::<HW>(rh, rh, r2)),
-    );
+    let (qh, ql) = expm1_q::<HW>(rh, rl);
     // w = T + q + T q, with w's high part qh.
     let wl = ql + mla::<HW>(tail, qh, tail);
 
-    // (S - 1) + S w, everything scaled by 2^-64.
-    let (ah, al) = two_sum(s, -TWO_M64);
+    // (S + addend) + S w.
+    let (ah, al) = two_sum(s, addend);
     let bh = s * qh;
     let bl = mla::<HW>(s, wl, mul_err::<HW>(s, qh, bh));
-    // |S - 1| >= 2^(1/128) - 1 > 2^-7.6 > |S q| unless S = 1 (then ah = 0),
-    // so the fast two-sum is exact.
+    // For a negative addend, |S + addend| / S exceeds 2^-8 except when
+    // they cancel exactly. For a positive addend it exceeds 1. Both
+    // bounds exceed |qh|, so the fast two-sum recovers the error.
     let mut e1 = 0.0;
     let h = fasttwosum(ah, bh, &mut e1);
-    (h + (e1 + (al + bl))) * TWO64
+    (h, e1 + (al + bl))
 }

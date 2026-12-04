@@ -20,16 +20,25 @@ const TWO46: f64 = 70_368_744_177_664.0;
 ///
 /// `s` is wh + 2^46 rounded (the caller may fold the addition into an
 /// earlier operation): with ULP(2^46) = 2^-6 it rounds wh to c, a multiple
-/// of 1/64 (in any rounding mode to a neighbour of the nearest one), and its
-/// low mantissa bits are the table index j = 64 c in 0..=16.
+/// of 1/64, and its low mantissa bits are the table index j = 64 c in
+/// 0..=16. In a directed rounding mode c can be a neighbour of the nearest
+/// point; it is moved back, since the polynomial is accurate enough for
+/// |wh - c| <= 1/128 but not for 1/64.
 #[inline(always)]
 fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
-    let c = s - TWO46;
-    let g = &ASIN_G[((s.to_bits() & 0x1f) as usize).min(16)];
+    let mut c = s - TWO46;
+    let mut j = (s.to_bits() & 0x1f) as usize;
     // d = wh - c is exact for the nearest c (Sterbenz); the two-sum keeps
     // it exact in directed rounding modes too.
-    let (d, de) = two_sum(wh, -c);
-    let d2 = d * d;
+    let (mut d, mut de) = two_sum(wh, -c);
+    let mut d2 = d * d;
+    // |d| > 1/128 (tested on d^2, needed anyway): c is not the nearest point.
+    if d2 > 1.0 / 16384.0 {
+        (c, j) = nearest_point(wh, c, j);
+        (d, de) = two_sum(wh, -c);
+        d2 = d * d;
+    }
+    let g = &ASIN_G[j.min(16)];
     let d4 = d2 * d2;
     // G2 + G3 d + ... + G8 d^6 (Estrin).
     let q = mla::<HW>(
@@ -47,6 +56,21 @@ fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
     let hi = fasttwosum(g[0], p1, &mut e);
     let early = e + (g[1] + (mul_err::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
     (hi, mla::<HW>(d2, q, early))
+}
+
+/// The table point next to c towards w (one step from c, which is one step
+/// from the nearest point). Only a directed rounding mode (or a tie broken
+/// the other way) leads here; as a branch the check adds no latency to the
+/// common path, and inline it needs no call frame there (`cold` still lays
+/// the common path out as the fall-through).
+#[cold]
+#[inline(always)]
+fn nearest_point(w: f64, c: f64, j: usize) -> (f64, usize) {
+    if w > c {
+        (c + 1.0 / 64.0, j + 1)
+    } else {
+        (c - 1.0 / 64.0, j.saturating_sub(1))
+    }
 }
 
 /// asin(a) for 2^-60 <= a < 1/2 as an unevaluated sum: a g(a^2).
@@ -68,6 +92,9 @@ pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     let z = (1.0 - a) * 0.5;
     let (gh, gl) = asin_g_dd::<HW>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO46));
     let sh = sqrt(z);
+    // Dividing by 2 sh after the square root: dividing by 2 z while it is in
+    // flight (sl = (z - sh^2) sh / (2 z)) shortened the latency a little but
+    // cost more throughput, the divider being shared with the square root.
     let sl = residual::<HW>(sh, sh, z) / (sh + sh);
     let h = sh * gh;
     (h, mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h) + sl * gh))
@@ -91,7 +118,9 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
     let ix = (ax.to_bits() >> 32) as u32;
     if ix >= 0x3ff0_0000 {
         if ax == 1.0 {
-            return x * PIO2_HI + f64::from_bits(0x3870_0000_0000_0000);
+            // +-pi/2 rounded in the current rounding mode (a constant tiny
+            // term instead of x PIO2_LO rounds -pi/2 the wrong way).
+            return x * PIO2_HI + x * PIO2_LO;
         }
         return f64::NAN;
     }
