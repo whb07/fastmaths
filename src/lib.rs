@@ -3232,8 +3232,8 @@ mod tests {
                 fastmaths::log10,
                 mpfr_log10_f64,
                 (1e-307, 1e308, true, false),
-                1.01,
-            ), // glibc 2.38
+                1.0,
+            ),
             (
                 "log1p",
                 fastmaths::log1p,
@@ -4024,7 +4024,6 @@ mod tests {
                 // for these.
                 let bound = match name {
                     "log1p" => 0.71,
-                    "log10" => 0.64,
                     "cos" => 0.57,
                     "acosh" => 0.52,
                     _ => 0.502,
