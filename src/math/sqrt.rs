@@ -54,8 +54,8 @@ pub fn sqrt(x: f64) -> f64 {
 }
 
 /// Correctly rounded (to nearest) sqrt for targets without a sqrt
-/// instruction wrapper. Raises INVALID for x < 0 and INEXACT (also for exact
-/// squares, from the estimate; wasm has no flags).
+/// instruction wrapper. Raises INVALID for x < 0. The estimate can raise
+/// INEXACT for exact squares. WebAssembly exposes no exception flags.
 #[cfg_attr(
     any(
         target_arch = "x86_64",
@@ -93,23 +93,57 @@ fn sqrt_portable(x: f64) -> f64 {
     // sqrt(m) 2^26 (within a few units), made exact with integer squares.
     let n = (m as u128) << 52;
     let mf = m as f64;
-    let mut y = f64::from_bits((mf.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-    for _ in 0..5 {
+    let [slope, intercept] = SQRT_SEED[((m >> 48) - 16) as usize];
+    let mut y = mf * slope + intercept;
+    for _ in 0..2 {
         y = 0.5 * (y + mf / y);
     }
-    let mut r = (y * 67_108_864.0) as u128;
-    while r * r > n {
+    let mut r = (y * 67_108_864.0) as u64;
+    let mut rem = n as i128 - (u128::from(r) * u128::from(r)) as i128;
+    // Updating the residual by consecutive square differences avoids
+    // recomputing the wide square while finding the integer floor.
+    while rem < 0 {
         r -= 1;
+        rem += i128::from(2 * r + 1);
     }
-    while (r + 1) * (r + 1) <= n {
+    while rem > i128::from(2 * r) {
+        rem -= i128::from(2 * r + 1);
         r += 1;
     }
     // Round up iff n - r^2 > r (sqrt is never exactly halfway); r = 2^53
     // then carries into the exponent, as it should.
-    let r = r as u64 + (n - r * r > r) as u64;
+    let r = r + u64::from(rem > i128::from(r));
     let k = (e - 52) / 2;
     f64::from_bits((((k + 52 + 1023) as u64) << 52) + (r - (1 << 52)))
 }
+
+// Secant lines for sqrt(m) on 48 subintervals of [2^52, 2^54).
+// The relative interpolation error is at most 2^-13 by the bound on
+// the second derivative. Two Newton steps reduce it below 2^-54
+// before floating-point rounding, leaving the integer correction short.
+const SQRT_SEED: [[f64; 2]; 48] = {
+    const STEP: f64 = 281_474_976_710_656.0; // 2^48
+    let mut seed = [[0.0; 2]; 48];
+    let mut left_root = 67_108_864.0; // sqrt(2^52)
+    let mut i = 0;
+    while i < seed.len() {
+        let right = (17 + i) as f64 * STEP;
+        // Generate the next endpoint's square root at compile time,
+        // starting from the previous root. Their ratio is at most sqrt(17/16).
+        let mut right_root = left_root;
+        let mut j = 0;
+        while j < 4 {
+            right_root = 0.5 * (right_root + right / right_root);
+            j += 1;
+        }
+        // (sqrt(right) - sqrt(left)) / STEP = 1 / (sqrt(right) + sqrt(left)).
+        let slope = 1.0 / (left_root + right_root);
+        seed[i] = [slope, left_root - (right - STEP) * slope];
+        left_root = right_root;
+        i += 1;
+    }
+    seed
+};
 
 #[cfg(test)]
 mod tests {
@@ -143,10 +177,18 @@ mod tests {
         check_special_cases(sqrt_portable, "sqrt_portable");
     }
 
-    /// The portable version is correctly rounded: bit-identical to the
-    /// hardware instruction (x86_64's is the reference where it runs).
+    /// Use std's independent square root as a reference on both scalar
+    /// and SIMD targets.
     #[test]
-    fn sqrt_portable_matches_hardware() {
+    fn sqrt_portable_matches_reference() {
+        for bin in 0..=48 {
+            let boundary = 1.0 + f64::from(bin) / 16.0;
+            for offset in -3..=3 {
+                let x = f64::from_bits(boundary.to_bits().wrapping_add_signed(offset));
+                assert_eq!(sqrt_portable(x).to_bits(), x.sqrt().to_bits(), "{x:e}");
+            }
+        }
+
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         for i in 0..200_000u64 {
             s ^= s << 13;
@@ -166,7 +208,7 @@ mod tests {
             }
             assert_eq!(
                 sqrt_portable(x).to_bits(),
-                sqrt(x).to_bits(),
+                x.sqrt().to_bits(),
                 "sqrt_portable({x:e}) [{:#x}]",
                 x.to_bits()
             );
