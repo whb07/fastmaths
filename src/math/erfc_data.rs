@@ -6,8 +6,10 @@
 // erfc(c), a[1] = -2 exp(-c²) / sqrt(pi), and a[k+1] =
 // -2 (c k a[k] + (k-1) a[k-1]) / (k(k+1)), through degree eleven.
 // Each row starts with the power of two that normalizes a[0] to [1, 2).
-// The following coefficients are divided by that scale. The first three
-// use a binary64 high part and a rounded residual.
+// The following coefficients are divided by that scale. Round the
+// constant to the nearest multiple of 2^-51. Truncate the linear and
+// quadratic coefficients to 35 and 16 significant bits. Store each
+// of these three coefficients with its rounded residual.
 pub(super) static ERFC_DIRECT: [[f64; 16]; 320] = include!("erfc_direct_data.rs");
 
 // Taylor coefficients of f(x) = exp(x²) * erfc(x). The bins start at x = 2

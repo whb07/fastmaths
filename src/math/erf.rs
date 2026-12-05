@@ -439,21 +439,20 @@ fn erfc_direct(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     let p9 = c9 + z * c10;
     let p = (p3 + z2 * p5) + z4 * (p7 + z2 * p9 + z4 * c11);
 
-    let mut linear = 0.0;
-    let mut linear_low = 0.0;
-    a_mul_fast::<false>(&mut linear, &mut linear_low, c1, z);
-    linear_low += c1l * z;
-    let mut quadratic = 0.0;
-    let mut quadratic_low = 0.0;
-    a_mul_fast::<false>(&mut quadratic, &mut quadratic_low, c2, z2);
-    quadratic_low += c2l * z2 + c2 * super::utils::square_err_approx::<false>(z, z2);
-
-    let mut e = 0.0;
-    let t = fasttwosum(c0, linear, &mut e);
-    let mut te = 0.0;
-    let t = fasttwosum(t, quadratic, &mut te);
-    *h = fasttwosum(t, (z * z2) * p, l);
-    *l += (e + te) + (c0l + linear_low + quadratic_low);
+    // Truncate x to 21 significant bits. Since x >= 2, zh is a
+    // multiple of 2^-19. The scaled |c1| and c2 are at least 4 and 8
+    // respectively, so the truncated coefficients are multiples of
+    // 2^-32 and 2^-12. The leading products and their sum with c0
+    // lie on the 2^-51 grid and have magnitudes below 4.
+    let xh = f64::from_bits(bits & (!0u64 << 32));
+    let zh = xh - center;
+    let zl = x - xh;
+    let linear = c1 * zh;
+    let quadratic = c2 * (zh * zh);
+    let linear_low = c1 * zl + c1l * z;
+    let quadratic_low = (c2 * (z + zh)) * zl + c2l * z2;
+    *h = (c0 + linear) + quadratic;
+    *l = (c0l + linear_low) + (quadratic_low + (z * z2) * p);
 
     // Integrating erfc'(c) exp(-2cz - z²) bounds the omitted terms:
     // |2cz| <= 1/8 and z² <= 2^-12 give a tail below 2^-62 erfc(c).
