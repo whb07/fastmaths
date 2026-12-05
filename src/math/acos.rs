@@ -80,5 +80,5 @@ fn acos_large<const HW: bool>(x: f64, ax: f64, ux: u64) -> f64 {
         let r = fasttwosum(PI_HI, -2.0 * h, &mut e);
         (r, e + mla::<HW>(-2.0, l, PI_LO))
     };
-    finish_half_angle::<true>(x, rh, rl)
+    finish_half_angle::<true, HW>(x, rh, rl)
 }

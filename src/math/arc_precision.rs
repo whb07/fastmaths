@@ -4,6 +4,8 @@ use super::arch::{Rounding, rounding_mode};
 use super::fixed::Fixed;
 use super::utils::rounds_to_nearest;
 
+const RELATIVE_ERROR: f64 = f64::from_bits(0x3c00_0000_0000_0000); // 2^-63
+
 // floor(pi * 2^192), least significant word first.
 const PI: [u64; 4] = [
     0xa409_3822_299f_31d0,
@@ -21,7 +23,12 @@ pub(super) fn finish<const ACOS: bool, const RN: bool>(x: f64, hi: f64, lo: f64)
     if RN {
         return hi + lo;
     }
-    let error = hi.abs() * f64::from_bits(0x3c00_0000_0000_0000);
+    finish_interval::<ACOS>(x, hi, lo, RELATIVE_ERROR)
+}
+
+#[inline(always)]
+fn finish_interval<const ACOS: bool>(x: f64, hi: f64, lo: f64, relative_error: f64) -> f64 {
+    let error = hi.abs() * relative_error;
     let lower = hi + (lo - error);
     let upper = hi + (lo + error);
     if lower == upper {
@@ -33,11 +40,20 @@ pub(super) fn finish<const ACOS: bool, const RN: bool>(x: f64, hi: f64, lo: f64)
 // The half-angle reduction finds the nearest table point with integer
 // arithmetic, so it can share the kernel across rounding modes.
 #[inline(always)]
-pub(super) fn finish_half_angle<const ACOS: bool>(x: f64, hi: f64, lo: f64) -> f64 {
+pub(super) fn finish_half_angle<const ACOS: bool, const HW: bool>(x: f64, hi: f64, lo: f64) -> f64 {
     if rounds_to_nearest() {
         hi + lo
     } else {
-        finish::<ACOS, false>(x, hi, lo)
+        // The approximate reciprocal contributes less than 2^-63
+        // relative to 2 asin(s). The subtraction in asin can amplify
+        // that error by at most two. Allow for the polynomial and
+        // arithmetic errors as well.
+        let relative_error = if HW && cfg!(target_arch = "x86_64") {
+            f64::from_bits(0x3c20_0000_0000_0000) // 2^-61
+        } else {
+            RELATIVE_ERROR
+        };
+        finish_interval::<ACOS>(x, hi, lo, relative_error)
     }
 }
 

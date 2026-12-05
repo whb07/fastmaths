@@ -13,6 +13,8 @@
 
 use super::arc_precision::{finish, finish_half_angle};
 use super::invtrig_data::ASIN_G;
+#[cfg(target_arch = "x86_64")]
+use super::invtrig_data::ASIN_G_GRID;
 use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, split_26};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
 
@@ -32,7 +34,7 @@ fn square_residual<const HW: bool>(h: f64, z: f64) -> f64 {
 }
 
 /// g(w) = asin(sqrt(w)) / sqrt(w) for w = wh + wl in [0, 1/4] (|wl| <=
-/// ULP(wh)), as an unevaluated sum (h, l) with h in [1, 2 pi / 6].
+/// ULP(wh)), as an unevaluated sum (h, l).
 ///
 /// `s` is wh + 2^44 rounded (the caller may fold the addition into an
 /// earlier operation): with ULP(2^44) = 2^-8 it rounds wh to c, a multiple
@@ -58,6 +60,10 @@ fn asin_g_dd<const HW: bool, const RN: bool>(wh: f64, wl: f64, s: f64) -> (f64, 
 
 #[inline(always)]
 fn asin_g_at<const HW: bool>(d: f64, wl: f64, j: usize) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    if HW {
+        return asin_g_grid(d, wl, j);
+    }
     let d2 = d * d;
     let g = &ASIN_G[j];
     // G2 + G3 d + ... + G6 d^4 (Estrin).
@@ -87,6 +93,28 @@ fn asin_g_at<const HW: bool>(d: f64, wl: f64, j: usize) -> (f64, f64) {
     (hi, mla::<HW>(d2, q, early))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn asin_g_grid(d: f64, wl: f64, j: usize) -> (f64, f64) {
+    // The bias rounds d to the 2^-14 grid in the active mode.
+    // The slope is a multiple of 2^-11, making the product and its
+    // sum with the leading constant exact on the 2^-25 grid.
+    const BIAS: f64 = 412_316_860_416.0; // 1.5 * 2^38
+    let dh = (d + BIAS) - BIAS;
+    let dl = d - dh;
+    let g = &ASIN_G_GRID[j];
+    let hi = mla::<true>(g[2], dh, g[0]);
+    let early = mla::<true>(g[2], dl, mla::<true>(g[3], d, g[1]));
+    let d2 = d * d;
+    let q = mla::<true>(
+        d2,
+        mla::<true>(d2, g[8], mla::<true>(d, g[7], g[6])),
+        mla::<true>(d, g[5], g[4]),
+    );
+    let derivative = wl * mla::<true>(2.0 * g[4], d, g[2] + g[3]);
+    (hi, mla::<true>(d2, q, early + derivative))
+}
+
 /// The table point next to c towards w (one step from c, which is one step
 /// from the nearest point). Only a directed rounding mode (or a tie broken
 /// the other way) leads here; as a branch the check adds no latency to the
@@ -111,17 +139,41 @@ pub(super) fn asin_small_dd<const HW: bool, const RN: bool>(a: f64) -> (f64, f64
     (h, mla::<HW>(a, gl, mul_err_approx::<HW>(a, gh, h)))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn recip_sqrt_half(z: f64) -> f64 {
+    use core::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+    // RSQRTSS has relative error at most 1.5 * 2^-12. The argument
+    // 4 z is in [2^-52, 1], so binary32 conversion adds at most 2^-23
+    // relative error before taking the reciprocal square root.
+    // SAFETY: x86-64 always has SSE.
+    f64::from(unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss((4.0 * z) as f32))) })
+}
+
 /// asin(s) for s = sqrt((1 - a) / 2), 1/2 <= a < 1, as an unevaluated sum.
 /// asin(a) = pi/2 - 2 asin(s) and acos(a) = 2 asin(s).
 #[inline(always)]
 pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     // z = (1 - a) / 2 is exact in every rounding mode.
-    let z = (1.0 - a) * 0.5;
+    let z = mla::<HW>(-0.5, a, 0.5);
     // In this binade, the encoding is spaced by 2^-53. Round
     // z * 256 = distance * 2^-46 to the nearest index, ties upwards.
     let distance = 1.0f64.to_bits() - a.to_bits();
-    let j = ((distance + (1 << 45)) >> 46) as usize;
-    let (gh, gl) = asin_g_at::<HW>(z - (j as f64) * (1.0 / 256.0), 0.0, j.min(64));
+    let j = ((distance + (1 << 45)) >> 46) as u32;
+    let d = z - f64::from(j) * (1.0 / 256.0);
+    let (gh, gl) = asin_g_at::<HW>(d, 0.0, j.min(64) as usize);
+    #[cfg(target_arch = "x86_64")]
+    if HW {
+        // Start the reciprocal estimate in parallel with the square root.
+        // Only the small correction (z - sh^2) / (2 sh) uses the estimate.
+        let scale = recip_sqrt_half(z) * gh;
+        let sh = sqrt(z);
+        let resid = square_residual::<HW>(sh, z);
+        let h = sh * gh;
+        let low = mla::<HW>(sh, gl, mul_err_approx::<HW>(sh, gh, h));
+        return (h, mla::<HW>(resid, scale, low));
+    }
+
     let sh = sqrt(z);
     // Dividing by 2 sh after the square root: dividing by 2 z while it is in
     // flight (sl = (z - sh^2) sh / (2 z)) shortened the latency a little but
@@ -198,5 +250,5 @@ fn asin_large<const HW: bool>(x: f64, ax: f64, ux: u64) -> f64 {
     let mut e = 0.0;
     let rh = fasttwosum(pio2_hi, scale * h, &mut e);
     let rl = mla::<HW>(scale, l, e + pio2_lo);
-    finish_half_angle::<false>(x, rh, rl)
+    finish_half_angle::<false, HW>(x, rh, rl)
 }

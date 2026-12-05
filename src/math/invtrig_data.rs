@@ -2157,3 +2157,21 @@ pub(super) const ASIN_G: [[f64; 9]; 65] = [
         f64::from_bits(0x3fb6_61e7_3302_0405),
     ],
 ];
+
+// Truncate G0 to a multiple of 2^-25 and G1 to a multiple of 2^-11.
+#[cfg(target_arch = "x86_64")]
+pub(super) static ASIN_G_GRID: [[f64; 9]; 65] = {
+    let mut grid = ASIN_G;
+    let mut i = 0;
+    while i < grid.len() {
+        let g = &mut grid[i];
+        let h0 = ((g[0] * 33_554_432.0) as i32 as f64) * (1.0 / 33_554_432.0);
+        let h1 = ((g[2] * 2048.0) as i32 as f64) * (1.0 / 2048.0);
+        g[1] = g[0] - h0 + g[1];
+        g[3] = g[2] - h1 + g[3];
+        g[0] = h0;
+        g[2] = h1;
+        i += 1;
+    }
+    grid
+};
