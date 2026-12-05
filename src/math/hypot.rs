@@ -5,7 +5,6 @@
 //! which is formed exactly (double-double) with or without FMA.
 
 use super::{mla, mul_err, residual, sqrt, two_sum};
-use core::hint::black_box;
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
 const LARGE_VAL: f64 = f64::from_bits(0x5fe0_0000_0000_0000); // 2^511
@@ -136,7 +135,7 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     if t != v - s {
         // Inexact: (v - C) * SCALE below is exact and would not raise
         // UNDERFLOW (nor INEXACT, if nothing before did).
-        black_box(black_box(f64::from_bits(1)) * 0.5);
+        super::utils::raise_underflow();
     }
     (v - C) * SCALE
 }

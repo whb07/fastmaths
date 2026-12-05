@@ -127,6 +127,14 @@ pub(crate) fn domain_nan2(x: f64, y: f64) -> f64 {
 
 static OVERFLOW_SCALE: f64 = f64::from_bits(0x7e70_0000_0000_0000); // 2^999
 static UNDERFLOW_SCALE: f64 = f64::from_bits(0x0170_0000_0000_0000); // 2^-999
+static ZERO: f64 = 0.0;
+
+/// Divide a finite nonzero value by zero, preserving its sign and raising DIVBYZERO.
+#[inline(always)]
+pub(super) fn div_by_zero(x: f64) -> f64 {
+    // SAFETY: a read of a valid static. Keep the division at run time.
+    x / unsafe { core::ptr::read_volatile(&ZERO) }
+}
 
 /// An overflowing result, rounded in the current mode (+-inf, or +-DBL_MAX
 /// when rounding toward zero), raising OVERFLOW and INEXACT. The volatile
@@ -145,6 +153,15 @@ pub(crate) fn underflow(negative: bool) -> f64 {
     // SAFETY: a read of a valid static.
     let t = unsafe { core::ptr::read_volatile(&UNDERFLOW_SCALE) };
     (if negative { -t } else { t }) * UNDERFLOW_SCALE
+}
+
+/// Raise UNDERFLOW and INEXACT when the result was rounded separately.
+#[cold]
+#[inline(never)]
+pub(super) fn raise_underflow() {
+    let mut sink = 0.0;
+    // SAFETY: a write to a valid local. Keep the product even though its value is unused.
+    unsafe { core::ptr::write_volatile(&mut sink, underflow(false)) };
 }
 
 /// Exact fused multiply-add for code specialised on `HW` (see `mla`): the

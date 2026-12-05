@@ -74,7 +74,7 @@ fn log1p_tiniest(x: f64) -> f64 {
     if x.abs() < f64::MIN_POSITIVE {
         // A subnormal result is tiny and inexact: raise UNDERFLOW (as glibc
         // does) even when the scaling back happens to be exact.
-        core::hint::black_box(core::hint::black_box(f64::from_bits(1)) * 0.5);
+        super::utils::raise_underflow();
     }
     t * DOWN
 }

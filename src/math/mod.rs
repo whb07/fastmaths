@@ -389,6 +389,29 @@ mod tests {
             assert_eq!(result, expected, "erfc({x:e})");
             assert_eq!(flags, expected_flags, "erfc({x:e})");
         }
+        for f in [atanh as fn(f64) -> f64, erfc] {
+            let snan = f64::from_bits(0x7ff0_0000_0000_0123);
+            let (result, flags) = with_ieee_flags(|| f(black_box(snan)));
+            assert_eq!(result.to_bits(), 0x7ff8_0000_0000_0123);
+            assert_eq!(flags, INVALID);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn log1p_and_hypot_raise_underflow_for_inexact_subnormals() {
+        use core::hint::black_box;
+        use test_fenv::with_ieee_flags;
+
+        const UNDERFLOW_AND_INEXACT: u32 = 16 | 32;
+        let tiny = f64::from_bits(1);
+        let (result, flags) = with_ieee_flags(|| log1p(black_box(tiny)));
+        assert_eq!(result.to_bits(), 1);
+        assert_eq!(flags, UNDERFLOW_AND_INEXACT);
+
+        let (result, flags) = with_ieee_flags(|| hypot(black_box(tiny), black_box(tiny)));
+        assert_eq!(result.to_bits(), 1);
+        assert_eq!(flags, UNDERFLOW_AND_INEXACT);
     }
 
     /// A flag is spurious if the result rules it out: OVERFLOW with a finite

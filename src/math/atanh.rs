@@ -6,8 +6,8 @@
 
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
+use super::utils::div_by_zero;
 use super::{asdouble, copysign, fasttwosum, fma_t, mla, mul_err, residual, two_sum};
-use core::hint::black_box;
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
 const SMALL_BITS: u64 = 0x3fd0_0000_0000_0000; // 0x1p-2
@@ -113,11 +113,10 @@ fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
 #[inline(never)]
 fn atanh_special(x: f64, aix: u64) -> f64 {
     if aix == ONE_BITS {
-        return x / black_box(0.0);
+        return div_by_zero(x);
     }
     if aix > INF_BITS {
-        // Adding zero quiets a signaling NaN without risking overflow.
-        return x + 0.0;
+        return x + x;
     }
     // Raise INVALID for finite inputs outside [-1, 1] and for infinities.
     0.0 / (x + -x)

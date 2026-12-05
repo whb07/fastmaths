@@ -8,7 +8,6 @@ use super::{
     asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
 };
 use super::{erf_data, erfc_data};
-use core::hint::black_box;
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
 const INF_BITS: u64 = f64::INFINITY.to_bits();
@@ -605,20 +604,21 @@ fn cr_erfc_accurate<const HW: bool>(x: f64) -> f64 {
 fn erfc_large(x: f64) -> f64 {
     let at = x.to_bits() & !SIGN_MASK;
     if at > INF_BITS {
-        return x + 0.0;
+        return x + x;
     }
     if x.is_sign_negative() {
         if at == INF_BITS {
             return 2.0;
         }
-        // Keep the subtraction at run time to raise INEXACT.
-        return 2.0 - black_box(f64::from_bits(0x3c90_0000_0000_0000));
+        static QUARTER_ULP: f64 = f64::from_bits(0x3c90_0000_0000_0000);
+        // SAFETY: a read of a valid static. Keep the subtraction at run time
+        // so that the result rounds in the current mode and raises INEXACT.
+        return 2.0 - unsafe { core::ptr::read_volatile(&QUARTER_ULP) };
     }
     if at == INF_BITS {
         return 0.0;
     }
-    // The tiny positive result rounds to zero, raising UNDERFLOW and INEXACT.
-    black_box(f64::from_bits(1)) * 0.25
+    super::underflow(false)
 }
 
 /// The complementary error function, 1 - erf(x), accurate also where it is tiny.
