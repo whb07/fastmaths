@@ -11,6 +11,8 @@
 //! Optional: a substring filter as the first argument, and
 //! FASTMATHS_MAX_RATIO=<r> to exit non-zero when a fastmaths/glibc ratio
 //! (throughput or latency) exceeds r.
+//! Set FASTMATHS_BENCH_RANGES=1 to include the narrower and wider input ranges
+//! discussed in HANDOFF.md.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -71,6 +73,7 @@ fn main() {
     let max_ratio: Option<f64> = std::env::var("FASTMATHS_MAX_RATIO")
         .ok()
         .and_then(|v| v.parse().ok());
+    let extended_ranges = std::env::var("FASTMATHS_BENCH_RANGES").as_deref() == Ok("1");
     let libm = std::env::var_os("FASTMATHS_GLIBC_LIBM").unwrap_or_else(|| "libm.so.6".into());
     let lib = unsafe { libloading::Library::new(&libm) }
         .unwrap_or_else(|err| panic!("cannot load glibc libm {libm:?}: {err}"));
@@ -106,6 +109,20 @@ fn main() {
         ("lgamma", fastmaths::lgamma, "lgamma", 0.1, 50.0),
         ("tgamma", fastmaths::tgamma, "tgamma", 0.1, 50.0),
     ];
+    let unary_ranges: [(&str, F1, &str, f64, f64); 6] = [
+        (
+            "expm1_tiny",
+            fastmaths::expm1,
+            "expm1",
+            -1.0 / 128.0,
+            1.0 / 128.0,
+        ),
+        ("expm1_wide", fastmaths::expm1, "expm1", -38.0, 40.0),
+        ("erfc_negative", fastmaths::erfc, "erfc", -4.0, 0.0),
+        ("erfc_near", fastmaths::erfc, "erfc", 0.0, 2.0),
+        ("erfc_direct", fastmaths::erfc, "erfc", 2.0, 8.0),
+        ("erfc_tail", fastmaths::erfc, "erfc", 8.0, 10.0),
+    ];
     let binary: [(&str, F2, &str, f64, f64, f64, f64); 5] = [
         ("atan2", fastmaths::atan2, "atan2", -10.0, 10.0, -10.0, 10.0),
         ("hypot", fastmaths::hypot, "hypot", -1e3, 1e3, -1e3, 1e3),
@@ -119,6 +136,26 @@ fn main() {
             1e6,
             0.5,
             100.0,
+        ),
+    ];
+    let binary_ranges: [(&str, F2, &str, f64, f64, f64, f64); 2] = [
+        (
+            "hypot_large",
+            fastmaths::hypot,
+            "hypot",
+            -1e300,
+            1e300,
+            -1e300,
+            1e300,
+        ),
+        (
+            "hypot_tiny",
+            fastmaths::hypot,
+            "hypot",
+            -1e-310,
+            1e-310,
+            -1e-310,
+            1e-310,
         ),
     ];
 
@@ -139,7 +176,11 @@ fn main() {
     };
     let wanted = |name: &str| filter.as_ref().is_none_or(|f| name.contains(f.as_str()));
     let zeros = vec![0.0; N];
-    for (i, (name, f, sym, lo, hi)) in unary.into_iter().enumerate() {
+    let unary_ranges = extended_ranges
+        .then_some(unary_ranges)
+        .into_iter()
+        .flatten();
+    for (i, (name, f, sym, lo, hi)) in unary.into_iter().chain(unary_ranges).enumerate() {
         if !wanted(name) {
             continue;
         }
@@ -149,7 +190,13 @@ fn main() {
         let glibc = time(&|x, _| unsafe { g(x) }, &xs, &zeros);
         report(name, fast, glibc);
     }
-    for (i, (name, f, sym, xlo, xhi, ylo, yhi)) in binary.into_iter().enumerate() {
+    let binary_ranges = extended_ranges
+        .then_some(binary_ranges)
+        .into_iter()
+        .flatten();
+    for (i, (name, f, sym, xlo, xhi, ylo, yhi)) in
+        binary.into_iter().chain(binary_ranges).enumerate()
+    {
         if !wanted(name) {
             continue;
         }
