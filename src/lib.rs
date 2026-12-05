@@ -5601,6 +5601,50 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn lgamma_rounds_near_overflow() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        for bits in 0x7f57_54d9_278b_51a5..=0x7f57_54d9_278b_51a9 {
+            let x = f64::from_bits(bits);
+            let reference = Float::with_val(MPFR_PREC, x).ln_gamma();
+            for (mode, round) in [
+                (FE_TONEAREST, Round::Nearest),
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let got = with_rounding_mode(mode, || {
+                    let calculate = || fastmaths::lgamma(black_box(x));
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let (result, flags) = crate::math::test_fenv::with_ieee_flags(calculate);
+                        let expected = if bits >= 0x7f57_54d9_278b_51a8 {
+                            0x28
+                        } else {
+                            0x20
+                        };
+                        assert_eq!(flags, expected, "lgamma({x:e}) in mode {mode:#x}");
+                        result
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    calculate()
+                });
+                assert_eq!(
+                    got.to_bits(),
+                    reference.to_f64_round(round).to_bits(),
+                    "lgamma({x:e}) in mode {mode:#x}"
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "mpfr")]
     #[test]
     fn lgamma_tgamma_matches_reference_ulps() {

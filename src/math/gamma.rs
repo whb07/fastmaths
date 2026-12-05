@@ -5910,11 +5910,15 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
     if nx >= 0xfeaea9b24f16a34c {
         // |x| >= 0x1.006df1bfac84ep+1015
         *signgamp = 1;
-        if t == 0x7f5754d9278b51a6 {
-            return f64::from_bits(0x7feffffffffffffe) - f64::from_bits(0x7c80000000000000); // 0x1.ffffffffffffep+1023 - 0x1p+969
-        }
-        if t == 0x7f5754d9278b51a7 {
-            return f64::from_bits(0x7fefffffffffffff) - f64::from_bits(0x7c80000000000000); // 0x1.fffffffffffffp+1023 - 0x1p+969
+        const LAST_FINITE_INPUT: u64 = 0x7f57_54d9_278b_51a7;
+        if (LAST_FINITE_INPUT - 1..=LAST_FINITE_INPUT).contains(&t) {
+            // Both results lie a fraction of an ULP below their
+            // round-to-nearest values and above the midpoint.
+            let hi = f64::from_bits(f64::MAX.to_bits() - (LAST_FINITE_INPUT - t));
+            static QUARTER_ULP: f64 = f64::from_bits(0x7c80_0000_0000_0000);
+            // SAFETY: a read of a valid static. Perform the subtraction
+            // in the active mode at run time and raise INEXACT.
+            return hi - unsafe { core::ptr::read_volatile(&QUARTER_ULP) };
         }
         if nx >= ((0x7ffu64) << 53) {
             if nx == ((0x7ffu64) << 53) {
