@@ -90,6 +90,41 @@ fn exact(h: f64) -> f64 {
     h
 }
 
+/// Exact norm of two ordered normal magnitudes, if representable. Used
+/// only after scaling extreme inputs, where the integer work is cold.
+#[cold]
+#[inline(never)]
+fn exact_scaled_norm(ax: f64, ay: f64) -> Option<f64> {
+    const FRACTION: u64 = (1 << 52) - 1;
+    let x = ax.to_bits();
+    let y = ay.to_bits();
+    let xe = (x >> 52) as u32;
+    let d = xe - (y >> 52) as u32;
+    let m = (x & FRACTION) | (1 << 52);
+    let n = (y & FRACTION) | (1 << 52);
+    // In units of ulp(ax), both ax and a representable norm are integers.
+    // Their squared difference is an integer only if ay is an integer too.
+    if d > n.trailing_zeros() {
+        return None;
+    }
+    let n = n >> d;
+    // Divide both by their common power of two. The even leg must be
+    // divisible by 4 since the only square residues mod 8 are 0, 1 and 4.
+    if m.trailing_zeros().abs_diff(n.trailing_zeros()) < 2 {
+        return None;
+    }
+    let m = u128::from(m);
+    let n = u128::from(n);
+    let sum = m * m + n * n;
+    let root = sum.isqrt();
+    // A 54-bit root is representable only on the next binade's grid.
+    if root * root != sum || (root >> 53 != 0 && root & 1 != 0) {
+        return None;
+    }
+    let ulp = f64::from_bits(u64::from(xe - 52) << 52);
+    Some(root as u64 as f64 * ulp)
+}
+
 /// kernel(ax, ay) * SCALE for ax, ay scaled up by 1/SCALE, rounded once.
 /// A result in the subnormal range rounded first to 53 bits and then to
 /// the subnormal grid could be off by 0.75 ULP rounding to nearest; there
@@ -98,6 +133,9 @@ fn exact(h: f64) -> f64 {
 #[cold]
 fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     const C: f64 = f64::from_bits(0x2590_0000_0000_0000); // 2^-422
+    if let Some(norm) = exact_scaled_norm(ax, ay) {
+        return norm * SCALE;
+    }
     let (h, n) = kernel_parts::<HW>(ax, ay);
     if n == 0.0 {
         return exact(h) * SCALE; // h * SCALE is the result, rounded once
@@ -163,7 +201,11 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         if ay <= ax * R27 {
             return ax + f64::min(ay, ax * EPS60);
         }
-        return kernel::<HW>(ax * SCALE, ay * SCALE) / SCALE;
+        let (ax, ay) = (ax * SCALE, ay * SCALE);
+        if let Some(norm) = exact_scaled_norm(ax, ay) {
+            return norm / SCALE;
+        }
+        return kernel::<HW>(ax, ay) / SCALE;
     }
     if ay < TINY_VAL {
         if ax > TINY_VAL * TWO29 {
@@ -269,6 +311,31 @@ mod directed_tests {
         for x in [f64::from_bits(0x0009_3540_a9ca_1f17), 3.0, 1e300] {
             for mode in MODES {
                 assert_eq!(in_mode(mode, x, 0.0), x);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hypot_exact_scaled_results_raise_no_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        for (m, k) in [(35553u64, 31509u64), (44812, 41361)] {
+            for scale in [f64::from_bits(1), 2f64.powi(-539), 2f64.powi(900)] {
+                let x = (m * m - k * k) as f64 * scale;
+                let y = (2 * m * k) as f64 * scale;
+                let norm = (m * m + k * k) as f64 * scale;
+                for mode in MODES {
+                    unsafe { fesetround(mode) };
+                    let (got, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(y)));
+                    unsafe { fesetround(MODES[0]) };
+                    assert_eq!(
+                        got.to_bits(),
+                        norm.to_bits(),
+                        "hypot({x:e}, {y:e}) mode {mode:#x}"
+                    );
+                    assert_eq!(flags, 0, "hypot({x:e}, {y:e}) mode {mode:#x}");
+                }
             }
         }
     }
