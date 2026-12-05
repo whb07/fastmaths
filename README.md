@@ -35,7 +35,7 @@ Measured against MPFR (true error in ULP):
   `cbrt`, `sqrt` and `fma` are correctly rounded; the rounding, scaling,
   remainder, min/max and classification functions are exact.
 - **Directed rounding modes:** most functions within 1 ULP. The functions
-  `exp2`, `exp10`, `pow`, `sinh`, `cosh` and `tgamma` reach about
+  `pow`, `sinh`, `cosh` and `tgamma` reach about
   1.015 ULP, and `ln`/`log2`/`log10`/`log1p`/`asinh`/`acosh`/`atanh` about
   1.005 (glibc: up to 1.2 and 2.9). `sin`/`cos`/`tan` round to nearest in
   every mode, as glibc's do (within 0.6 ULP). The exact functions stay

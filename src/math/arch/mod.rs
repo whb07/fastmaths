@@ -33,6 +33,12 @@ pub(crate) enum Rounding {
     TowardZero,
 }
 
+pub(crate) const HAS_ROUNDING_MODE: bool = cfg!(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2"),
+    target_arch = "aarch64"
+));
+
 /// The current rounding direction, read from the control register (no
 /// floating-point operation, so no exception flag is raised). Targets
 /// without a readable mode (e.g. wasm, which only rounds to nearest)

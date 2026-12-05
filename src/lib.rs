@@ -12,7 +12,7 @@
 //! Accuracy, measured against MPFR: in round-to-nearest every function is
 //! within 1 ULP (most within about 0.5, several correctly rounded); in the
 //! directed rounding modes most are within 1 ULP, while
-//! `exp2`, `exp10`, `pow`, `sinh`, `cosh` and `tgamma` reach about
+//! `pow`, `sinh`, `cosh` and `tgamma` reach about
 //! 1.015 and the logarithms and inverse hyperbolics up to about 1.005 (glibc:
 //! up to 1.2 and 2.9). `sin`/`cos`/`tan` round to nearest in every mode, as
 //! glibc's do (within 0.6 ULP). The exact
@@ -3374,7 +3374,7 @@ mod tests {
         match name {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
-            "exp2" | "exp10" | "pow" | "sinh" | "cosh" | "tgamma" => 1.02,
+            "pow" | "sinh" | "cosh" | "tgamma" => 1.02,
             "log1p" => 1.005,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
@@ -3418,14 +3418,14 @@ mod tests {
                 fastmaths::exp2,
                 mpfr_exp2_f64,
                 (-1074.0, 1023.9, false, false),
-                1.02,
+                1.0,
             ), // glibc 1.21
             (
                 "exp10",
                 fastmaths::exp10,
                 mpfr_exp10_f64,
                 (-323.0, 308.2, false, false),
-                1.02,
+                1.0,
             ), // glibc 1.13
             (
                 "expm1",
@@ -6898,33 +6898,68 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    fn exp_directed_rounding_at_reduction_and_exponent_boundaries() {
+    fn directed_rounding_at_exponential_range_boundaries() {
         use core::hint::black_box;
         use rug::float::Round;
 
-        for center in [
-            -745.133_219_101_941_1f64,
-            -708.396_418_532_264_1,
-            -600.0,
-            -core::f64::consts::LN_2,
-            core::f64::consts::LN_2,
-            600.0,
-            709.782_712_893_384,
-        ] {
-            for offset in -32..=32 {
-                let x = f64::from_bits(center.to_bits().wrapping_add_signed(offset));
-                let expected = Float::with_val(MPFR_PREC, x).exp();
-                for (mode, round) in [
-                    (FE_DOWNWARD, Round::Down),
-                    (FE_UPWARD, Round::Up),
-                    (FE_TOWARDZERO, Round::Zero),
-                ] {
-                    let actual = with_rounding_mode(mode, || fastmaths::exp(black_box(x)));
-                    assert_eq!(
-                        actual.to_bits(),
-                        expected.to_f64_round(round).to_bits(),
-                        "exp({x:e}) in {mode:#x}"
-                    );
+        type Case = (
+            &'static str,
+            fn(f64) -> f64,
+            fn(Float) -> Float,
+            &'static [f64],
+        );
+        let cases: [Case; 3] = [
+            (
+                "exp",
+                fastmaths::exp,
+                Float::exp,
+                &[
+                    -745.133_219_101_941_1,
+                    -708.396_418_532_264_1,
+                    -600.0,
+                    -core::f64::consts::LN_2,
+                    core::f64::consts::LN_2,
+                    600.0,
+                    709.782_712_893_384,
+                ],
+            ),
+            (
+                "exp2",
+                fastmaths::exp2,
+                Float::exp2,
+                &[-1075.0, -1074.0, -1022.0, -1.0, 1.0, 1024.0],
+            ),
+            (
+                "exp10",
+                fastmaths::exp10,
+                Float::exp10,
+                &[
+                    -350.0,
+                    -323.306_215_343_115_8,
+                    -307.652_655_568_588_8,
+                    1.0,
+                    22.0,
+                    308.254_715_559_916_75,
+                ],
+            ),
+        ];
+        for (name, function, reference, centers) in cases {
+            for &center in centers {
+                for offset in -32..=32 {
+                    let x = f64::from_bits(center.to_bits().wrapping_add_signed(offset));
+                    let expected = reference(Float::with_val(MPFR_PREC, x));
+                    for (mode, round) in [
+                        (FE_DOWNWARD, Round::Down),
+                        (FE_UPWARD, Round::Up),
+                        (FE_TOWARDZERO, Round::Zero),
+                    ] {
+                        let actual = with_rounding_mode(mode, || function(black_box(x)));
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_f64_round(round).to_bits(),
+                            "{name}({x:e}) in {mode:#x}"
+                        );
+                    }
                 }
             }
         }

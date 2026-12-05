@@ -4,6 +4,9 @@
 //! and a polynomial for 2^r on a small interval. Handles overflow/underflow
 //! boundaries explicitly; constants sourced from glibc/core-math.
 
+use super::arch::HAS_ROUNDING_MODE;
+use super::exp_precision::{Base, exp_directed};
+use super::utils::rounds_to_nearest;
 use super::{exp::EXP_TAB_U64, f64_from_bits, f64_to_bits, mla};
 
 /// Biased exponents of 2^-54 and 512, for the single range test.
@@ -95,7 +98,14 @@ fn exp2_impl<const HW: bool>(x: f64) -> f64 {
     let mut ki = f64_to_bits(kd);
     let kd = kd - EXP2_SHIFT;
     let mut r = x - kd;
-    if r.abs() > R_MAX {
+    if HAS_ROUNDING_MODE {
+        // Skip the inexact probe for integer x. Both the reduced argument
+        // and the fractional table index are then zero in every mode.
+        let fractional = (r.to_bits() << 1) | (ki & (N - 1));
+        if fractional != 0 && !rounds_to_nearest() {
+            return exp_directed::<HW>(x, Base::Two);
+        }
+    } else if r.abs() > R_MAX {
         (ki, r) = nearest_k(x, kd, ki, r);
     }
 

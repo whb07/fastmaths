@@ -383,14 +383,9 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
         }
     }
 
-    let checks_mode = CHECK_TINY
-        && cfg!(any(
-            target_arch = "x86_64",
-            all(target_arch = "x86", target_feature = "sse2"),
-            target_arch = "aarch64"
-        ));
+    let checks_mode = CHECK_TINY && super::arch::HAS_ROUNDING_MODE;
     if checks_mode && !super::utils::rounds_to_nearest() {
-        return exp_directed::<HW>(x);
+        return super::exp_precision::exp_directed::<HW>(x, super::exp_precision::Base::Natural);
     }
 
     // As glibc, k ignores the tail (|xtail| <= 2^-60 |x|): r just grows
@@ -432,24 +427,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (128 * N as u32) {
         return specialcase::<HW>(tmp, sbits, k as i64);
     }
-    mla::<HW>(scale, tmp, scale)
-}
-
-#[cold]
-#[inline(never)]
-fn exp_directed<const HW: bool>(x: f64) -> f64 {
-    if x.abs() < 600.0 {
-        // exp_dd's error is below 2^-58 relative, including in directed
-        // modes. Widen its interval by that amount before rounding.
-        let (hi, lo) = exp_dd::<HW>(x);
-        let error = hi * f64::from_bits(0x3c50_0000_0000_0000); // 2^-58
-        let lower = hi + (lo - error);
-        let upper = hi + (lo + error);
-        if lower == upper {
-            return lower;
-        }
-    }
-    super::exp_precision::exp_precise(x)
+    mla::<HW>(tmp, scale, scale)
 }
 
 #[inline(always)]

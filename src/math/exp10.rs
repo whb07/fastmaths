@@ -5,7 +5,9 @@
 //! exp/exp2 (`EXP_TAB_U64`); extreme results use exp2's `specialcase`.
 
 use super::exp::EXP_TAB_U64;
+use super::exp_precision::{Base, exp_directed};
 use super::exp2::specialcase;
+use super::utils::rounds_to_nearest;
 use super::{f64_from_bits, f64_to_bits};
 
 const EXP_TABLE_BITS: u32 = 7;
@@ -80,13 +82,16 @@ pub fn exp10(x: f64) -> f64 {
             return power;
         }
     }
+    if !rounds_to_nearest() {
+        return exp_directed::<false>(x, Base::Ten);
+    }
 
     let z = INVLOG10_2N * x;
     let kd = z + SHIFT;
     let mut ki = f64_to_bits(kd);
     let mut kd = kd - SHIFT;
     let mut r = x + kd * NEGLOG10_2HI_N + kd * NEGLOG10_2LO_N;
-    if r.abs() > R_MAX {
+    if !super::arch::HAS_ROUNDING_MODE && r.abs() > R_MAX {
         // Directed rounding modes round z to its floor or ceiling, leaving
         // |r| up to log10(2)/N, twice the polynomial's interval (exp10 was
         // 1.19 ULP off rounding down): step k to the nearest integer.
