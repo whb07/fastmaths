@@ -5426,7 +5426,12 @@ mod tests {
             0x3ffb_59ff_b450_828cu64, // accurate asymptotic threshold
             0x4007_1378_6d9c_7c09,    // fast asymptotic threshold
             0x4007_8d47_fabd_22a7,    // midpoint in the exp reduction grid
+            0x400a_41a4_1a41_a41b,    // asymptotic polynomial interval
             0x400a_a449_9161_cd47,    // wrap of the exp table index
+            0x400e_9131_abf0_b768,    // asymptotic polynomial interval
+            0x4012_7350_b881_2736,    // asymptotic polynomial interval
+            0x4017_afb4_8dc9_6626,    // asymptotic polynomial interval
+            0x4021_778a_191b_d685,    // asymptotic polynomial interval
             0x4024_a42b_163f_7a7d,    // hard rounding case
             0x4032_d6b0_99f5_5ea1,    // midpoint for a large negative exp argument
             25.0f64.to_bits(),        // separate-product cutoff

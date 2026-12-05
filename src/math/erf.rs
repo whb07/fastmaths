@@ -30,16 +30,8 @@ fn a_mul_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
     *lo = mul_err_approx::<HW>(a, b, *hi);
 }
 
-// Multiply a double with a double-double: a * (bh + bl). (s_mul and d_mul
-// serve only fast paths; the cross terms are ~2^-53 of the product, so a
-// separately rounded multiply adds ~2^-106 relative, far below their bounds.)
-#[inline(always)]
-fn s_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, bh: f64, bl: f64) {
-    a_mul_fast::<HW>(hi, lo, a, bh);
-    *lo = mla::<HW>(a, bl, *lo);
-}
-
-// Returns (ah + al) * (bh + bl) - (al * bl).
+// Returns (ah + al) * (bh + bl) - (al * bl). The fast path's error
+// bound covers the omitted product and the rounding of the cross terms.
 #[inline(always)]
 fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, bl: f64) {
     a_mul_fast::<HW>(hi, lo, ah, bh);
@@ -51,10 +43,8 @@ fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, 
 /// FMA. The no-FMA forms (`mla`) round the polynomial terms' products
 /// separately, which adds below 2^-81 relative to the result in
 /// cr_erf_fast (the largest, C0[5] z^2 in c5, is damped by z^4 <= 2^-16)
-/// and below 2^-95 in erfc's asymptotic polynomial (~2^-106 per cross
-/// term), against bounds of ~2^-69 and ~2^-67. The margin also covers
-/// the masked split products and the separately rounded err * |h| of
-/// erf's rounding test.
+/// against a bound of ~2^-69. The margin also covers the masked split
+/// products and the separately rounded err * |h| of erf's rounding test.
 /// (Every extra 1/64 sends more inputs to the accurate paths, which can
 /// use fully fused operations near rounding boundaries.)
 #[inline(always)]
@@ -282,8 +272,8 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
 // Approximate exp(xh + xl) as (hi + lo) times the returned power of two.
 #[inline(always)]
 fn erfc_exp_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -> f64 {
-    // SHIFT gives t unit spacing and has zero low bits. These bits of t
-    // encode k modulo a power of two, including in directed modes.
+    // SHIFT gives t unit spacing and has zero bits below the significand's
+    // leading bit. These low bits of t encode k even in directed modes.
     let t = xh * INV_LN2_N + SHIFT;
     let k = t - SHIFT;
     let ki = t.to_bits();
@@ -403,64 +393,71 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
     let scale = erfc_exp_fast::<HW>(&mut eh, &mut el, -uh, -ul);
     let yh = 1.0 / x;
-    let yl = yh * residual::<HW>(x, yh, 1.0);
-    const THRESHOLD: [f64; 6] = [
-        f64::from_bits(0x3fbd500000000000),
-        f64::from_bits(0x3fc59da6ca291ba6),
-        f64::from_bits(0x3fcbc00000000000),
-        f64::from_bits(0x3fd0c00000000000),
-        f64::from_bits(0x3fd3800000000000),
-        f64::from_bits(0x3fd6300000000000),
+    let yl = yh
+        * if HW {
+            residual::<HW>(x, yh, 1.0)
+        } else {
+            let xy = x * yh;
+            (1.0 - xy) - mul_err_approx::<HW>(x, yh, xy)
+        };
+    // Reciprocals of the polynomial's boundaries in y = 1/x, rounded
+    // upward. For f64 x the strict comparison selects y > boundary
+    // exactly, independently of the rounding of yh.
+    const THRESHOLD: [f64; 5] = [
+        f64::from_bits(0x4021778a191bd685),
+        f64::from_bits(0x4017afb48dc96626),
+        f64::from_bits(0x40127350b8812736),
+        f64::from_bits(0x400e9131abf0b768),
+        f64::from_bits(0x400a41a41a41a41b),
     ];
-    let mut i = 0usize;
-    while i < THRESHOLD.len() && yh > THRESHOLD[i] {
+    let mut i = 0;
+    while i < THRESHOLD.len() && x < THRESHOLD[i] {
         i += 1;
     }
-    let p = &erfc_data::T[i];
+    let [center, c0, c0l, c1, c1l, c2, c2l, tail @ ..] = erfc_data::T[i];
+    let [c3, c4, c5, c6, c7, c8, c9, c10, c11] = tail;
+
+    // P(u) = c0 + c1 v + v² (c2 + v T(v)), v = u - center.
+    // After centering, |v| < 0.013677 in every interval. Keep v, v²
+    // and the first three coefficients in double-double. The factors
+    // of v damp the errors in the remaining terms.
     a_mul_fast::<HW>(&mut uh, &mut ul, yh, yh);
     ul = mla::<HW>(2.0 * yh, yl, ul);
-    // P(u) = (p0 + p1) + u Q(u), Q = p2 + p3 u + ... + p9 u^7 + u^8 T(u) with
-    // T = p10 + p11 u + p12 u^2 in double, all else in double-double. Q is
-    // evaluated as a Horner scheme in u^2 over the pairs E_k = p_k + p_{k+1} u
-    // (computed off the critical path): four dependent steps instead of the
-    // eight of a Horner scheme in u, with the same double-double accuracy.
-    // In every interval |p_k| > |p_{k+1} u| and each E_k exceeds the next
-    // term, so the fast two-sums are exact.
-    let mut u2h = 0.0;
-    let mut u2l = 0.0;
-    d_mul::<HW>(&mut u2h, &mut u2l, uh, ul, uh, ul);
-    let pair = |k: usize| -> (f64, f64) {
-        let (mut ph, mut pl) = (0.0, 0.0);
-        s_mul::<HW>(&mut ph, &mut pl, p[k + 1], uh, ul);
-        let mut e = 0.0;
-        let sh = fasttwosum(p[k], ph, &mut e);
-        (sh, e + pl)
-    };
-    let t = mla::<HW>(mla::<HW>(p[12], uh, p[11]), uh, p[10]);
+    let (v, ve) = two_sum(uh, -center);
+    let mut vl = 0.0;
+    let v = fasttwosum(v, ul + ve, &mut vl);
+    let v2 = v * v;
+    let v2l = mla::<HW>(2.0 * v, vl, mul_err_approx::<HW>(v, v, v2));
+    let t3 = mla::<HW>(c4, v, c3);
+    let t5 = mla::<HW>(c6, v, c5);
+    let t7 = mla::<HW>(c8, v, c7);
+    let t9 = mla::<HW>(c10, v, c9);
+    let v4 = v2 * v2;
+    let t = mla::<HW>(c11, v2, t9);
+    let t = mla::<HW>(t, v2, t7);
+    let t = mla::<HW>(t, v4, mla::<HW>(t5, v2, t3));
+    let mut tl = 0.0;
+    let th = fasttwosum(c2, v * t, &mut tl);
+    tl += c2l;
+    let (mut qh, mut ql) = (0.0, 0.0);
+    d_mul::<HW>(&mut qh, &mut ql, th, tl, v2, v2l);
     let (mut rh, mut rl) = (0.0, 0.0);
-    s_mul::<HW>(&mut rh, &mut rl, t, u2h, u2l);
-    let (e8h, e8l) = pair(8);
+    d_mul::<HW>(&mut rh, &mut rl, c1, c1l, v, vl);
+    let mut e = 0.0;
+    let sh = fasttwosum(c0, rh, &mut e);
     let mut zl = 0.0;
-    let mut zh = fasttwosum(e8h, rh, &mut zl);
-    zl += e8l + rl;
-    for k in [6, 4, 2] {
-        d_mul::<HW>(&mut rh, &mut rl, zh, zl, u2h, u2l);
-        let (eh, el) = pair(k);
-        zh = fasttwosum(eh, rh, &mut zl);
-        zl += el + rl;
-    }
-    d_mul::<HW>(h, l, zh, zl, uh, ul);
-    zh = fasttwosum(p[0], *h, &mut zl);
-    zl += *l + p[1];
+    let zh = fasttwosum(sh, qh, &mut zl);
+    zl += (c0l + e + rl) + ql;
     d_mul::<HW>(&mut uh, &mut ul, zh, zl, yh, yl);
     d_mul::<HW>(h, l, uh, ul, eh, el);
-    // Add 2^-71 to the previous bound to cover the change in the
-    // exponential approximation. Both use compensated table products
-    // and have relative error below 2^-72.
-    (
-        fast_bound::<HW>(f64::from_bits(0x3bbf900000000000)) * *h,
-        scale,
-    )
+
+    // The original polynomial's relative approximation error is < 2^-71.
+    // Bounding the tail operations by one ULP at each interval's maximum
+    // |v|, including coefficient rounding and omission of vl, adds
+    // < 2^-69. The exponential adds < 2^-73. Its low part contains the
+    // cubic and higher terms, so allow another 2^-74 for the products
+    // and interval check. The reciprocal correction adds < 2^-98.
+    (f64::from_bits(0x3bb0_0000_0000_0000) * *h, scale) // 2^-68
 }
 
 // Return the absolute error bound in the working scale and the factor
