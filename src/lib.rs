@@ -5357,6 +5357,7 @@ mod tests {
             1000.0,
             saturation.next_down(),
             saturation,
+            f64::from_bits(0x3fda_aafa_9406_7678),
             f64::from_bits(0x3fd2_cf53_8833_87fc),
             f64::from_bits(0x3fcd_3822_a39a_36c4),
             f64::from_bits(0x3fcd_a8a1_7aae_83e0),

@@ -113,11 +113,20 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
     // 1 - 2 / (e^(2|x|) + 1) with the denominator from exp's double-double
     // core and the quotient corrected by its residual.
     let (h, l) = exp_add_dd::<HW, 0>(2.0 * ax, 1.0);
-    let mut lo = 0.0;
-    let hi = fasttwosum(h, l, &mut lo);
-    let inv = 1.0 / hi;
+    let inv = 1.0 / h;
     let q = -2.0 * inv;
-    let ql = (residual::<HW>(q, hi, -2.0) - q * lo) * inv;
+    let rem = if HW {
+        residual::<HW>(q, h, -2.0)
+    } else {
+        let product = q * h;
+        (-2.0 - product) - mul_err_approx::<false>(q, h, product)
+    };
+    // The denominator's low part contains the cubic exponential term,
+    // so |l/h| can approach 2^-25. Applying the residual with 1/h alone
+    // can miss several ULPs. Use (1/h)(1 - l/h) to include the quadratic
+    // correction, with remaining relative error of order |l/h|^3.
+    let corrected_inverse = inv * mla::<HW>(-l, inv, 1.0);
+    let ql = (rem - q * l) * corrected_inverse;
     let mut e = 0.0;
     let r = fasttwosum(1.0, q, &mut e);
     signed_sum(r, e + ql, x.to_bits() & SIGN_MASK)
