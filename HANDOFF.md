@@ -49,6 +49,11 @@ The numerical review starts at `75dcfa8`.
 - `566dfb4` uses side-effecting assembly for public hardware `fma` and `sqrt` and removes incorrect flag and purity annotations from the assembly used by internal FMA operations. Exception flags remain observable when callers discard the result. [Rust Reference, rules for inline assembly](https://doc.rust-lang.org/reference/inline-assembly.html#rules-for-inline-assembly)
 - `cc34d8a` groups the quadratic and higher terms of the software-FMA `erf` polynomial. The compensated constant and linear terms keep their precision. The rounding check accounts for the magnitude of the grouped terms, which also improves the `erfc` path that uses this polynomial.
 - `e81b11f` checks the ordinary software-FMA `hypot` range with unsigned offsets and uses scalar SSE2 minimum and maximum to order the squares for compensation on x86-64.
+- `29fcec5` rounds tiny `expm1` inputs with a scaled positive perturbation and raises the IEEE range flags at the subnormal boundary.
+- `fe05265` shortens the shared exponential reduction for `expm1` and `tanh`. It uses masked product residuals when FMA is unavailable and reuses the compensated square from `hypot`.
+- `6d73986` rounds the signed `tanh` quotient and finite saturation in the active mode. It raises the flags for tiny and saturated finite results and uses a fixed-point series when the small polynomial's interval crosses a rounding boundary. `464191a` avoids normalizing the denominator before division by using a quadratic quotient correction.
+- `2c66709` uses a shared scaled addition to round tiny `asin`, `sinh`, and `atanh` results and raise `INEXACT` and, where appropriate, `UNDERFLOW`.
+- `084d256` reuses the exponent reduction for the exact-cube prefilter, checks the rounding boundaries from the significand bits, and uses masked product residuals in the fast Newton step without FMA.
 
 ## Benchmark
 
@@ -222,6 +227,17 @@ With glibc's FMA, FMA4, and AVX2 dispatch disabled via `GLIBC_TUNABLES=glibc.cpu
 
 The largest throughput increases relative to `75dcfa8` in the full benchmark were generic `sinh` at 6.03 → 7.39 ns/call, native `sinh` at 5.70 → 6.58, software-FMA `ln` at 4.14 → 4.76, and generic `cbrt` at 10.16 → 11.66. Glibc measured 12.18, 12.18, 4.29, and 10.12 ns/call, respectively. Both `sinh` configurations improved latency.
 
+The full benchmark at `084d256` measured the following median times in ns/call relative to `75dcfa8`, with glibc in parentheses.
+
+| Function and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `expm1` throughput | 5.83 → 5.55 (4.68) | 6.24 → 6.07 (4.70) | 11.48 → 8.74 (4.67) |
+| `expm1` latency | 14.50 → 14.06 (14.08) | 14.41 → 14.30 (14.10) | 21.79 → 16.66 (14.07) |
+| `tanh` throughput | 10.30 → 8.55 (11.71) | 10.77 → 9.10 (12.18) | 20.89 → 14.07 (11.69) |
+| `tanh` latency | 23.57 → 17.77 (26.71) | 23.64 → 18.13 (27.16) | 34.33 → 23.56 (26.79) |
+| `cbrt` throughput | 16.34 → 16.28 (10.06) | 10.15 → 10.73 (10.09) | 14.54 → 12.57 (10.08) |
+| `cbrt` latency | 18.98 → 18.53 (20.11) | 19.65 → 19.05 (20.19) | 26.41 → 23.61 (20.19) |
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -245,6 +261,9 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The hardware exception regression checks `INVALID` after an unused `sqrt` result and `OVERFLOW` and `INEXACT` after an unused `fma` result on x86-64 and AArch64. With this fix the full release MPFR suite passed 50 runs each in generic and `soft-fma` builds, with 100,000 cases per property test.
 - The grouped `erf` polynomial passed 50 focused MPFR iterations in generic and `soft-fma` builds. The four-mode regression checks both signs around its bin midpoints and edges. The software-FMA survey matched MPFR bits and the expected IEEE flags in 611,776 `erf` and `erfc` calls.
 - The software-FMA `hypot` range and square ordering passed 50 focused MPFR runs apiece in generic and `soft-fma` builds. In each build, 512,615 input pairs matched MPFR result bits and kept the previous flags in all four modes. The survey also checked 257,612 flag cases near the least normal result in each build.
+- The latest `expm1` and `tanh` matched MPFR result bits and expected IEEE flags on 407,780 inputs per function and rounding mode in generic and software-FMA surveys. The special-case tests cover signed zeros, subnormals, the least normal value, finite saturation, and hard-to-round inputs. The focused MPFR property tests passed 50 runs in both builds.
+- The shared tiny path for `asin`, `sinh`, and `atanh` passed its four-mode flag regression on x86-64 and emulated AArch64, and each function passed 50 focused MPFR runs in generic and software-FMA builds.
+- The revised `cbrt` matched MPFR bit for bit on 868,734 finite input patterns and preserved clear flags on 624,192 exact signed and scaled cubes in each mode in both x86-64 builds. Its tests passed 50 focused MPFR runs in each build.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
@@ -263,7 +282,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
 - An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
 - Software-FMA `erfc` still trails glibc in throughput.
-- Software-FMA `expm1` still takes 11.41 ns/call for throughput and 21.83 ns/call for latency. Glibc measured 4.70 and 14.10 ns/call. Both times are close to the software-FMA measurements at `75dcfa8`.
+- Software-FMA `expm1` still trails glibc in both throughput and latency. An experimental interval around a shorter approximation increased latency compared with the compensated path in `fe05265`.
 - Some exact `hypot` cases in the unscaled kernel still raise `INEXACT` when intermediate squares round. A prototype that saved the status register before arithmetic and used the final correction to screen for exactness passed a sweep of 96,000 unscaled input pairs in four modes with the default exception masks. Native throughput time increased from 4.55 to 6.26 ns/call. Glibc measured 5.88 ns/call in that comparison.
 - An integer prefilter using the exponent, the trailing significand zeros, and divisibility by three passed the same `hypot` sweep in native and software-FMA builds. The added work increased native throughput time from 5.38 to 10.80 ns/call. Glibc measured 7.09 ns/call.
 - Reading MXCSR before the unscaled `hypot` kernel and checking exactness when the inexact flag was clear or the trap enabled passed 96,000 exact pairs in all modes with clear flags, a sticky inexact flag, and inexact traps enabled. Native throughput time increased from 4.53 to 7.46 ns/call. Glibc measured 5.91 ns/call.
