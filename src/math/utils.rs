@@ -197,6 +197,23 @@ pub(super) fn raise_underflow() {
     unsafe { core::ptr::write_volatile(&mut sink, underflow(false)) };
 }
 
+/// Round a tiny odd-function result that lies less than half an ULP
+/// farther from zero than its input.
+#[cold]
+#[inline(never)]
+pub(super) fn round_tiny_away(x: f64) -> f64 {
+    use super::arch::{Rounding, rounding_mode};
+
+    if x == 0.0 {
+        return x;
+    }
+    let away = matches!(
+        (x.is_sign_negative(), rounding_mode()),
+        (false, Rounding::Up) | (true, Rounding::Down)
+    );
+    f64::from_bits(x.to_bits() + u64::from(away))
+}
+
 /// Exact fused multiply-add for code specialised on `HW` (see `mla`): the
 /// hardware instruction when `HW`, else the exact software fma (unlike
 /// `mla`, never a separately rounded multiply and add).

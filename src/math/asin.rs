@@ -11,9 +11,11 @@
 //! essentially once (correctly rounded except in rare hard cases).
 
 use super::invtrig_data::ASIN_G;
+use super::utils::round_tiny_away;
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
+const SIGN: u64 = 1 << 63;
 
 /// g(w) = asin(sqrt(w)) / sqrt(w) for w = wh + wl in [0, 1/4] (|wl| <=
 /// ULP(wh)), as an unevaluated sum (h, l) with h in [1, 2 pi / 6].
@@ -114,7 +116,7 @@ unsafe fn asin_fma(x: f64) -> f64 {
 #[inline(always)]
 fn asin_impl<const HW: bool>(x: f64) -> f64 {
     let ux = x.to_bits();
-    let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffff);
+    let ax = f64::from_bits(ux & !SIGN);
     let ix = (ax.to_bits() >> 32) as u32;
     if ix >= 0x3ff0_0000 {
         if ax == 1.0 {
@@ -126,28 +128,30 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
         return super::domain_nan(x);
     }
     if ix < 0x3e50_0000 {
-        // |x| < 2^-26: asin(x) = x + x^3/6 rounds to x.
-        return x;
+        // |x| < 2^-26: the correction is smaller than half an ULP.
+        return round_tiny_away(x);
     }
-    let r = if ax < 0.5 {
-        // a g(a^2) rounded once: a gh + a gl in one fused operation, or
+    if ax < 0.5 {
+        // x g(x^2) rounded once: x gh + x gl in one fused operation, or
         // with the product's error added explicitly.
-        let p = ax * ax;
-        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(ax, ax, p), mla::<HW>(ax, ax, TWO44));
+        let p = x * x;
+        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
         if HW {
-            mla::<HW>(ax, gh, ax * gl)
+            mla::<HW>(x, gh, x * gl)
         } else {
-            let h = ax * gh;
-            h + mla::<HW>(ax, gl, mul_err::<HW>(ax, gh, h))
+            let h = x * gh;
+            h + mla::<HW>(x, gl, mul_err::<HW>(x, gh, h))
         }
     } else {
-        // pi/2 - 2 asin(s); 2 asin(s) <= pi/3 < pi/2, so the fast two-sum is
-        // exact.
+        // Apply the sign before rounding pi/2 - 2 asin(s). Since
+        // 2 asin(s) <= pi/3 < pi/2, the fast two-sum is exact.
         let (h, l) = asin_half_angle_dd::<HW>(ax);
+        let sign = ux & SIGN;
+        let scale = f64::from_bits((-2.0f64).to_bits() ^ sign);
+        let pio2_hi = f64::from_bits(PIO2_HI.to_bits() ^ sign);
+        let pio2_lo = f64::from_bits(PIO2_LO.to_bits() ^ sign);
         let mut e = 0.0;
-        let rh = fasttwosum(PIO2_HI, -2.0 * h, &mut e);
-        rh + mla::<HW>(-2.0, l, e + PIO2_LO)
-    };
-    // Sign of x on the bits: a branch here mispredicts on mixed signs.
-    f64::from_bits(r.to_bits() | (ux & 0x8000_0000_0000_0000))
+        let rh = fasttwosum(pio2_hi, scale * h, &mut e);
+        rh + mla::<HW>(scale, l, e + pio2_lo)
+    }
 }

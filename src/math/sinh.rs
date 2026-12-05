@@ -4,8 +4,8 @@
 //! double-double; up to the overflow threshold: e^|x| / 2, computed without
 //! overflowing near the threshold.
 
-use super::arch::{Rounding, rounding_mode};
 use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny};
+use super::utils::round_tiny_away;
 use super::{fasttwosum, mla, mul_err, residual, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -54,7 +54,7 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
     }
     let ax = f64::from_bits(ax_bits);
     if ax < TINY {
-        return sinh_tiny(x);
+        return round_tiny_away(x);
     }
     if ax < 1.0 {
         // Odd Taylor series x + x^3 P(x^2), truncated after x^21/21! (next
@@ -96,20 +96,6 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         return half_exp_near_overflow::<HW>(ax, ux & SIGN_MASK);
     }
     super::overflow(x.is_sign_negative())
-}
-
-#[cold]
-#[inline(never)]
-fn sinh_tiny(x: f64) -> f64 {
-    if x == 0.0 {
-        return x;
-    }
-    // The exact result is less than half an ULP farther from zero than x.
-    let away = matches!(
-        (x.is_sign_negative(), rounding_mode()),
-        (false, Rounding::Up) | (true, Rounding::Down)
-    );
-    f64::from_bits(x.to_bits() + u64::from(away))
 }
 
 #[inline(always)]

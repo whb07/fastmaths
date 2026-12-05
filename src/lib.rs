@@ -3801,6 +3801,56 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn asin_rounds_with_its_sign() {
+        // The rounded-down and nearest MPFR results match for these
+        // inputs. Cover the tiny, direct polynomial, and half-angle paths.
+        for (x, bits) in [
+            (f64::from_bits(1), 1),
+            (f64::EPSILON, f64::EPSILON.to_bits()),
+            (0.25, 0x3fd0_2be9_ce0b_87cd),
+            (0.75, 0x3feb_2353_15c6_80dc),
+        ] {
+            let lo = f64::from_bits(bits);
+            let hi = lo.next_up();
+            for (mode, pos, neg) in [
+                (FE_TONEAREST, lo, -lo),
+                (FE_DOWNWARD, lo, -hi),
+                (FE_UPWARD, hi, -lo),
+                (FE_TOWARDZERO, lo, -lo),
+            ] {
+                for (x, want) in [(x, pos), (-x, neg)] {
+                    let got =
+                        with_rounding_mode(mode, || fastmaths::asin(core::hint::black_box(x)));
+                    assert_eq!(got.to_bits(), want.to_bits(), "asin({x:e}) mode {mode:#x}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn acos_rounds_pi_and_half_pi_in_the_active_mode() {
+        for (x, nearest) in [(-1.0, PI), (-0.0, FRAC_PI_2), (0.0, FRAC_PI_2)] {
+            for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                let want = if mode == FE_UPWARD {
+                    nearest.next_up()
+                } else {
+                    nearest
+                };
+                let got = with_rounding_mode(mode, || fastmaths::acos(core::hint::black_box(x)));
+                assert_eq!(got.to_bits(), want.to_bits(), "acos({x:e}) mode {mode:#x}");
+            }
+        }
+    }
+
     /// Functions whose result depends on the rounding mode by definition, or
     /// must not: rint, nearbyint, lrint and llrint round in the current
     /// direction (nearbyint without raising INEXACT); sqrt and fma are
