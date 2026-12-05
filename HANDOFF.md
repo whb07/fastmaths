@@ -305,6 +305,17 @@ The final `erf` and `erfc` comparison used the same CPU and four-round protocol,
 
 In paired tests with the same harness and inputs from [0, 2], software-FMA `erfc` throughput and latency were 9.20 and 19.09 ns/call, compared with 19.23 and 30.80 before these changes and 9.40 and 17.80 for glibc. On [8, 10], they were 18.06 and 25.51 ns/call, compared with 24.20 and 34.67 before the changes and 14.59 and 27.64 for glibc. On [-4, 0], generic throughput time increased from 13.05 to 14.52 ns/call while latency stayed near 25.4 ns/call.
 
+The inverse trigonometric comparison at `018362f` used four interleaved rounds pinned to CPU 14. Times are in ns/call. Each row shows `75dcfa8` → `cc4937e` → `018362f` (glibc).
+
+| Function and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `asin` throughput | 6.46 → 5.44 → 5.34 (5.14) | 6.81 → 6.46 → 6.17 (5.28) | 12.61 → 9.31 → 9.22 (5.22) |
+| `asin` latency | 15.65 → 14.44 → 12.75 (12.20) | 15.68 → 15.54 → 13.84 (12.31) | 22.19 → 16.73 → 16.57 (12.27) |
+| `acos` throughput | 6.08 → 5.65 → 5.39 (5.46) | 8.25 → 6.22 → 5.84 (5.62) | 12.48 → 9.38 → 9.22 (5.56) |
+| `acos` latency | 15.37 → 14.94 → 13.25 (12.79) | 17.97 → 15.34 → 13.54 (12.93) | 21.88 → 17.19 → 17.16 (12.82) |
+
+The half-angle path now selects its table point with integer arithmetic in every rounding mode. On x86-64 with FMA, the leading polynomial terms sum exactly on a binary grid. The square-root correction uses the SSE reciprocal square-root estimate, with a 2^-61 relative error allowance in the directed rounding interval. [Intel instruction reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf#page=580)
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -331,6 +342,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The latest `expm1` and `tanh` matched MPFR result bits and expected IEEE flags on 407,780 inputs per function and rounding mode in generic and software-FMA surveys. The special-case tests cover signed zeros, subnormals, the least normal value, finite saturation, and hard-to-round inputs. The focused MPFR property tests passed 50 runs in both builds.
 - The shared tiny path for `asin`, `sinh`, and `atanh` passed its four-mode flag regression on x86-64 and emulated AArch64, and each function passed 50 focused MPFR runs in generic and software-FMA builds.
 - The revised `cbrt` matched MPFR bit for bit on 868,734 finite input patterns and preserved clear flags on 624,192 exact signed and scaled cubes in each mode in both x86-64 builds. Its tests passed 50 focused MPFR runs in each build.
+- The inverse trigonometric changes at `018362f` passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A survey of 344,188 inputs per function and build matched MPFR in all directed modes and found a maximum nearest error of 0.5000044 ULP in both FMA builds and 0.5000234 ULP in the software build. The survey also checked `INEXACT` for half-angle inputs in all four modes. It covered table midpoints, binary32 conversion transitions, and values near ±1.
 - The tiny `atan`, `asinh`, `atan2`, and `cosh` regressions passed all four rounding modes on x86-64 and emulated AArch64. The standalone `atan2` survey matched MPFR result bits and IEEE flags on 160,689 pairs per mode in generic and `soft-fma` builds. The final `asinh` matched MPFR bit for bit in the three directed modes on 660,494 inputs per build, with a maximum nearest error of 0.502535 ULP. The `atan` family, `asinh`, `cosh`, and `tanh` tests passed 50 focused MPFR runs in each build.
 - The tininess regression for `log1p` and `expm1` passed in all four modes on x86-64 and emulated AArch64. A separate survey matched MPFR result bits and expected IEEE flags on 80,966 inputs per function and rounding mode in both x86-64 builds.
 - At `805fdbd` the full generic and `soft-fma` MPFR suites each passed 50 iterations with 100,000 cases per proptest. The native release tests, debug tests, mpfr-backed glibc checks, AArch64 hardware- and software-FMA suites under QEMU, and wasm scalar and SIMD suites passed. Formatting, documentation, and Clippy checks passed.
@@ -355,8 +367,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 ## Remaining work
 
-- `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
-- An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
+- Software-FMA `asin` and `acos` still trail glibc. The difference is largest in throughput. Generic throughput and latency for both functions also trail glibc on [-1, 1].
 - Software-FMA `erfc` still trails glibc in throughput on [8, 10] and in latency on [0, 2]. Generic negative-argument throughput for `erfc` also trails glibc. Native and generic `erf` latency remains higher than glibc.
 - Generic and software-FMA `expm1` still trail glibc in throughput on [-1, 1]. Software-FMA throughput is also slower on [-38, 40].
 - Software-FMA `asinh` and `acosh` still trail glibc in throughput. Their latency is lower than glibc in all three x86-64 builds.
