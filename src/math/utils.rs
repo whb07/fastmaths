@@ -240,16 +240,19 @@ pub(super) fn raise_underflow() {
 #[cold]
 #[inline(never)]
 pub(super) fn round_tiny_away(x: f64) -> f64 {
-    use super::arch::{Rounding, rounding_mode};
-
     if x == 0.0 {
         return x;
     }
-    let away = matches!(
-        (x.is_sign_negative(), rounding_mode()),
-        (false, Rounding::Up) | (true, Rounding::Down)
-    );
-    f64::from_bits(x.to_bits() + u64::from(away))
+    if x.abs() < f64::MIN_POSITIVE {
+        // The correction is too small to remove tininess, even when the
+        // largest subnormal rounds to the least normal value.
+        raise_underflow();
+    }
+    const SCALE: f64 = f64::from_bits(0x43f0_0000_0000_0000); // 2^64
+    // The scaled addition raises INEXACT and rounds x (1 + 2^-64)
+    // like the true result. If scaling back is inexact, rounding twice
+    // in the same directed mode preserves the result.
+    (x * SCALE + x) * (1.0 / SCALE)
 }
 
 /// Round a signed angle whose exact magnitude is between `hi.abs()`

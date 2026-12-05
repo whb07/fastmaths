@@ -8,8 +8,8 @@
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
 use super::log_precision::atanh_directed;
-use super::utils::{div_by_zero, rounds_to_nearest};
-use super::{asdouble, copysign, fasttwosum, fma_t, mla, mul_err, residual};
+use super::utils::{div_by_zero, round_tiny_away, rounds_to_nearest};
+use super::{asdouble, copysign, fasttwosum, mla, mul_err, residual};
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
 const SMALL_BITS: u64 = 0x3fd0_0000_0000_0000; // 0x1p-2
@@ -34,8 +34,6 @@ const EPS_X4: f64 = f64::from_bits(0x3cad_0000_0000_0000); // 0x1.dp-53
 // EPS_X4 plus the separately rounded x2 p of the no-FMA path: |p| < 0.2095, so
 // up to 0.419 * 2^-53 x^4 more (one ulp, in any rounding mode).
 const EPS_X4_SOFT: f64 = f64::from_bits(0x3cb2_0000_0000_0000); // 0x1.2p-52
-// x 2^-55 is normal (so exact) from here on.
-const TINY_EXACT_BITS: u64 = 0x03d0_0000_0000_0000; // 0x1p-962
 const EPS_TINY: f64 = f64::from_bits(0x3980_0000_0000_0000); // 0x1p-103
 
 #[inline(always)]
@@ -149,13 +147,7 @@ fn atanh_impl<const HW: bool>(x: f64) -> f64 {
 
     if aix < SMALL_BITS {
         if aix < TINY_BITS {
-            // x + x 2^-55, rounded once (x in round-to-nearest, else the
-            // neighbour in the direction of the rounding). x 2^-55 is exact
-            // when normal, so then the separate multiply rounds identically.
-            if HW || aix >= TINY_EXACT_BITS {
-                return mla::<HW>(x, f64::from_bits(0x3c80_0000_0000_0000), x);
-            }
-            return fma_t::<HW>(x, f64::from_bits(0x3c80_0000_0000_0000), x);
+            return round_tiny_away(x);
         }
         let x2 = x * x;
         let dx2 = mul_err::<HW>(x, x, x2);

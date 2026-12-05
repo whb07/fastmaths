@@ -5337,6 +5337,58 @@ mod tests {
     }
 
     #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn asin_sinh_and_atanh_raise_flags_for_tiny_inputs() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        for (name, f) in [
+            ("asin", fastmaths::asin as fn(f64) -> f64),
+            ("sinh", fastmaths::sinh),
+            ("atanh", fastmaths::atanh),
+        ] {
+            for magnitude in [
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE.next_down(),
+                f64::MIN_POSITIVE,
+                f64::MIN_POSITIVE.next_up(),
+                f64::from_bits(0x3e2f_ffff_ffff_ffff),
+            ] {
+                for x in [magnitude, -magnitude] {
+                    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                        let away = magnitude != 0.0
+                            && ((mode == FE_UPWARD && x > 0.0) || (mode == FE_DOWNWARD && x < 0.0));
+                        let expected_flags = if magnitude == 0.0 {
+                            0
+                        } else if magnitude < f64::MIN_POSITIVE {
+                            underflow | inexact
+                        } else {
+                            inexact
+                        };
+                        let (actual, flags) =
+                            with_rounding_mode(mode, || with_ieee_flags(|| f(black_box(x))));
+                        assert_eq!(
+                            actual.to_bits(),
+                            x.to_bits() + u64::from(away),
+                            "{name}({x:e}), mode {mode:#x}"
+                        );
+                        assert_eq!(flags, expected_flags, "{name}({x:e}), mode {mode:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
         feature = "mpfr",
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
