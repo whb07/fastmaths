@@ -5422,9 +5422,9 @@ mod tests {
     fn erfc_rounds_near_asymptotic_boundaries() {
         use rug::float::Round;
 
-        for center in [
+        let boundaries = [
             0x3ffb_59ff_b450_828cu64, // accurate asymptotic threshold
-            0x4007_1378_6d9c_7c09,    // fast asymptotic threshold
+            0x4007_1378_6d9c_7c09,    // former fast asymptotic threshold
             0x4007_8d47_fabd_22a7,    // midpoint in the exp reduction grid
             0x400a_41a4_1a41_a41b,    // asymptotic polynomial interval
             0x400a_a449_9161_cd47,    // wrap of the exp table index
@@ -5440,7 +5440,9 @@ mod tests {
             0x403a_8b12_fc6e_4892,    // normal to subnormal
             0x403a_8f7b_fbd1_5495,    // hard subnormal rounding case
             0x403b_39dc_41e4_8bfd,    // round-to-nearest underflow to zero
-        ] {
+        ];
+        let grid_bins = (2.0f64.to_bits() >> 47)..=(0x4039_db1b_b14e_15cau64 >> 47);
+        for center in boundaries.into_iter().chain(grid_bins.map(|bin| bin << 47)) {
             for offset in -2..=2 {
                 let x = f64::from_bits(center.wrapping_add_signed(offset));
                 let exact = Float::with_val(MPFR_PREC, x).erfc();

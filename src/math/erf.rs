@@ -13,6 +13,7 @@ use super::{erf_data, erfc_data};
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
 const INF_BITS: u64 = f64::INFINITY.to_bits();
+const ERFCX_START: f64 = 2.0;
 
 // Multiply exactly a and b, such that *hi + *lo = a * b. Without FMA this is
 // Dekker's product, exact for every call here: no operand reaches 2^995, and
@@ -377,8 +378,8 @@ fn exp_accurate<const HW: bool, const FUSED: bool>(
     *e = k;
 }
 
-// Fast asymptotic erfc for large x. Defer the exponential's power-of-two
-// scaling so low terms stay normal through the rounding check.
+// Evaluate erfc(x) = erfcx(x) exp(-x²) for x > 2. Defer the exponential's
+// power-of-two scaling so low terms stay normal through the rounding check.
 #[inline(always)]
 fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     if x >= f64::from_bits(0x4039db1bb14e15ca) {
@@ -392,72 +393,40 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     let mut ul = 0.0;
     a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
     let scale = erfc_exp_fast::<HW>(&mut eh, &mut el, -uh, -ul);
-    let yh = 1.0 / x;
-    let yl = yh
-        * if HW {
-            residual::<HW>(x, yh, 1.0)
-        } else {
-            let xy = x * yh;
-            (1.0 - xy) - mul_err_approx::<HW>(x, yh, xy)
-        };
-    // Reciprocals of the polynomial's boundaries in y = 1/x, rounded
-    // upward. For f64 x the strict comparison selects y > boundary
-    // exactly, independently of the rounding of yh.
-    const THRESHOLD: [f64; 5] = [
-        f64::from_bits(0x4021778a191bd685),
-        f64::from_bits(0x4017afb48dc96626),
-        f64::from_bits(0x40127350b8812736),
-        f64::from_bits(0x400e9131abf0b768),
-        f64::from_bits(0x400a41a41a41a41b),
-    ];
-    let mut i = 0;
-    while i < THRESHOLD.len() && x < THRESHOLD[i] {
-        i += 1;
-    }
-    let [center, c0, c0l, c1, c1l, c2, c2l, tail @ ..] = erfc_data::T[i];
-    let [c3, c4, c5, c6, c7, c8, c9, c10, c11] = tail;
-
-    // P(u) = c0 + c1 v + v² (c2 + v T(v)), v = u - center.
-    // After centering, |v| < 0.013677 in every interval. Keep v, v²
-    // and the first three coefficients in double-double. The factors
-    // of v damp the errors in the remaining terms.
-    a_mul_fast::<HW>(&mut uh, &mut ul, yh, yh);
-    ul = mla::<HW>(2.0 * yh, yl, ul);
-    let (v, ve) = two_sum(uh, -center);
-    let mut vl = 0.0;
-    let v = fasttwosum(v, ul + ve, &mut vl);
-    let v2 = v * v;
-    let v2l = mla::<HW>(2.0 * v, vl, mul_err_approx::<HW>(v, v, v2));
-    let t3 = mla::<HW>(c4, v, c3);
-    let t5 = mla::<HW>(c6, v, c5);
-    let t7 = mla::<HW>(c8, v, c7);
-    let t9 = mla::<HW>(c10, v, c9);
-    let v4 = v2 * v2;
-    let t = mla::<HW>(c11, v2, t9);
-    let t = mla::<HW>(t, v2, t7);
-    let t = mla::<HW>(t, v4, mla::<HW>(t5, v2, t3));
-    let mut tl = 0.0;
-    let th = fasttwosum(c2, v * t, &mut tl);
-    tl += c2l;
-    let (mut qh, mut ql) = (0.0, 0.0);
-    d_mul::<HW>(&mut qh, &mut ql, th, tl, v2, v2l);
-    let (mut rh, mut rl) = (0.0, 0.0);
-    d_mul::<HW>(&mut rh, &mut rl, c1, c1l, v, vl);
+    const BIN_SHIFT: u32 = 47;
+    const FIRST_BIN: u64 = ERFCX_START.to_bits() >> BIN_SHIFT;
+    let bin = x.to_bits() >> BIN_SHIFT;
+    let center = f64::from_bits((bin << BIN_SHIFT) | (1 << (BIN_SHIFT - 1)));
+    // The subtraction is exact and |z / center| <= 1/64.
+    let z = x - center;
+    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] =
+        erfc_data::ERFCX[(bin - FIRST_BIN) as usize];
+    let p2 = mla::<HW>(c3, z, c2);
+    let p4 = mla::<HW>(c5, z, c4);
+    let p6 = mla::<HW>(c7, z, c6);
+    let p8 = mla::<HW>(c9, z, c8);
+    let z2 = z * z;
+    let z4 = z2 * z2;
+    let t = mla::<HW>(c10, z2, p8);
+    let t = mla::<HW>(t, z2, p6);
+    let t = mla::<HW>(t, z4, mla::<HW>(p4, z2, p2));
+    let linear = c1 * z;
+    let linear_lo = mla::<HW>(c1l, z, mul_err_approx::<HW>(c1, z, linear));
     let mut e = 0.0;
-    let sh = fasttwosum(c0, rh, &mut e);
-    let mut zl = 0.0;
-    let zh = fasttwosum(sh, qh, &mut zl);
-    zl += (c0l + e + rl) + ql;
-    d_mul::<HW>(&mut uh, &mut ul, zh, zl, yh, yl);
-    d_mul::<HW>(h, l, uh, ul, eh, el);
+    let p = fasttwosum(c0, linear, &mut e);
+    let mut pl = 0.0;
+    let p = fasttwosum(p, z2 * t, &mut pl);
+    pl += (c0l + e) + linear_lo;
+    d_mul::<HW>(h, l, p, pl, eh, el);
 
-    // The original polynomial's relative approximation error is < 2^-71.
-    // Bounding the tail operations by one ULP at each interval's maximum
-    // |v|, including coefficient rounding and omission of vl, adds
-    // < 2^-69. The exponential adds < 2^-73. Its low part contains the
-    // cubic and higher terms, so allow another 2^-74 for the products
-    // and interval check. The reciprocal correction adds < 2^-98.
-    (f64::from_bits(0x3bb0_0000_0000_0000) * *h, scale) // 2^-68
+    // From the integral of exp(-t² - 2*center*t), the Taylor coefficients
+    // obey |c[k] z^k| <= A r^k for A = 1/(sqrt(pi)*center), r = |z/center|.
+    // The omitted terms total at most A*r^11/(1-r). There are at most six
+    // relative rounding factors in the quadratic term and twenty in each
+    // higher term, including the rounding of the coefficients. Their
+    // combined error is below A*6.4*2^-52*r². Since erfcx(x) > 0.86*A,
+    // 2^-60 also covers the compensated products and the exponential.
+    (f64::from_bits(0x3c30_0000_0000_0000) * *h, scale) // 2^-60
 }
 
 // Return the absolute error bound in the working scale and the factor
@@ -471,8 +440,7 @@ fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) 
         *l += t;
         return (err + f64::from_bits(0x3994000000000000), 1.0);
     }
-    const THRESHOLD1: f64 = f64::from_bits(0x400713786d9c7c09);
-    if x <= THRESHOLD1 {
+    if x <= ERFCX_START {
         let mut err = cr_erf_fast::<HW>(h, l, x);
         err *= *h;
         let mut t = 0.0;
