@@ -408,13 +408,20 @@ fn exp_accurate<const HW: bool, const FUSED: bool>(
     *e = k;
 }
 
-/// Direct Taylor evaluation for 2 < x < 8 when FMA is unavailable.
+/// Direct Taylor evaluation of erfc. The two ranges use separate table
+/// lookups so that the shift and index base for [8, 10) are constants.
 #[inline(always)]
-fn erfc_direct(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
+fn erfc_direct<const UPPER: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     let bits = x.to_bits();
-    let exponent = ((bits >> 52) as u32) - 1024;
-    let shift = 46 - 2 * exponent;
-    let bin = (((bits & ((1 << 52) - 1)) >> shift) as usize) + 64 * exponent as usize;
+    let (shift, coefficients) = if UPPER {
+        let index = ((bits >> 43) & 127) as usize;
+        (43, &erfc_data::ERFC_TAIL[index])
+    } else {
+        let exponent = ((bits >> 52) as u32) - 1024;
+        let shift = 46 - 2 * exponent;
+        let bin = (((bits & ((1 << 52) - 1)) >> shift) as usize) + 64 * exponent as usize;
+        (shift, &erfc_data::ERFC_DIRECT[bin])
+    };
     let center = f64::from_bits((bits & (!0u64 << shift)) | (1 << (shift - 1)));
     let z = x - center;
     let [
@@ -434,7 +441,7 @@ fn erfc_direct(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
         c9,
         c10,
         c11,
-    ] = erfc_data::ERFC_DIRECT[bin];
+    ] = *coefficients;
     let z2 = z * z;
     let z4 = z2 * z2;
     let p3 = c3 + z * c4;
@@ -458,21 +465,35 @@ fn erfc_direct(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     *h = (c0 + linear) + quadratic;
     *l = (c0l + linear_low) + (quadratic_low + (z * z2) * p);
 
-    // Integrating erfc'(c) exp(-2cz - z²) bounds the omitted terms:
-    // |2cz| <= 1/8 and z² <= 2^-12 give a tail below 2^-62 erfc(c).
-    // Degrees 3 and 4 contribute at most 0.000384 and 0.000013 times
-    // erfc(c) with at most eight rounding factors. The higher evaluated
-    // terms total less than 0.00000036 with at most twenty factors.
-    // erfc(x) > 0.83 erfc(c), so 2^-59 covers the combined errors.
-    (*h * f64::from_bits(0x3c40_0000_0000_0000), scale)
+    // Integrate the majorant exp(2c|z| + z²) of the normalized derivative.
+    // Below 8, |2cz| <= 1/8 and |z| <= 1/64 give a remainder below
+    // 2^-62 erfc(c). Degrees 3 and 4 contribute at most 0.000384 and
+    // 0.000013 times erfc(c) with up to eight rounding factors each.
+    // The higher evaluated terms total less than 3.6e-7 with up to
+    // twenty factors. From 8 to 10, |2cz| <= 5/32 and |z| <= 1/128
+    // give a remainder below 2^-60 erfc(c). The corresponding bounds
+    // for degrees 3, 4 and above are 0.000643, 0.000026 and 8.3e-7.
+    // The product h * scale exceeds 0.83 erfc(c) in both ranges, so the bounds
+    // below cover the tail and rounding errors together.
+    let relative_error = if UPPER {
+        f64::from_bits(0x3c50_0000_0000_0000) // 2^-58
+    } else {
+        f64::from_bits(0x3c40_0000_0000_0000) // 2^-59
+    };
+    (*h * relative_error, scale)
 }
 
 // Evaluate erfc(x) = erfcx(x) exp(-x²) for x > 2. Defer the exponential's
 // power-of-two scaling so low terms stay normal through the rounding check.
 #[inline(always)]
 fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
-    if !HW && x < 8.0 {
-        return erfc_direct(h, l, x);
+    if !HW {
+        if x < 8.0 {
+            return erfc_direct::<false>(h, l, x);
+        }
+        if x < 10.0 {
+            return erfc_direct::<true>(h, l, x);
+        }
     }
     if x >= f64::from_bits(0x4039db1bb14e15ca) {
         *h = 0.0;

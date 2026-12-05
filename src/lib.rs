@@ -6023,7 +6023,7 @@ mod tests {
         let direct_bins = (16..=512)
             .map(|i| (f64::from(i) / 256.0).to_bits())
             .chain((128..=256).map(|i| (f64::from(i) / 64.0).to_bits()))
-            .chain((512..=1024).map(|i| (f64::from(i) / 128.0).to_bits()));
+            .chain((512..=1280).map(|i| (f64::from(i) / 128.0).to_bits()));
         for center in boundaries
             .into_iter()
             .chain(grid_bins.map(|bin| bin << 47))
