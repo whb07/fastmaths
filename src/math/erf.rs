@@ -404,10 +404,73 @@ fn exp_accurate<const HW: bool, const FUSED: bool>(
     *e = k;
 }
 
+/// Direct Taylor evaluation for 2 < x < 8 when FMA is unavailable.
+#[inline(always)]
+fn erfc_direct(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) as u32) - 1024;
+    let shift = 46 - 2 * exponent;
+    let bin = (((bits & ((1 << 52) - 1)) >> shift) as usize) + 64 * exponent as usize;
+    let center = f64::from_bits((bits & (!0u64 << shift)) | (1 << (shift - 1)));
+    let z = x - center;
+    let [
+        scale,
+        c0,
+        c0l,
+        c1,
+        c1l,
+        c2,
+        c2l,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+    ] = erfc_data::ERFC_DIRECT[bin];
+    let z2 = z * z;
+    let z4 = z2 * z2;
+    let p3 = c3 + z * c4;
+    let p5 = c5 + z * c6;
+    let p7 = c7 + z * c8;
+    let p9 = c9 + z * c10;
+    let p = (p3 + z2 * p5) + z4 * (p7 + z2 * p9 + z4 * c11);
+
+    let mut linear = 0.0;
+    let mut linear_low = 0.0;
+    a_mul_fast::<false>(&mut linear, &mut linear_low, c1, z);
+    linear_low += c1l * z;
+    let mut quadratic = 0.0;
+    let mut quadratic_low = 0.0;
+    a_mul_fast::<false>(&mut quadratic, &mut quadratic_low, c2, z2);
+    quadratic_low += c2l * z2 + c2 * super::utils::square_err_approx::<false>(z, z2);
+
+    let mut e = 0.0;
+    let t = fasttwosum(c0, linear, &mut e);
+    let mut te = 0.0;
+    let t = fasttwosum(t, quadratic, &mut te);
+    *h = fasttwosum(t, (z * z2) * p, l);
+    *l += (e + te) + (c0l + linear_low + quadratic_low);
+
+    // Integrating erfc'(c) exp(-2cz - z²) bounds the omitted terms:
+    // |2cz| <= 1/8 and z² <= 2^-12 give a tail below 2^-62 erfc(c).
+    // Degrees 3 and 4 contribute at most 0.000384 and 0.000013 times
+    // erfc(c) with at most eight rounding factors. The higher evaluated
+    // terms total less than 0.00000036 with at most twenty factors.
+    // erfc(x) > 0.83 erfc(c), so 2^-59 covers the combined errors.
+    (*h * f64::from_bits(0x3c40_0000_0000_0000), scale)
+}
+
 // Evaluate erfc(x) = erfcx(x) exp(-x²) for x > 2. Defer the exponential's
 // power-of-two scaling so low terms stay normal through the rounding check.
 #[inline(always)]
 fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
+    if !HW && x < 8.0 {
+        return erfc_direct(h, l, x);
+    }
     if x >= f64::from_bits(0x4039db1bb14e15ca) {
         *h = 0.0;
         *l = 0.0;

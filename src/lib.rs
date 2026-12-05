@@ -5928,7 +5928,15 @@ mod tests {
             0x403b_39dc_41e4_8bfd,    // round-to-nearest underflow to zero
         ];
         let grid_bins = (2.0f64.to_bits() >> 47)..=(0x4039_db1b_b14e_15cau64 >> 47);
-        for center in boundaries.into_iter().chain(grid_bins.map(|bin| bin << 47)) {
+        // Edges and midpoints of the direct software-FMA polynomial bins.
+        let direct_bins = (128..=256)
+            .map(|i| (f64::from(i) / 64.0).to_bits())
+            .chain((512..=1024).map(|i| (f64::from(i) / 128.0).to_bits()));
+        for center in boundaries
+            .into_iter()
+            .chain(grid_bins.map(|bin| bin << 47))
+            .chain(direct_bins)
+        {
             for offset in -2..=2 {
                 let x = f64::from_bits(center.wrapping_add_signed(offset));
                 let exact = Float::with_val(MPFR_PREC, x).erfc();
