@@ -1,15 +1,16 @@
 //! expm1(x) implementation.
 //!
-//! Uses exp's reduction and table: x = (k N + i) ln2/N + r with N = 128 and
-//! |r| <= ln2/256, 2^(i/N) = H_i (1 + T_i). With S = 2^k H_i (an exact
+//! For |x| > 1, use exp's reduction x = (k N + i) ln2/N + r with N = 128
+//! and 2^(i/N) = H_i (1 + T_i). With S = 2^k H_i (an exact
 //! double) and 1 + w = (1 + T_i)(1 + q), q = e^r - 1,
 //!
 //!   e^x - 1 = (S - 1) + S w.
 //!
 //! r, q, S w and the final sum are double-double and S - 1 is exact or
 //! recovered by a two-sum, so the result is rounded essentially once
-//! (correctly rounded except in rare hard cases). Small |x| needs no
-//! special path: there k = i = 0, S = 1, and the result is q itself.
+//! (correctly rounded except in rare hard cases). For |x| <= 1, use a
+//! Taylor series directly or around an exact multiple of 1/256. Check
+//! its rounding interval and evaluate in fixed point near a boundary.
 
 use super::arch::{Rounding, rounding_mode};
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
@@ -24,8 +25,6 @@ const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 const TINY_BITS: u64 = 0x3c90_0000_0000_0000;
 /// |x| >= 38.8 (hi word 0x4043687a): for x < 0, expm1(x) rounds to -1.
 const BIG_BITS: u64 = 0x4043_687a_0000_0000;
-/// |x| < 2^-9: the reduction uses k = 0 (see exp_add_dd).
-const SMALL_BITS: u64 = 0x3f60_0000_0000_0000;
 const TWO64: f64 = 18_446_744_073_709_551_616.0;
 
 const DYADIC_SHIFT: f64 = SHIFT / 256.0;
@@ -38,8 +37,8 @@ const DYADIC_MAX: u64 = 1.0f64.to_bits();
 struct DyadicTable([[f64; 4]; 513]);
 static DYADIC: DyadicTable = DyadicTable(include!("expm1_dyadic_data.rs"));
 
-// Taylor coefficients of e^r - 1 beyond r + r^2/2; with |r| <= 2^-8.5 the
-// first omitted term, r^8/8!, is below 2^-74 relative to r.
+// Taylor coefficients of e^r - 1 beyond r + r^2/2. For |r| <= 2^-7,
+// the remainder is below 2^-64 relative to r.
 const E3: f64 = 1.0 / 6.0;
 const E4: f64 = 1.0 / 24.0;
 const E5: f64 = 1.0 / 120.0;
@@ -53,6 +52,12 @@ pub fn expm1(x: f64) -> f64 {
     if ax.wrapping_sub(DYADIC_MIN) <= DYADIC_MAX - DYADIC_MIN {
         return expm1_dyadic(x);
     }
+    if ax < DYADIC_MIN {
+        if ax < TINY_BITS {
+            return round_tiny(x, x.abs());
+        }
+        return expm1_small(x);
+    }
     dispatch_fma!(expm1_impl, expm1_fma, x)
 }
 
@@ -65,28 +70,54 @@ unsafe fn expm1_fma(x: f64) -> f64 {
 #[inline(always)]
 fn expm1_impl<const HW: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
-    if ax.wrapping_sub(TINY_BITS) >= BIG_BITS - TINY_BITS {
+    if ax >= BIG_BITS {
         if let Some(r) = expm1_special(x) {
             return r;
         }
     }
-    if ax < SMALL_BITS {
-        return expm1_small::<HW>(x);
-    }
     expm1_main::<HW>(x)
 }
 
-/// expm1 for 2^-54 <= |x| < 2^-9: the main path with k = 0, where S = 1
-/// and the table tail is 0, so the result is q = e^x - 1 itself (the same
-/// operations, bit for bit, without the reduction, the table and the
-/// scaling).
+/// expm1 for 2^-54 <= |x| < 1/128.
 #[inline(always)]
-fn expm1_small<const HW: bool>(x: f64) -> f64 {
-    let (qh, ql) = expm1_q::<HW>(x, 0.0);
-    qh + ql
+fn expm1_small(x: f64) -> f64 {
+    let r2 = x * x;
+    let q = r2 * expm1_quadratic(x, r2);
+    // The first omitted term is below 2^-55 of q. Allow 2^-49 for
+    // that term and roundoff in q and in the interval endpoints.
+    const ERROR: f64 = f64::from_bits(0x3ce0_0000_0000_0000);
+    let error = q * ERROR;
+    let lower = x + (q - error);
+    if lower == x + (q + error) {
+        return lower;
+    }
+    expm1_small_refine(x)
 }
 
-/// q = e^r - 1 for r = rh + rl, |r| <= ln2/128, as qh + ql with qh =
+#[cold]
+#[inline(never)]
+fn expm1_small_refine(x: f64) -> f64 {
+    let (h, l) = expm1_q::<false>(x, 0.0);
+    // The compensated evaluation keeps the leading square and sum
+    // residuals. The Taylor remainder is below 2^-64 * |x|.
+    const ERROR: f64 = f64::from_bits(0x3c10_0000_0000_0000);
+    let error = x.abs() * ERROR;
+    let lower = h + (l - error);
+    if lower == h + (l + error) {
+        return lower;
+    }
+    expm1_fixed(x)
+}
+
+/// (exp(r) - 1 - r) / r² through degree five, for |r| <= 1/128.
+#[inline(always)]
+fn expm1_quadratic(r: f64, r2: f64) -> f64 {
+    let left = E3 + r * E4;
+    let right = E5 + r * (E6 + r * E7);
+    0.5 + r * (left + r2 * right)
+}
+
+/// q = e^r - 1 for r = rh + rl, |r| <= 2^-7, as qh + ql with qh =
 /// rh + rh^2/2 rounded.
 #[inline(always)]
 fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
@@ -108,15 +139,11 @@ fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
     (qh, ql)
 }
 
-/// expm1 for |x| < 2^-54 or |x| >= 38.8 (including inf and NaN); None for
-/// 38.8 <= x <= the overflow threshold, which the main path handles.
+/// Handle negative saturation, overflow and nonfinite arguments.
 #[cold]
 #[inline(never)]
 fn expm1_special(x: f64) -> Option<f64> {
     let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
-    if ax < TINY_BITS {
-        return Some(round_tiny(x, x.abs()));
-    }
     if ax >= 0x7ff0_0000_0000_0000 {
         if ax > 0x7ff0_0000_0000_0000 {
             return Some(x + x);
@@ -135,7 +162,7 @@ fn expm1_special(x: f64) -> Option<f64> {
     None
 }
 
-/// expm1 for 2^-9 <= |x| < 38.8 and 38.8 <= x <= the overflow threshold.
+/// expm1 for |x| > 1 with a finite, nonsaturated result.
 #[inline(always)]
 fn expm1_main<const HW: bool>(x: f64) -> f64 {
     let (h, l) = exp_add_dd::<HW, 64>(x, -1.0 / TWO64);
@@ -155,13 +182,10 @@ fn expm1_dyadic(x: f64) -> f64 {
     let r = x - (z - DYADIC_SHIFT);
     let (rh, rl) = split_26(r);
     let r2 = r * r;
-    let left = E3 + r * E4;
-    let right = E5 + r * (E6 + r * E7);
-    let poly = 0.5 + r * (left + r2 * right);
     // scale * rh is exact. Since |c| >= 2/256 and |r| <= 1/256,
     // |a| exceeds |scale * rh|, so we can use the fast two-sum.
     let p = scale * rh;
-    let q = (scale + scale_tail) * (r2 * poly);
+    let q = (scale + scale_tail) * (r2 * expm1_quadratic(r, r2));
     let correction = scale * rl + (a_tail + scale_tail * r);
     let mut add_tail = 0.0;
     let h = fasttwosum(a, p, &mut add_tail);
@@ -176,12 +200,12 @@ fn expm1_dyadic(x: f64) -> f64 {
     if lower == h + (l + error) {
         return lower;
     }
-    expm1_dyadic_accurate(x, h, l, scale, r2)
+    expm1_dyadic_refine(x, h, l, scale, r2)
 }
 
 #[cold]
 #[inline(never)]
-fn expm1_dyadic_accurate(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
+fn expm1_dyadic_refine(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
     // Near the center of the bin, the nonlinear terms need a smaller
     // bound than the one for the full bin. Allow 2^-49 * r^2 for those
     // terms and 2^-76 for the constant and linear corrections.
@@ -192,6 +216,13 @@ fn expm1_dyadic_accurate(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
     if lower == h + (l + error) {
         return lower;
     }
+    expm1_fixed(x)
+}
+
+/// Resolve rounding for 2^-54 <= |x| <= 1.
+#[cold]
+#[inline(never)]
+fn expm1_fixed(x: f64) -> f64 {
     let mode = rounding_mode();
     let negative = x.is_sign_negative();
     let up = matches!(
@@ -199,11 +230,11 @@ fn expm1_dyadic_accurate(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
         (true, Rounding::Down) | (false, Rounding::Up)
     );
     let nearest = mode == Rounding::Nearest;
-    let (lo, hi) = expm1_dyadic_interval::<3>(x, nearest, up);
+    let (lo, hi) = expm1_interval::<3>(x, nearest, up);
     let bits = if lo == hi {
         lo
     } else {
-        let (lo, hi) = expm1_dyadic_interval::<4>(x, nearest, up);
+        let (lo, hi) = expm1_interval::<4>(x, nearest, up);
         // If a directed boundary still intersects the interval, the
         // boundary is the faithful result.
         if up { lo } else { hi }
@@ -211,7 +242,7 @@ fn expm1_dyadic_accurate(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
     f64::from_bits(bits | (x.to_bits() & (1 << 63)))
 }
 
-fn expm1_dyadic_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64, u64) {
+fn expm1_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64, u64) {
     let one = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);
     let negative = x.is_sign_negative();
     let ex = exp_series(Fixed::from_float(x.abs()), negative);
@@ -240,20 +271,10 @@ fn expm1_dyadic_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u6
 
 /// e^x * 2^-SCALE + addend as a high part and a lower-order correction.
 /// The scale must keep the intermediate products and splits in range.
-/// Callers use an addend of ±2^-SCALE.
+/// Callers use |x| >= 1/2 and an addend of ±2^-SCALE.
 #[inline(always)]
 pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) -> (f64, f64) {
-    // k = 0 for |x| < 2^-9. Round-to-nearest gives that anyway, but in a
-    // directed rounding mode the shift below can round a tiny z to +-1:
-    // then x - k ln2/N is no longer exact and S + addend + S w cancels to a
-    // tiny result (expm1 of a tiny x), losing nearly every bit. For
-    // |x| >= 2^-9 any k it yields (the floor or ceiling of z) keeps the
-    // reduction exact and |r| <= ln2/N.
-    let z = if x.to_bits() & 0x7fff_ffff_ffff_ffff < SMALL_BITS {
-        0.0
-    } else {
-        x * INV_LN2_N
-    };
+    let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let ki = kd.to_bits();
     let kd = kd - SHIFT;

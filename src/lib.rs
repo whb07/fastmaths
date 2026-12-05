@@ -3327,7 +3327,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    fn expm1_rounds_across_dyadic_reduction_boundaries() {
+    fn expm1_rounds_at_boundaries_and_hard_inputs() {
         use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;
         use rug::float::Round;
@@ -3343,6 +3343,7 @@ mod tests {
         // These inputs rounded to the wrong adjacent value in a directed
         // mode with the previous compensated exponential.
         let hard_cases = [
+            0x3f74_ff68_7de8_6607,
             0x3f90_9cea_4445_c337,
             0xbfdb_1783_4273_0794,
             0xbfa0_dd12_7efb_70ca,
