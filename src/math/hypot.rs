@@ -116,6 +116,24 @@ fn exact_scaled_norm(ax: f64, ay: f64) -> Option<f64> {
     let m = u128::from(m);
     let n = u128::from(n);
     let sum = m * m + n * n;
+    // Eliminate nonsquares modulo 2^12 - 1 before isqrt. Since 2^60
+    // is 1 modulo the same divisor, folding at bit 60 preserves the residue.
+    const MODULUS: u64 = (1 << 12) - 1;
+    const SQUARE_RESIDUES: [u64; 64] = {
+        let mut result = [0; 64];
+        let mut n = 0;
+        while n <= MODULUS / 2 {
+            let r = n * n % MODULUS;
+            result[(r >> 6) as usize] |= 1u64 << (r & 63);
+            n += 1;
+        }
+        result
+    };
+    let folded = (sum as u64 & ((1 << 60) - 1)) + ((sum >> 60) as u64);
+    let r = folded % MODULUS;
+    if (SQUARE_RESIDUES[(r >> 6) as usize] >> (r & 63)) & 1 == 0 {
+        return None;
+    }
     let root = sum.isqrt();
     // A 54-bit root is representable only on the next binade's grid.
     if root * root != sum || (root >> 53 != 0 && root & 1 != 0) {
