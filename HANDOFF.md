@@ -34,6 +34,7 @@ The numerical review starts at `75dcfa8`.
 - `3d23201` checks for exact `hypot` results in the large and tiny scaling paths before any rounding-sensitive arithmetic. `cf86bd4` checks the sum of squares modulo 4095 before computing an integer square root.
 - `637610d` shortens software-FMA `asin` and `acos` with masked product splitting and a compensated square-root residual.
 - `e95f08f` checks the approximation's error interval for directed `asin` and `acos`. When the interval crosses a rounding boundary, a fixed-point evaluation of the half-angle formula and arcsine series resolves the result. The round-to-nearest path retains the double-double approximation.
+- `2ee1209` reduces software-FMA `log1p` directly on the input grid when the rounded sum `1 + x` is in [1/2, 2) and |x| is at least 2^-4. It avoids the division used to recover the low part of the sum. The extra read-only table occupies 14 KiB in builds that include the software path.
 
 ## Benchmark
 
@@ -125,10 +126,17 @@ The `asin` and `acos` comparison at `e95f08f` used `75dcfa8` and the same round-
 
 | Function and metric | Native FMA | Generic | `soft-fma` |
 |---|---:|---:|---:|
-| `asin` throughput | 6.93 → 6.00 (5.30) | 7.08 → 7.27 (5.46) | 13.15 → 9.92 (5.51) |
-| `asin` latency | 16.25 → 15.14 (12.62) | 16.32 → 16.18 (12.81) | 23.09 → 17.60 (12.85) |
-| `acos` throughput | 6.31 → 6.19 (5.69) | 8.85 → 6.75 (5.84) | 13.12 → 10.46 (5.86) |
-| `acos` latency | 15.83 → 16.04 (13.30) | 18.57 → 16.41 (13.48) | 22.94 → 19.33 (13.51) |
+| `asin` throughput | 6.07 → 5.46 (4.81) | 6.38 → 6.43 (4.96) | 12.05 → 9.01 (4.96) |
+| `asin` latency | 14.73 → 13.84 (11.55) | 14.72 → 14.79 (11.63) | 20.96 → 15.97 (11.63) |
+| `acos` throughput | 5.73 → 5.58 (5.14) | 8.01 → 6.14 (5.30) | 11.99 → 9.47 (5.28) |
+| `acos` latency | 14.46 → 14.50 (12.09) | 16.89 → 14.90 (12.22) | 20.80 → 17.41 (12.18) |
+
+The `log1p` comparison at `2ee1209` against `75dcfa8` measured the following times in ns/call. A separate comparison against the preceding tree measured a software-FMA throughput improvement from 6.72 to 5.09 ns/call and a latency improvement from 15.30 to 14.10 ns/call. Glibc measured 5.90 and 16.11 ns/call, respectively, in that comparison.
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `log1p` throughput | 4.78 → 5.11 (5.51) | 5.28 → 5.54 (5.64) | 5.29 → 4.82 (5.64) |
+| `log1p` latency | 14.44 → 11.92 (15.11) | 14.55 → 11.78 (15.41) | 14.54 → 13.41 (15.31) |
 
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the minimum per function. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
@@ -145,6 +153,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The final `erf` and `erfc` passed 50 focused runs with 100,000 cases per test in both configurations. A 256-bit MPFR survey matched every `erfc` result in all four rounding modes on 108,441 inputs per build, including samples near the onset of subnormal results and the normal inputs that previously raised underflow. The flag survey found no mismatches on 400,000 finite inputs per build in all four rounding modes.
 - The scaled `hypot` changes passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A separate sweep of 72,000 exact input pairs per build checked result bits and exception flags in all four rounding modes.
 - The `asin` and `acos` changes passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A survey of 338,652 inputs per function matched all directed modes bit for bit in native, generic, and `soft-fma` builds. The earlier `acos` kernel reached 1.0000134 ULP. Round-to-nearest errors in the final survey reached 0.5000234 ULP for `asin` and 0.4999970 ULP for `acos`.
+- The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
@@ -160,7 +169,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 ## Remaining work
 
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
-- Software-FMA `hypot`, `log1p`, and `erfc` still trail glibc in throughput. Using the logarithm reduction table for the `log1p` low-part correction improved software-FMA latency from 16.04 to 15.26 ns/call in a prototype. Throughput time rose from 7.00 to 7.35 ns/call. Wasm continues to use the portable square root because the `f64_sqrt` intrinsic requires nightly.
+- Software-FMA `hypot` and `erfc` still trail glibc in throughput. Wasm continues to use the portable square root because the `f64_sqrt` intrinsic requires nightly.
 - Some exact `hypot` cases in the unscaled kernel still raise `INEXACT` when intermediate squares round. A prototype that saved the status register before arithmetic and used the final correction to screen for exactness passed a sweep of 96,000 unscaled input pairs in four modes with the default exception masks. Native throughput time increased from 4.55 to 6.26 ns/call. Glibc measured 5.88 ns/call in that comparison.
 - The crate permits missing exception flags where the libc wrappers supply them. Examples include `ln(0)`, `log1p(-1)`, `pow(0, negative)`, and `lgamma` at its poles. Keep the tested `fmax(+0, -0)` and signed-zero `remainder` behavior.
 - Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
