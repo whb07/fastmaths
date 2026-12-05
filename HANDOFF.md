@@ -64,6 +64,9 @@ The numerical review starts at `75dcfa8`.
 - `5ba419a` checks integer alignment and trailing significand zeros before entering the unscaled `hypot` kernel. The same integer square-root check handles possible exact norms in all ranges. On x86, an already set and masked `INEXACT` flag lets the unscaled path skip the wide integer check.
 - `a6c5659` reduces ordinary `expm1` arguments to exact multiples of 1/256 with a 16 KiB table. `f0df02f` aligns its rows and tightens the rounding interval before falling back to fixed point.
 - `d33e0a0` evaluates the Taylor correction directly below the `expm1` table range. It checks the rounding interval and uses the same fixed-point evaluator near a boundary. The shared `expm1` and `tanh` reduction now starts at magnitudes of at least 1/2.
+- `2cc6e1e` puts the leading Taylor terms of software-FMA `erfc` on an exact grid in (2, 8). `b5936bb` applies the same technique to the polynomial shared with `erf`.
+- `b604d2e` pre-splits the exponential significands and shortens the compensated products in the software-FMA `erfc` tail.
+- `2dbc99c` evaluates `erfc` directly on [1/16, 2) in all builds using a 21 KiB table. The checked interval falls back to the existing kernel when it crosses a rounding boundary.
 
 ## Benchmark
 
@@ -291,6 +294,17 @@ The `expm1` comparison used the same CPU and four-round protocol. Times are in n
 
 For inputs from ±1/128, the software-FMA throughput and latency improved from 8.32 and 16.32 to 5.07 and 12.59 ns/call. Glibc took 4.86 and 13.25 ns/call in that run. On [-38, 40], throughput and latency changed by less than 3% in each build. The shared reduction change kept ordinary `tanh` timings within 2%.
 
+The final `erf` and `erfc` comparison used the same CPU and four-round protocol, with the standard input ranges of ±4 and [-4, 10], respectively. Times are in ns/call. Each row shows `75dcfa8` → `7057377` → `2dbc99c` (glibc).
+
+| Function and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `erf` throughput | 12.43 → 12.34 → 12.40 (12.62) | 12.89 → 12.77 → 12.96 (12.37) | 21.30 → 13.35 → 10.87 (12.50) |
+| `erf` latency | 25.75 → 25.59 → 25.70 (23.63) | 25.56 → 25.09 → 25.16 (23.17) | 35.24 → 26.98 → 21.44 (23.34) |
+| `erfc` throughput | 17.74 → 12.00 → 11.59 (13.53) | 20.77 → 13.10 → 12.81 (13.43) | 44.50 → 17.66 → 13.43 (13.55) |
+| `erfc` latency | 25.82 → 21.67 → 20.91 (25.27) | 29.05 → 21.98 → 21.11 (25.16) | 55.45 → 28.48 → 22.79 (25.34) |
+
+In paired tests with the same harness and inputs from [0, 2], software-FMA `erfc` throughput and latency were 9.20 and 19.09 ns/call, compared with 19.23 and 30.80 before these changes and 9.40 and 17.80 for glibc. On [8, 10], they were 18.06 and 25.51 ns/call, compared with 24.20 and 34.67 before the changes and 14.59 and 27.64 for glibc. On [-4, 0], generic throughput time increased from 13.05 to 14.52 ns/call while latency stayed near 25.4 ns/call.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -325,6 +339,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The direct `erfc` table regenerated identically at 256 and 512 bits of MPFR precision. The software-FMA sweep matched MPFR result bits and expected IEEE flags in all four modes on 502,002 inputs. The bin edges and midpoints passed the release regression, and the generic and `soft-fma` proptests passed 50 iterations each.
 - The unscaled `hypot` changes passed 50 focused MPFR runs in both generic and `soft-fma` builds, along with the native, opt-in glibc, emulated AArch64, and scalar and SIMD WASI suites. In all three x86-64 builds, a separate survey matched MPFR rounding on 512,615 pairs per rounding mode. A sweep of 96,000 exact norms per mode checked the result bits with clear flags, a sticky `INEXACT` flag, and inexact traps enabled.
 - The `expm1` table regenerated identically at 256 and 512 bits of MPFR precision. The final code matched MPFR result bits and expected flags in all four modes in generic, native, and software-FMA surveys. The surveys used 1,446,860 inputs around the dyadic range, 1,250,000 smaller and larger inputs, and 407,780 inputs around the original exponential reduction, overflow, and tiny boundaries per mode. The `expm1` and `tanh` properties each passed 50 focused runs in generic and `soft-fma` builds. The x86-64 release suites, MPFR-backed glibc comparisons, emulated AArch64, and scalar and SIMD WASI passed.
+- Both changed `erfc` tables regenerated identically at 256 and 512 bits of MPFR precision. The `erf` and `erfc` result bits and flags matched MPFR on 692,568 inputs per function and rounding mode in all three x86-64 builds. Additional `erfc` surveys matched the result bits and flags on 902,002 inputs around [2, 8] and 496,383 tail inputs per mode with software FMA, including the normal-to-subnormal transition. The direct [1/16, 2) path passed a 915,921-input survey in all four modes and all three x86-64 builds. The relevant properties each passed 50 focused runs in generic and software-FMA builds. Debug, native, opt-in glibc, emulated AArch64, scalar and SIMD WASI, Clippy, and documentation checks passed.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
@@ -342,7 +357,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
 - An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
-- Software-FMA `erfc` still trails glibc in throughput and latency.
+- Software-FMA `erfc` still trails glibc in throughput on [8, 10] and in latency on [0, 2]. Generic negative-argument throughput for `erfc` also trails glibc. Native and generic `erf` latency remains higher than glibc.
 - Generic and software-FMA `expm1` still trail glibc in throughput on [-1, 1]. Software-FMA throughput is also slower on [-38, 40].
 - Software-FMA `asinh` and `acosh` still trail glibc in throughput. Their latency is lower than glibc in all three x86-64 builds.
 - Generic and software-FMA `hypot` still trail glibc in throughput. Earlier prototypes used unconditional MXCSR reads, residue checks before the floating-point kernel, or a fully integer Newton kernel. Their timings are in `git show dc4bcb6:HANDOFF.md`.
