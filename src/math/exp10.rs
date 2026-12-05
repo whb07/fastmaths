@@ -5,8 +5,9 @@
 //! exp/exp2 (`EXP_TAB_U64`); extreme results use exp2's `specialcase`.
 
 use super::exp::EXP_TAB_U64;
-use super::exp_precision::{Base, exp_directed};
+use super::exp_precision::exp_directed;
 use super::exp2::specialcase;
+use super::fixed::Base;
 use super::utils::rounds_to_nearest;
 use super::{f64_from_bits, f64_to_bits};
 

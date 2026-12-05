@@ -385,7 +385,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
 
     let checks_mode = CHECK_TINY && super::arch::HAS_ROUNDING_MODE;
     if checks_mode && !super::utils::rounds_to_nearest() {
-        return super::exp_precision::exp_directed::<HW>(x, super::exp_precision::Base::Natural);
+        return super::exp_precision::exp_directed::<HW>(x, super::fixed::Base::Natural);
     }
 
     // As glibc, k ignores the tail (|xtail| <= 2^-60 |x|): r just grows

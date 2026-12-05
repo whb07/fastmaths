@@ -3244,6 +3244,42 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn logarithms_round_close_to_directed_boundaries() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        type Case = (fn(f64) -> f64, fn(Float) -> Float, u64);
+        let cases: [Case; 4] = [
+            (fastmaths::ln, Float::ln, 0x3fee_4ee0_9aed_65ac),
+            (fastmaths::log2, Float::log2, 0x3fe8_f826_fb09_41ac),
+            (fastmaths::log10, Float::log10, 0x400a_3364_156f_6824),
+            // The normalized encoding of 2^-1023 has zero bits.
+            (fastmaths::ln, Float::ln, 0x0008_0000_0000_0000),
+        ];
+        for (candidate, reference, bits) in cases {
+            let x = f64::from_bits(bits);
+            let want = reference(Float::with_val(MPFR_PREC, x));
+            for (mode, round) in [
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let got = with_rounding_mode(mode, || candidate(black_box(x)));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_f64_round(round).to_bits(),
+                    "x={bits:#018x}, mode {mode:#x}",
+                );
+            }
+        }
+    }
+
     #[test]
     fn tan_special_cases() {
         assert!(fastmaths::tan(f64::NAN).is_nan());
@@ -3416,7 +3452,6 @@ mod tests {
             "log1p" => 1.005,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
-            "ln" | "log" => 1.001,
             "atanh" => 1.01, // glibc 2.75
             _ => 1.0,
         }
@@ -3484,7 +3519,7 @@ mod tests {
                 fastmaths::ln,
                 mpfr_ln_f64,
                 (1e-307, 1e308, true, false),
-                1.001,
+                1.0,
             ), // glibc 1.00
             (
                 "log2",
@@ -3519,21 +3554,21 @@ mod tests {
                 fastmaths::ln,
                 mpfr_ln_f64,
                 (0.3, 3.0, false, false),
-                1.006,
+                1.0,
             ), // near 1
             (
                 "log2",
                 fastmaths::log2,
                 mpfr_log2_f64,
                 (0.3, 3.0, false, false),
-                1.006,
+                1.0,
             ), // near 1
             (
                 "log10",
                 fastmaths::log10,
                 mpfr_log10_f64,
                 (0.3, 3.0, false, false),
-                1.006,
+                1.0,
             ), // near 1
             (
                 "log1p",

@@ -1612,6 +1612,10 @@ const LOG10_2_LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
 const K1_LO: u64 = 0x3fd6_0000_0000_0000;
 const K1_HI: u64 = 0x4006_0000_0000_0000;
 
+// A bit pattern outside the positive normalized encoding, including the
+// sign-extended exponents used for subnormals.
+const LN_SPECIAL: u64 = (-0.0f64).to_bits();
+
 // Each exact power of ten lands in a different row of the log table.
 // log10(1) is handled separately in the near-one path.
 const LOG10_EXACT: [u64; N as usize] = {
@@ -1635,6 +1639,15 @@ const LOG10_EXACT: [u64; N as usize] = {
 #[cold]
 #[inline(always)]
 fn branch_hint_unlikely() {}
+
+#[inline(always)]
+const fn log_base<const TEN: bool>() -> super::fixed::Base {
+    if TEN {
+        super::fixed::Base::Ten
+    } else {
+        super::fixed::Base::Two
+    }
+}
 
 /// log2(x) (`TEN` false) or log10(x) (`TEN` true).
 ///
@@ -1661,7 +1674,7 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
             let (h, l) = ln1p_near1::<HW>(x - 1.0);
             let p = h * mh;
             let e = super::mla::<HW>(l, mh, super::mul_err::<HW>(h, mh, p) + h * ml);
-            return p + e;
+            return super::log_precision::finish_log(ix, p, e, log_base::<TEN>());
         }
         return log_b_table::<HW, TEN, true>(ix);
     }
@@ -1728,21 +1741,28 @@ fn log_b_table<const HW: bool, const TEN: bool, const ACC: bool>(ix: u64) -> f64
     let mut e = 0.0;
     let sh = fasttwosum(th, hi, &mut e);
     let poly = eval_poly::<HW>(r, r * r);
-    sh + ((e + lo + tl) + poly * mh)
+    super::log_precision::finish_log(ix, sh, (e + lo + tl) + poly * mh, log_base::<TEN>())
 }
 
 #[inline(always)]
 pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let ix = f64_to_bits(x);
+    ln_parts::<HW>(x).1
+}
+
+#[inline(always)]
+fn ln_parts<const HW: bool>(x: f64) -> (u64, (f64, f64)) {
+    // Return the normalized encoding for the directed fallback. LN_SPECIAL
+    // marks an exact or exceptional result already in the high part.
+    let ix = x.to_bits();
     if ix.wrapping_sub(K1_LO) < K1_HI - K1_LO {
         branch_hint_unlikely();
         if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
             if ix == f64_to_bits(1.0) {
-                return (0.0, 0.0);
+                return (LN_SPECIAL, (0.0, 0.0));
             }
-            return ln1p_near1::<HW>(x - 1.0); // x - 1 is exact
+            return (ix, ln1p_near1::<HW>(x - 1.0)); // x - 1 is exact
         }
-        return ln_table::<HW, true>(ix);
+        return (ix, ln_table::<HW, true>(ix));
     }
 
     // Fast path for exact powers of two (positive normals only).
@@ -1752,7 +1772,7 @@ pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
         if mant == 0 && exp != 0 && exp != 0x7ff {
             let k = exp as i32 - 1023;
             let kd = k as f64;
-            return (kd * LN2_HI, kd * LN2_LO);
+            return (ix, (kd * LN2_HI, kd * LN2_LO));
         }
     }
 
@@ -1760,11 +1780,11 @@ pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
         let (ix2, special) = log_special(ix);
         if let Some(value) = special {
-            return (value, 0.0);
+            return (LN_SPECIAL, (value, 0.0));
         }
-        return ln_table::<HW, false>(ix2);
+        return (ix2, ln_table::<HW, false>(ix2));
     }
-    ln_table::<HW, false>(ix)
+    (ix, ln_table::<HW, false>(ix))
 }
 
 /// ln_dd outside the near-1 window, for the bits of a positive normal x:
@@ -1941,8 +1961,11 @@ unsafe fn ln_fma(x: f64) -> f64 {
 
 #[inline(always)]
 fn ln_impl<const HW: bool>(x: f64) -> f64 {
-    let (hi, lo) = ln_dd::<HW>(x);
-    hi + lo
+    let (ix, (hi, lo)) = ln_parts::<HW>(x);
+    if ix == LN_SPECIAL {
+        return hi;
+    }
+    super::log_precision::finish_log(ix, hi, lo, super::fixed::Base::Natural)
 }
 
 /// r^2 (A0 + A1 r + ... + A4 r^4): ln(1 + r) - r for |r| < 2^-8.

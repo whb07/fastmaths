@@ -5,7 +5,8 @@
 //! boundaries explicitly; constants sourced from glibc/core-math.
 
 use super::arch::HAS_ROUNDING_MODE;
-use super::exp_precision::{Base, exp_directed};
+use super::exp_precision::exp_directed;
+use super::fixed::Base;
 use super::utils::rounds_to_nearest;
 use super::{exp::EXP_TAB_U64, f64_from_bits, f64_to_bits, mla};
 
