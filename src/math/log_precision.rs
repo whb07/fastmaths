@@ -119,6 +119,18 @@ pub(super) fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
     // x = 2^k m, with 1 <= m < 2. ln(m) = 2 atanh((m-1)/(m+1)).
     let r =
         Fixed::<M>::shifted(fraction, Fixed::<M>::FRAC).div_word(u128::from((1 << 53) + fraction));
+    let ln_m = log_series(r);
+    let k_ln2 = Fixed::<M>::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC)
+        .mul(Fixed::from_log(&LN2));
+    if k < 0 {
+        k_ln2.sub(ln_m).0
+    } else {
+        k_ln2.add(ln_m)
+    }
+}
+
+/// 2 atanh(r) for a reduced logarithm argument with 0 <= r <= 1/3.
+pub(super) fn log_series<const M: usize>(r: Fixed<M>) -> Fixed<M> {
     let square = r.mul(r);
     let mut term = r;
     let mut series = term;
@@ -129,14 +141,7 @@ pub(super) fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
         }
         series = series.add(term.div_word(n));
     }
-    let ln_m = series.add(series);
-    let k_ln2 = Fixed::<M>::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC)
-        .mul(Fixed::from_log(&LN2));
-    if k < 0 {
-        k_ln2.sub(ln_m).0
-    } else {
-        k_ln2.add(ln_m)
-    }
+    series.add(series)
 }
 
 fn log1p_magnitude<const M: usize>(x: f64) -> Fixed<M> {

@@ -38,7 +38,7 @@ fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u
     )
 }
 
-fn exp_series<const M: usize>(reduced: Fixed<M>, negative: bool) -> Fixed<M> {
+pub(super) fn exp_series<const M: usize>(reduced: Fixed<M>, negative: bool) -> Fixed<M> {
     let mut term = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);
     let mut sum = term;
     for n in 1..=80 {

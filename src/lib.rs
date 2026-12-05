@@ -11,8 +11,7 @@
 //!
 //! Accuracy, measured against MPFR: in round-to-nearest every function is
 //! within 1 ULP (most within about 0.5, several correctly rounded); in the
-//! directed rounding modes, the tests use a 1 ULP bound for most functions
-//! and a 1.02 ULP bound for `tgamma`. `sin`, `cos`, and `tan`
+//! directed rounding modes, the tests use a 1 ULP bound. `sin`, `cos`, and `tan`
 //! round to nearest in every mode, as glibc does, within 0.6 ULP. The exact
 //! operations (rounding, scaling, remainders, `fma`, `sqrt`, ...) are exact
 //! or correctly rounded in every mode.
@@ -3451,7 +3450,6 @@ mod tests {
         match name {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
-            "tgamma" => 1.02,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
             _ => 1.0,
@@ -3737,8 +3735,8 @@ mod tests {
                 "tgamma",
                 fastmaths::tgamma,
                 mpfr_tgamma_f64,
-                (-50.0, 171.0, false, false),
-                1.02,
+                (-184.0, 171.62, false, false),
+                1.0,
             ), // glibc 4.53
             (
                 "atan2",
@@ -7482,6 +7480,44 @@ mod tests {
                 assert_eq!(got.to_bits(), want, "tgamma({x:e}) mode {mode:#x}");
                 #[cfg(target_arch = "x86_64")]
                 assert_eq!(flags, 16 | 32, "tgamma({x:e}) mode {mode:#x}");
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn tgamma_rounds_close_to_directed_boundaries() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        for bits in [
+            0x4039_d8b0_2157_2d70,
+            0x4051_cfff_ffff_ff8b,
+            0xc065_3757_61f8_a509,
+            0xc064_aace_640a_2297,
+            0xc066_2bb0_e9d6_0b4c,
+            0xb920_0000_0000_0000,
+            0x3910_0000_0000_0000,
+            0x3900_0000_0000_0000,
+            0xb900_0000_0000_0000,
+        ] {
+            let x = f64::from_bits(bits);
+            let want = Float::with_val(MPFR_PREC, x).gamma();
+            for (mode, round) in [
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let got = with_rounding_mode(mode, || fastmaths::tgamma(black_box(x)));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_f64_round(round).to_bits(),
+                    "tgamma({x:e}), mode {mode:#x}",
+                );
             }
         }
     }

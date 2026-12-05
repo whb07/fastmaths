@@ -8,7 +8,7 @@
 //! is needed.
 
 use super::arch::{Rounding, rounding_mode};
-use super::utils::{raise_underflow, signed_sum};
+use super::utils::{raise_underflow, rounds_to_nearest, signed_sum};
 use super::{asdouble, exp, expm1, fasttwosum, fma_t, mla, mul_err, residual, roundeven_finite};
 use super::{copysign, floor, rint};
 
@@ -5208,6 +5208,7 @@ const TGAMMA_EPS_BIG: f64 = f64::from_bits(0x3ba2e3b40a0e9b4f);
 const TGAMMA_EPS_BIG2: f64 = f64::from_bits(0x3b66aad80c11872c);
 
 const TWO_POW_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
+const TWO_POW_M110: f64 = f64::from_bits(0x3910_0000_0000_0000);
 const TWO_POW_M200: f64 = f64::from_bits(0x3370_0000_0000_0000);
 const TWO_POW_M822: f64 = f64::from_bits(0x0c90_0000_0000_0000);
 const TWO_POW_874: f64 = f64::from_bits(0x7690_0000_0000_0000);
@@ -5225,9 +5226,22 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         // relative to the result. Handling this separately keeps x * x (and
         // the polynomial below) from raising a spurious UNDERFLOW.
         let fh = 1.0 / x;
-        if fh.is_infinite() {
-            // |x| < ~5.6e-309: Gamma(x) overflows exactly when 1/x does.
+        if fh.is_infinite() || ax <= f64::from_bits(1 << 50) {
+            // |x| <= 2^-1024: the reciprocal provides the range result.
             return Some(fh);
+        }
+        if ax < TWO_POW_M110 {
+            // For a non-power of two, the odd significand of x is at most
+            // 53 bits. On the normalized reciprocal grid the reciprocal
+            // is at least 2^-106 from a boundary or midpoint. The gamma
+            // correction is too small to change that rounding.
+            let fraction = ax.to_bits() & ((1u64 << 52) - 1);
+            let power_of_two = if ax < f64::MIN_POSITIVE {
+                fraction.is_power_of_two()
+            } else {
+                fraction == 0
+            };
+            return Some(if power_of_two { fh - EULER_GAMMA } else { fh });
         }
         // 1 - fh * x is exact, so fl recovers 1/x - fh to working precision.
         // Without FMA, on fh 2^-128 and x 2^128 (exact; same product), as fh
@@ -5237,7 +5251,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         } else {
             residual::<HW>(fh * TWO_POW_M128, x * TWO_POW_128, 1.0) * fh
         };
-        return Some(fh + (fl - EULER_GAMMA));
+        return gamma_interval(fh, fl - EULER_GAMMA, 0.0);
     }
     if ax < 0.25 {
         let x2 = x * x;
@@ -5262,6 +5276,12 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         fl = twosum(fl, fll, &mut fll);
         fh = fasttwosum(fh, fl, &mut fl);
         fl = fasttwosum(fl, fll, &mut fll);
+        if let Some(value) = directed_gamma_interval(fh, fl + fll) {
+            return Some(value);
+        }
+        if !rounds_to_nearest() {
+            return None;
+        }
         let mut et = 0.0;
         fasttwosum(fh, 2.0 * fl, &mut et);
         if et == 0.0 {
@@ -5283,7 +5303,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
     if fx == x {
         // A positive integer (tgamma_impl has handled zeros and poles).
         let n = x as i64;
-        if n <= 20 {
+        if n <= 23 {
             let mut acc: u128 = 1;
             for i in 2..n {
                 acc *= i as u128;
@@ -5299,7 +5319,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
             lo = l;
             x0 += 1.0;
         }
-        return Some(hi + lo);
+        return gamma_interval(hi, lo, 0.0);
     }
 
     if x < -3.0 {
@@ -5326,12 +5346,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         let rl = (residual::<HW>(rh, ph, 1.0) - pl * rh) * rh;
         let eps =
             rh * (f64::from_bits(0x3bbeb2049057bc61) - x * f64::from_bits(0x3b661019f74442b7));
-        let ub = rh + (rl + eps);
-        let lb = rh + (rl - eps);
-        if ub == lb {
-            return Some(ub);
-        }
-        return None;
+        return gamma_interval(rh, rl, eps);
     }
 
     if x > 4.0 {
@@ -5339,12 +5354,7 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
         let lh = as_lgamma_asym::<HW>(x, &mut ll);
         let (yh, yl) = exp_dd_parts::<HW>(lh, ll);
         let eps = yh * (TGAMMA_EPS_BIG + x * TGAMMA_EPS_BIG2);
-        let ub = yh + (yl + eps);
-        let lb = yh + (yl - eps);
-        if ub == lb {
-            return Some(ub);
-        }
-        return None;
+        return gamma_interval(yh, yl, eps);
     }
 
     let z = x;
@@ -5380,8 +5390,31 @@ fn tgamma_fast<const HW: bool>(x: f64) -> Option<f64> {
     let rl = (residual::<HW>(rh, wh, 1.0) - wl * rh) * rh;
     fh = muldd2::<HW>(rh, rl, fh, fl, &mut fl);
     let eps = fh * TGAMMA_EPS;
-    let ub = fh + (fl + eps);
-    let lb = fh + (fl - eps);
+    gamma_interval(fh, fl, eps)
+}
+
+#[inline(always)]
+fn gamma_interval(hi: f64, lo: f64, eps: f64) -> Option<f64> {
+    directed_gamma_interval(hi, lo).or_else(|| {
+        if rounds_to_nearest() {
+            gamma_bounds(hi, lo, eps)
+        } else {
+            None
+        }
+    })
+}
+
+#[inline(always)]
+fn directed_gamma_interval(hi: f64, lo: f64) -> Option<f64> {
+    // Allow for the directed errors in the polynomial and its corrections.
+    let wide = hi.abs() * f64::from_bits(0x3c60_0000_0000_0000); // 2^-57
+    gamma_bounds(hi, lo, wide)
+}
+
+#[inline(always)]
+fn gamma_bounds(hi: f64, lo: f64, eps: f64) -> Option<f64> {
+    let ub = hi + (lo + eps);
+    let lb = hi + (lo - eps);
     if ub == lb {
         return Some(ub);
     }
@@ -6176,6 +6209,9 @@ fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
     }
     if let Some(v) = tgamma_fast::<HW>(x) {
         return v;
+    }
+    if !rounds_to_nearest() {
+        return super::gamma_precision::gamma_directed(x);
     }
     tgamma_slow::<HW>(x)
 }

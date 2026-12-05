@@ -55,6 +55,7 @@ mod fmax;
 mod fmin;
 mod fmod;
 mod gamma;
+mod gamma_precision;
 mod hypot;
 mod ilogb;
 mod invtrig_data;
