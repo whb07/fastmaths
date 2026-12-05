@@ -5338,6 +5338,59 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn erfc_rounds_near_asymptotic_boundaries() {
+        use rug::float::Round;
+
+        for center in [
+            0x3ffb_59ff_b450_828cu64, // accurate asymptotic threshold
+            0x4007_1378_6d9c_7c09,    // fast asymptotic threshold
+            0x4024_a42b_163f_7a7d,    // hard rounding case
+            25.0f64.to_bits(),        // separate-product cutoff
+            0x403a_8b12_fc6e_4892,    // normal to subnormal
+            0x403a_8f7b_fbd1_5495,    // hard subnormal rounding case
+            0x403b_39dc_41e4_8bfd,    // round-to-nearest underflow to zero
+        ] {
+            for offset in -2..=2 {
+                let x = f64::from_bits(center.wrapping_add_signed(offset));
+                let exact = Float::with_val(MPFR_PREC, x).erfc();
+                for (mode, round) in [
+                    (FE_TONEAREST, Round::Nearest),
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let got =
+                        with_rounding_mode(mode, || fastmaths::erfc(core::hint::black_box(x)));
+                    assert_eq!(
+                        got.to_bits(),
+                        exact.to_f64_round(round).to_bits(),
+                        "erfc({x}) in rounding mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn erfc_hard_subnormal_raises_underflow() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        let x = f64::from_bits(0x403a_8f7b_fbd1_5495);
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            let (_, flags) =
+                with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::erfc(black_box(x))));
+            assert_eq!(flags, 0x30, "erfc({x}) in rounding mode {mode:#x}");
+        }
+    }
+
     #[test]
     fn exp10_special_cases() {
         assert!(fastmaths::exp10(f64::NAN).is_nan());

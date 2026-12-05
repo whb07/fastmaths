@@ -485,11 +485,11 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
         }
     }
     if x == f64::from_bits(0x403a8f7bfbd15495) {
-        return fma_t::<HW>(
-            f64::from_bits(0x0000000000000001),
-            -0.25,
-            f64::from_bits(0x000667bd620fd95b),
-        );
+        static SUBNORMAL: f64 = f64::from_bits(0x000667bd620fd95b);
+        // SAFETY: reading a valid static. The fused result must round in
+        // the active mode and raise UNDERFLOW and INEXACT at run time.
+        let hi = unsafe { core::ptr::read_volatile(&SUBNORMAL) };
+        return fma_t::<HW>(f64::from_bits(0x0000000000000001), -0.25, hi);
     }
     let mut h = 0.0;
     let mut l = 0.0;
