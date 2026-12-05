@@ -52,12 +52,22 @@ pub(super) fn asinh_directed(x: f64, hi: f64, lo: f64) -> f64 {
     log_near_boundary(LogInput::Asinh(x), hi, lo)
 }
 
+/// Round a finite acosh result for x > 1.
+#[inline(always)]
+pub(super) fn finish_acosh(x: f64, hi: f64, lo: f64) -> f64 {
+    if rounds_to_nearest() {
+        return hi + lo;
+    }
+    log_near_boundary(LogInput::Acosh(x), hi, lo)
+}
+
 #[derive(Clone, Copy)]
 enum LogInput {
     Encoded(u64, Base),
     OnePlus(f64),
     Atanh(f64),
     Asinh(f64),
+    Acosh(f64),
 }
 
 #[cold]
@@ -72,6 +82,7 @@ fn log_near_boundary(input: LogInput, hi: f64, lo: f64) -> f64 {
     let negative = match input {
         LogInput::Encoded(ix, _) => (ix as i64) < (1.0f64.to_bits() as i64),
         LogInput::OnePlus(x) | LogInput::Atanh(x) | LogInput::Asinh(x) => x.is_sign_negative(),
+        LogInput::Acosh(_) => false,
     };
     let up = rounding_mode()
         == if negative {
@@ -105,7 +116,8 @@ fn log_interval<const M: usize>(input: LogInput, up: bool) -> (u64, u64) {
         // atanh(x) = (ln(1 + x) - ln(1 - x))/2. The logarithms
         // have opposite signs, so add their magnitudes.
         LogInput::Atanh(x) => log1p_magnitude::<M>(x).add(log1p_magnitude::<M>(-x)).shr(1),
-        LogInput::Asinh(x) => asinh_magnitude::<M>(x.abs()),
+        LogInput::Asinh(x) => inverse_hyperbolic_magnitude::<M, false>(x.abs()),
+        LogInput::Acosh(x) => inverse_hyperbolic_magnitude::<M, true>(x),
     };
 
     // |r| <= 1/3 limits propagation of Taylor-term truncation to a
@@ -209,20 +221,32 @@ fn small_log1p_magnitude<const M: usize>(r: Fixed<M>, negative: bool) -> Fixed<M
     }
 }
 
-fn asinh_magnitude<const M: usize>(x: f64) -> Fixed<M> {
-    // Normalize by 2^k so x and sqrt(1 + x^2) fit in fixed point.
+/// ln(x + sqrt(x^2 ± 1)), with x positive and x > 1 for acosh.
+fn inverse_hyperbolic_magnitude<const M: usize, const ACOSH: bool>(x: f64) -> Fixed<M> {
+    // Normalize by 2^k so both terms inside the logarithm fit in fixed point.
     let k = (((x.to_bits() >> 52) as i32) - 1023).max(0);
     let scaled_bits = x.to_bits() - ((k as u64) << 52);
     let scaled = Fixed::<M>::from_float(f64::from_bits(scaled_bits));
-    let root = if 2 * k > Fixed::<M>::FRAC {
+    let root = if ACOSH && k == 0 {
+        // x^2 - 1 = (x - 1)(x + 1). Normalize the small factor by an
+        // even exponent so the square-root seed stays in [1, 4).
+        let d = x - 1.0;
+        let shift = ((1024 - (d.to_bits() >> 52) as i32) / 2) as usize;
+        let ds = Fixed::<M>::from_scaled_float(d, (2 * shift) as i32);
+        let sum = scaled.add(Fixed::shifted(1, Fixed::<M>::FRAC));
+        sqrt_fixed(ds.mul(sum)).shr(shift)
+    } else if 2 * k > Fixed::<M>::FRAC {
         // The contribution of 2^-2k to the root is below one fixed-point unit.
         scaled
     } else {
-        let square = scaled
-            .mul(scaled)
-            .add(Fixed::shifted(1, Fixed::<M>::FRAC - 2 * k));
-        let h = f64::from_bits(square.rounded_bits(0, false));
-        sqrt_fixed(square, super::sqrt(h))
+        let squared = scaled.mul(scaled);
+        let correction = Fixed::shifted(1, Fixed::<M>::FRAC - 2 * k);
+        let square = if ACOSH {
+            squared.sub(correction).0
+        } else {
+            squared.add(correction)
+        };
+        sqrt_fixed(square)
     };
     let arg = scaled.add(root);
     let hi_bits = arg.rounded_bits(0, false);
@@ -235,7 +259,8 @@ fn asinh_magnitude<const M: usize>(x: f64) -> Fixed<M> {
 /// Refine a binary64 root using a fixed divisor. Each residual correction
 /// gains about 50 bits since the seed differs from the root by less than
 /// 2^-50 relative. The last correction's truncation is at fixed precision.
-fn sqrt_fixed<const M: usize>(square: Fixed<M>, seed: f64) -> Fixed<M> {
+fn sqrt_fixed<const M: usize>(square: Fixed<M>) -> Fixed<M> {
+    let seed = super::sqrt(f64::from_bits(square.rounded_bits(0, false)));
     let mut root = Fixed::<M>::from_float(seed);
     for _ in 0..M {
         let squared = root.mul(root);
@@ -255,7 +280,7 @@ fn sqrt_fixed<const M: usize>(square: Fixed<M>, seed: f64) -> Fixed<M> {
     root
 }
 
-/// Divide by 2^scale times a positive binary64 value in [1, 8).
+/// Divide by 2^scale times a positive binary64 value in [1/2, 8).
 fn divide_by_float<const M: usize>(value: Fixed<M>, bits: u64, scale: i32) -> Fixed<M> {
     let exponent = (bits >> 52) as i32 - 1023;
     let significand = (bits & ((1 << 52) - 1)) | (1 << 52);

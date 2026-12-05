@@ -5,8 +5,8 @@
 //! double-double (near 1 as 1 + u) and the logarithm taken of it, so the
 //! result is rounded essentially once. Within 2^-20 of 1, a short series in
 //! x - 1 instead; for x >= 2^32, acosh(x) = ln(2x) - 1/(4x^2) - ... is
-//! ln(2x) to within 2^-18 ULP. (From 2^26, the omitted 1/(4x^2) reached
-//! 0.011 ULP, enough to misround in the directed modes.)
+//! ln(2x) to within 2^-18 ULP. Directed results close to a rounding
+//! boundary use a fixed-point evaluation.
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
@@ -29,7 +29,7 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
         return x + x;
     }
     if x < 1.0 {
-        return f64::NAN;
+        return super::domain_nan(x);
     }
     let e = ((x.to_bits() >> 52) & 0x7ff) as i32;
     let (h, l) = if e >= 0x3ff + 32 {
@@ -39,10 +39,12 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
         let (lh, ll) = ln_dd::<HW>(x);
         let (sh, se) = two_sum(lh, LN2_HI);
         (sh, se + (ll + LN2_LO))
-    } else {
-        if x < NEAR1 {
-            return acosh_near1::<HW>(x - 1.0);
+    } else if x < NEAR1 {
+        if x == 1.0 {
+            return 0.0;
         }
+        acosh_near1::<HW>(x - 1.0)
+    } else {
         let zh = x * x;
         let zl = mul_err::<HW>(x, x, zh);
         let (wh, we) = two_sum(zh, -1.0);
@@ -62,7 +64,7 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
             ln_sum_with_sqrt_corr::<HW>(ah, ae, s, err)
         }
     };
-    h + l
+    super::log_precision::finish_acosh(x, h, l)
 }
 
 /// 1 + 2^-20: below it, acosh(1 + d) by its series in d.
@@ -76,14 +78,11 @@ const C2: f64 = 3.0 / 160.0;
 /// once.
 #[cold]
 #[inline(never)]
-fn acosh_near1<const HW: bool>(d: f64) -> f64 {
-    if d == 0.0 {
-        return 0.0; // x == 1, +0 in every rounding mode
-    }
+fn acosh_near1<const HW: bool>(d: f64) -> (f64, f64) {
     let t = 2.0 * d;
     let s = sqrt(t);
     let corr = residual::<HW>(s, s, t) / (s + s);
-    s + (corr + s * (d * (C1 + d * C2)))
+    (s, corr + s * (d * (C1 + d * C2)))
 }
 
 #[cfg(all(
@@ -142,6 +141,60 @@ mod directed_tests {
         }
         for mode in MODES {
             assert_eq!(in_mode(mode, 1.0).to_bits(), 0, "acosh(1) is +0");
+        }
+    }
+
+    #[test]
+    fn acosh_raises_invalid_outside_its_domain() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        for x in [
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            1.0f64.next_down(),
+        ] {
+            let (actual, flags) = with_ieee_flags(|| acosh(black_box(x)));
+            assert!(actual.is_nan(), "acosh({x:e})");
+            assert_eq!(flags, 1, "acosh({x:e}) should raise INVALID");
+        }
+        for (x, expected) in [(1.0, 0.0f64), (f64::INFINITY, f64::INFINITY)] {
+            let (actual, flags) = with_ieee_flags(|| acosh(black_box(x)));
+            assert_eq!(actual.to_bits(), expected.to_bits(), "acosh({x:e})");
+            assert_eq!(flags, 0, "acosh({x:e})");
+        }
+    }
+
+    #[cfg(feature = "mpfr")]
+    #[test]
+    fn acosh_resolves_directed_rounding_boundaries() {
+        use rug::{Float, float::Round};
+
+        for x in [
+            1.0f64.next_up(),
+            super::NEAR1.next_down(),
+            super::NEAR1,
+            f64::from_bits(0x3ff0_0185_b999_71a8),
+            f64::from_bits(0x3ff6_5e30_b421_1299),
+            f64::from_bits(0x4000_f685_cffc_6205),
+            f64::from_bits(0x4209_6029_ef42_14c9),
+            f64::MAX,
+        ] {
+            let reference = Float::with_val(256, x).acosh();
+            for (mode, round) in
+                MODES
+                    .into_iter()
+                    .skip(1)
+                    .zip([Round::Down, Round::Up, Round::Zero])
+            {
+                assert_eq!(
+                    in_mode(mode, x).to_bits(),
+                    reference.to_f64_round(round).to_bits(),
+                    "acosh({x:e}) in mode {mode:#x}"
+                );
+            }
         }
     }
 }
