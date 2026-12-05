@@ -338,6 +338,15 @@ The `expm1` comparison at `c20030c` used four interleaved rounds pinned to CPU 1
 
 The dyadic kernel sums the leading terms exactly on a 2^-52 grid. The software-FMA path outside the dyadic range evaluates a shorter approximation and checks its rounding interval before falling back to the compensated kernel.
 
+The `hypot` comparison at `a69bd57` used four interleaved rounds pinned to CPU 14. Times are in ns/call. Each row shows `75dcfa8` → `4bf2b30` → `a69bd57` (glibc).
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| Throughput | 4.21 → 5.32 → 4.95 (5.46) | 5.02 → 6.12 → 5.41 (5.21) | 6.82 → 7.15 → 6.76 (5.18) |
+| Latency | 13.33 → 10.43 → 10.02 (14.85) | 13.51 → 11.05 → 10.11 (14.66) | 16.49 → 13.91 → 13.43 (14.61) |
+
+The exact-norm screen compares the lowest set bits of the two inputs before sorting them. The x86-64 path checks the exception mask and sticky `INEXACT` bit after that screen.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -356,6 +365,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The `logb` and `ilogb` flag regression checks signed zeros, infinities, negative quiet and signaling NaNs, and finite exponents in all four modes. The two routines passed focused 50-run MPFR loops in the generic and `soft-fma` builds.
 - The ordinary software-FMA `hypot` change passed focused 50-run MPFR loops in both builds. Its survey matched MPFR result bits and preserved the previous kernel's flags for 512,615 input pairs in all four modes. Scalar and SIMD WASI and the emulated AArch64 suites also passed.
 - The two `hypot` underflow fixes passed another 50-run MPFR loop in each build. The separate survey matched all four MPFR results on 512,615 pairs and checked 257,612 mode and input combinations around the least normal result against the IEEE tininess rule in each x86-64 build. On this system, glibc can set `UNDERFLOW` when the approximation used in its final scaling is tiny even though the exact norm falls outside that mode's tininess range.
+- The `hypot` screen at `a69bd57` matched MPFR and preserved exception flags on 512,615 pairs per mode in native, generic, and software-FMA builds. A separate sweep of 96,000 exact pairs per build tested clear flags, a sticky `INEXACT` flag, and enabled inexact traps in all four modes. The full validation matrix and both 50-run MPFR loops passed.
 - The direct `erfc` table passed 50 focused MPFR runs in generic and `soft-fma` builds. The four-mode test walks the neighbors of every table boundary. A generic survey matched the MPFR result bits on 431,877 inputs in all four modes, and 400,000 additional finite inputs passed the exception-flag sweep.
 - The integer-rounding regressions check result values and flags in all four modes, including subnormals, ties, NaNs, and limits of the signed 64-bit range. The separate survey matched glibc on 140,006 inputs per rounding mode and function on x86-64 and under AArch64 emulation. The focused MPFR loops passed 50 runs for the integer-rounding functions in generic and `soft-fma` builds.
 - The hardware exception regression checks `INVALID` after an unused `sqrt` result and `OVERFLOW` and `INEXACT` after an unused `fma` result on x86-64 and AArch64. With this fix the full release MPFR suite passed 50 runs each in generic and `soft-fma` builds, with 100,000 cases per property test.
