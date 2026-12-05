@@ -133,27 +133,26 @@ unsafe fn hypot_fma(x: f64, y: f64) -> f64 {
 
 #[inline(always)]
 fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
-    let mut ax = x.abs();
-    let mut ay = y.abs();
-
-    // C99 F.9.4.3: hypot(+-inf, y) is +inf even if y is a quiet NaN, so
-    // check infinity before NaN (a signaling NaN still gives NaN, INVALID).
-    if ax.is_infinite() || ay.is_infinite() {
-        if super::is_snan(x) || super::is_snan(y) {
-            return x + y;
+    let (ax, ay) = (x.abs(), y.abs());
+    let (ax, ay) = if HW {
+        if ax.is_infinite() || ay.is_infinite() || ax.is_nan() || ay.is_nan() {
+            return hypot_nonfinite(x, y);
         }
-        return f64::INFINITY;
-    }
-    if ax.is_nan() || ay.is_nan() {
-        // A NaN argument, quieted.
-        return x + y;
-    }
-
-    if ax < ay {
-        core::mem::swap(&mut ax, &mut ay);
-    }
-    if ax == 0.0 {
-        return 0.0;
+        if ax < ay { (ay, ax) } else { (ax, ay) }
+    } else {
+        // Ordering the absolute encodings avoids an FP conditional swap.
+        // NaNs and infinities sort above all finite magnitudes.
+        let ix = ax.to_bits();
+        let iy = ay.to_bits();
+        let hi = ix.max(iy);
+        let lo = ix.min(iy);
+        if hi >= f64::INFINITY.to_bits() {
+            return hypot_nonfinite(x, y);
+        }
+        (f64::from_bits(hi), f64::from_bits(lo))
+    };
+    if ay == 0.0 {
+        return ax;
     }
     // For ay <= 2^-27 ax, hypot(ax, ay) = ax (1 + d) with 0 <= d < 2^-55,
     // which rounds in every mode as ax plus any positive amount below
@@ -185,6 +184,16 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
     kernel::<HW>(ax, ay)
 }
 
+#[cold]
+#[inline(never)]
+fn hypot_nonfinite(x: f64, y: f64) -> f64 {
+    // Infinity wins over a quiet NaN, but a signaling NaN raises INVALID.
+    if (x.is_infinite() || y.is_infinite()) && !super::is_snan(x) && !super::is_snan(y) {
+        return f64::INFINITY;
+    }
+    x + y
+}
+
 #[cfg(test)]
 mod special_case_tests {
     use super::hypot;
@@ -198,6 +207,21 @@ mod special_case_tests {
         }
         assert!(hypot(f64::NAN, 1.0).is_nan());
         assert!(hypot(1.0, f64::NAN).is_nan());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hypot_with_zero_keeps_the_magnitude_without_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        for x in [-0.0, -f64::from_bits(1), -3.0, -f64::MAX] {
+            for (a, b) in [(x, -0.0), (-0.0, x)] {
+                let (got, flags) = with_ieee_flags(|| hypot(black_box(a), black_box(b)));
+                assert_eq!(got.to_bits(), x.abs().to_bits(), "hypot({a:e}, {b:e})");
+                assert_eq!(flags, 0, "hypot({a:e}, {b:e})");
+            }
+        }
     }
 }
 
