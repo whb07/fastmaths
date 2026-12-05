@@ -24,6 +24,7 @@ The numerical review starts at `75dcfa8`.
 - `33588d6` applies the sign before rounding `atanh` and uses the fixed-point logarithms near a directed boundary.
 - `6d1c267` rounds the signed reflection result of `tgamma` directly to the subnormal grid and raises `UNDERFLOW` and `INEXACT` for those inexact results.
 - `8d21366` uses fixed-point logarithm and exponential intervals for `pow` near directed rounding boundaries. A mode probe before argument reduction lets the round-to-nearest path skip the reduction correction.
+- `2a32e32` preserves `pow` overflow flags when the result saturates to a finite value. The scaled exponential also raises underflow when it rounds directly to the subnormal grid, where the final scaling is exact.
 
 ## Benchmark
 
@@ -105,6 +106,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - `log1p` passed its focused 50-run loops in both configurations. A separate MPFR survey matched all directed results bit for bit on 520,270 inputs per build, with up to 1,200 bits of reference precision for tiny inputs.
 - `atanh` passed focused 50-run loops in both configurations. Its MPFR survey matched all directed results bit for bit on 442,472 inputs per build, with additional samples around the algorithm transitions, zero, and the poles.
 - `pow` and `tgamma` passed focused 50-run loops in both configurations. `pow` matched all directed MPFR results bit for bit on 643,445 input pairs per build, including arguments near 1, signed integer powers, and the overflow and subnormal boundaries. The `tgamma` reflection survey sampled 153,384 inputs per build around negative poles and the underflow region. Its largest remaining error was 1.01208 ULP.
+- The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
 - Debug tests, both wasm profiles under wasmtime, and the MPFR-backed opt-in glibc checks passed on the final tree. Formatting, docs with warnings denied, and the generic, x86-64-v3, wasm, and aarch64 Clippy checks passed.
