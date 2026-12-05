@@ -81,6 +81,31 @@ fn split(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
+/// Split a normal number at its top 26 significand bits. The subtraction
+/// is exact in every rounding mode. Both the high square and the product
+/// of the two parts are exact when they stay in the normal range.
+#[inline(always)]
+pub(super) fn split_26(a: f64) -> (f64, f64) {
+    const MASK: u64 = 0xffff_ffff_f800_0000;
+    #[cfg(target_arch = "x86_64")]
+    let hi = {
+        use core::arch::x86_64::{
+            _mm_and_pd, _mm_castsi128_pd, _mm_cvtsd_f64, _mm_set_sd, _mm_set1_epi64x,
+        };
+        // SAFETY: SSE2 is part of the x86_64 baseline. ANDPD keeps the
+        // significand in the FP registers for the following subtraction.
+        unsafe {
+            _mm_cvtsd_f64(_mm_and_pd(
+                _mm_set_sd(a),
+                _mm_castsi128_pd(_mm_set1_epi64x(MASK as i64)),
+            ))
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let hi = f64::from_bits(a.to_bits() & MASK);
+    (hi, a - hi)
+}
+
 /// x rounded to an integer r with |x - r| <= 1/2 in every rounding mode
 /// (ties to even when rounding to nearest), for finite x.
 ///

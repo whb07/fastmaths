@@ -1881,10 +1881,9 @@ pub(crate) fn ln1p_near1<const HW: bool>(r: f64) -> (f64, f64) {
         let t = mla::<HW>(r4, q4, small);
         (hi, mla::<HW>(r2, qh, t))
     } else {
-        // r = rhi + rlo with rhi of 26 bits: rhi^2 and B1_HI rhi are exact,
-        // and r2l = r^2 - r2 (Dekker's product; rlo^2 dropped, 2^-104 r^2).
-        let rhi = f64_from_bits(f64_to_bits(r) & 0xffff_ffff_f800_0000);
-        let rlo = r - rhi;
+        // rhi^2 and B1_HI rhi are exact. Expand r^2 - r2 as
+        // (rhi^2 - r2) + rlo (rhi + r) to recover the square's low part.
+        let (rhi, rlo) = super::utils::split_26(r);
         let r2l = (rhi * rhi - r2) + rlo * (rhi + r);
         let w = -0.5 * r2;
         let hi = r + w;

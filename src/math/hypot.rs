@@ -4,6 +4,7 @@
 //! sqrt(x^2+y^2) with a correction for the rounding of the sum of squares,
 //! which is formed exactly (double-double) with or without FMA.
 
+use super::utils::split_26;
 use super::{mla, mul_err, residual, sqrt, two_sum};
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
@@ -13,36 +14,11 @@ const R27: f64 = f64::from_bits(0x3e40_0000_0000_0000); // 2^-27
 const TWO29: f64 = f64::from_bits(0x41c0_0000_0000_0000); // 2^29
 const EPS60: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
 
-/// a = hi + lo exactly with hi the top 26 bits of a (lo has at most 27), so
-/// hi * hi and hi * lo are exact. A mask, unlike Veltkamp's split, is exact
-/// in every rounding mode and short: on x86_64 one ANDPD (LLVM compiles
-/// the bit operations on a scalar through the integer unit, a round trip
-/// that made the no-FMA hypot ~8% slower).
-#[inline(always)]
-fn split_mask(a: f64) -> (f64, f64) {
-    const MASK: u64 = 0xffff_ffff_f800_0000;
-    #[cfg(target_arch = "x86_64")]
-    let hi = {
-        use core::arch::x86_64::_mm_set1_epi64x;
-        use core::arch::x86_64::{_mm_and_pd, _mm_castsi128_pd, _mm_cvtsd_f64, _mm_set_sd};
-        // SAFETY: SSE2 is part of the x86_64 baseline.
-        unsafe {
-            _mm_cvtsd_f64(_mm_and_pd(
-                _mm_set_sd(a),
-                _mm_castsi128_pd(_mm_set1_epi64x(MASK as i64)),
-            ))
-        }
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let hi = f64::from_bits(a.to_bits() & MASK);
-    (hi, a - hi)
-}
-
 /// a^2 - p for p = a * a rounded, to within 2^-106 a^2 (only lo * lo is
 /// rounded), without FMA. Needs a^2 far from underflow.
 #[inline(always)]
 fn sq_err(a: f64, p: f64) -> f64 {
-    let (hi, lo) = split_mask(a);
+    let (hi, lo) = split_26(a);
     ((hi * hi - p) + (hi + hi) * lo) + lo * lo
 }
 
@@ -72,7 +48,7 @@ fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
     // hl^2 joins sl off the critical path. (Written hl (hh - h) = -hl^2 so
     // that LLVM does not pair it with hh^2 in a vector, which lengthened
     // the chain by a quarter.)
-    let (hh, hl) = split_mask(h);
+    let (hh, hl) = split_26(h);
     (h, ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)))
 }
 
