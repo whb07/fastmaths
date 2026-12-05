@@ -13,6 +13,8 @@ const TINY_VAL: f64 = f64::from_bits(0x2340_0000_0000_0000); // 2^-459
 const R27: f64 = f64::from_bits(0x3e40_0000_0000_0000); // 2^-27
 const TWO29: f64 = f64::from_bits(0x41c0_0000_0000_0000); // 2^29
 const EPS60: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
+// The smaller ordered kernel benchmarks faster on scalar WebAssembly.
+const UNORDERED_KERNEL: bool = !cfg!(all(target_arch = "wasm32", not(target_feature = "simd128")));
 
 /// a^2 - p for p = a * a rounded, to within 2^-106 a^2 (only lo * lo is
 /// rounded), without FMA. Needs a^2 far from underflow.
@@ -206,7 +208,9 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         let lo = ix.min(iy);
         // Subtracting 27 exponent steps is exact in these normal binades.
         // The magnitude encodings therefore also test ay > ax * 2^-27.
-        if (hi <= LARGE_VAL.to_bits()) & (lo >= TINY_VAL.to_bits()) & (hi - lo < (27u64 << 52)) {
+        let unscaled =
+            (hi <= LARGE_VAL.to_bits()) & (lo >= TINY_VAL.to_bits()) & (hi - lo < (27u64 << 52));
+        if UNORDERED_KERNEL && unscaled {
             return kernel::<HW, false>(x, y);
         }
         if hi >= f64::INFINITY.to_bits() {
@@ -245,7 +249,7 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         }
         return kernel_tiny::<HW>(axs, ays);
     }
-    if HW && ay > ax * R27 {
+    if (HW || !UNORDERED_KERNEL) && ay > ax * R27 {
         return kernel::<HW, true>(ax, ay);
     }
     ax + f64::min(ay, ax * EPS60)
