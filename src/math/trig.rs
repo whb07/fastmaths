@@ -14,7 +14,7 @@
 )]
 
 use super::sincos_tab::SINCOS_TAB;
-use super::{floor_f64, hi_word, lo_word, scalbn_internal, with_hi_lo};
+use super::{floor_f64, hi_word, lo_word, mla, scalbn_internal, with_hi_lo};
 
 // ========= fdlibm/glibc-grade sin/cos =========
 //
@@ -581,11 +581,122 @@ fn rem_pio2_large(x: f64, hx: i32, ix: u32) -> (i32, f64, f64) {
     }
 }
 
+// ---- Rounding to nearest in every rounding mode ----
+//
+// Like glibc, which evaluates sin, cos and tan in round-to-nearest whatever
+// the caller's mode (SET_RESTORE_ROUND), these functions return results
+// rounded to nearest in the directed modes too. There the kernels' final
+// sums (table value + correction) rounded the wrong way about half the time,
+// which on top of the approximation error came to 1.04 ULP. Each function
+// tests the mode at the start of its inexact paths and in a directed mode
+// reruns in a cold copy (`DIR`) whose final sums round to nearest, from
+// their rounding error (exact, or almost, in every mode); the
+// round-to-nearest code is unchanged. Reading the mode from the control
+// register is slow (STMXCSR halved sin's throughput on Zen 3), so
+// `rounds_to_nearest` tests two additions of constants instead, which
+// resolve early, off the critical path.
+
+/// Whether the current rounding mode is round-to-nearest, tested with two
+/// additions: 1 + 3/4 ULP and 1 + 1/4 ULP round to different neighbours
+/// only when rounding to nearest. Raises INEXACT, so only for paths whose
+/// result is inexact anyway. Targets without directed rounding (or whose
+/// mode the crate cannot read, see `arch::rounding_mode`) report true.
 #[inline(always)]
-fn taylor_sin(xx: f64, x: f64, dx: f64) -> f64 {
-    let poly = (((IBM_S5 * xx + IBM_S4) * xx + IBM_S3) * xx + IBM_S2) * xx + IBM_S1;
-    let t = (poly * x - 0.5 * dx) * xx + dx;
-    x + t
+pub(super) fn rounds_to_nearest() -> bool {
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
+    {
+        // An opaque 1.0, so that the additions are not folded (at compile
+        // time they would round to nearest).
+        let mut one = 1.0f64;
+        // SAFETY: an empty asm block: it only makes `one` opaque.
+        unsafe {
+            #[cfg(not(target_arch = "aarch64"))]
+            core::arch::asm!(
+                "/* {0} */",
+                inout(xmm_reg) one,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!(
+                "/* {0:d} */",
+                inout(vreg) one,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        const QUARTER_ULP: f64 = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+        const THREE_QUARTER_ULP: f64 = f64::from_bits(0x3ca8_0000_0000_0000); // 3 * 2^-54
+        one + THREE_QUARTER_ULP > one + QUARTER_ULP
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    )))]
+    {
+        true
+    }
+}
+
+/// hi + lo, rounded to nearest also in a directed rounding mode (`DIR`, see
+/// `add_nearest_directed`).
+#[inline(always)]
+pub(super) fn add_nearest<const DIR: bool>(hi: f64, lo: f64) -> f64 {
+    if DIR {
+        return add_nearest_directed(hi, lo);
+    }
+    hi + lo
+}
+
+/// a * b + c (one fused operation when `HW`, else a multiply and an add),
+/// rounded to nearest also in a directed rounding mode (`DIR`), for
+/// |a * b| < |c| / 2.
+#[inline(always)]
+pub(super) fn mla_nearest<const HW: bool, const DIR: bool>(a: f64, b: f64, c: f64) -> f64 {
+    if HW {
+        let r = mla::<true>(a, b, c);
+        if DIR {
+            // c - r is exact (Sterbenz), so err is a * b + c - r, rounded
+            // once.
+            let err = mla::<true>(a, b, c - r);
+            return step_to_nearest(r, err);
+        }
+        return r;
+    }
+    add_nearest::<DIR>(c, a * b)
+}
+
+/// hi + lo rounded to nearest in a directed rounding mode (up to the
+/// rounding of the error term next to a halfway point), for |lo| < |hi| and
+/// a normal result.
+#[inline(always)]
+fn add_nearest_directed(hi: f64, lo: f64) -> f64 {
+    let r = hi + lo;
+    // r - hi is exact in every mode, so err = (hi + lo) - r up to the
+    // rounding of a value below ulp(r).
+    let err = lo - (r - hi);
+    step_to_nearest(r, err)
+}
+
+/// r, or its neighbour on err's side when r + err is nearer to that, for r
+/// normal and |err| below ulp(r) (the error of a faithfully rounded sum).
+#[inline(always)]
+fn step_to_nearest(r: f64, err: f64) -> f64 {
+    if err == 0.0 {
+        return r;
+    }
+    let bits = r.to_bits();
+    let away = (err > 0.0) == (r > 0.0);
+    let next = f64::from_bits(if away { bits + 1 } else { bits - 1 });
+    // next - r (one ULP) and 2 * err are exact.
+    if (2.0 * err).abs() > (next - r).abs() {
+        next
+    } else {
+        r
+    }
 }
 
 #[inline(always)]
@@ -629,8 +740,13 @@ fn sincos_table_lookup(idx: usize) -> (f64, f64, f64, f64) {
     (sn, ssn, cs, ccs)
 }
 
+// The kernels are specialised on `HW` (hardware FMA, see `mla`): the two
+// variants evaluate differently rounded formulas (glibc's ifunc variants),
+// so each keeps its own expressions.
+
+/// cos(x + dx), |x| < 0.855469 (the table range).
 #[inline(always)]
-fn do_cos(x: f64, mut dx: f64) -> f64 {
+fn do_cos<const HW: bool, const DIR: bool>(x: f64, mut dx: f64) -> f64 {
     if x < 0.0 {
         dx = -dx;
     }
@@ -642,73 +758,27 @@ fn do_cos(x: f64, mut dx: f64) -> f64 {
     let x = tail + dx;
 
     let xx = x * x;
-    let s = x + x * xx * (IBM_SN3 + xx * IBM_SN5);
-    let c = xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
-    let cor = (ccs - s * ssn - cs * c) - sn * s;
-    cs + cor
+    let (cs, cor) = if HW {
+        let fma = mla::<true>;
+        let t = fma(xx, IBM_SN5, IBM_SN3);
+        let s = fma(x * xx, t, x);
+        let t = fma(xx, IBM_CS6, IBM_CS4);
+        let t = fma(xx, t, IBM_CS2);
+        let c = xx * t;
+        let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
+        (cs, fma(-sn, s, fma(-cs, c, fma(-s, ssn, ccs))))
+    } else {
+        let s = x + x * xx * (IBM_SN3 + xx * IBM_SN5);
+        let c = xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
+        let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
+        (cs, (ccs - s * ssn - cs * c) - sn * s)
+    };
+    add_nearest::<DIR>(cs, cor)
 }
 
+/// sin(x + dx), |x| < 0.855469 (the table range).
 #[inline(always)]
-fn do_sin(x: f64, mut dx: f64) -> f64 {
-    let sign = x.to_bits() & SIGN_BIT;
-    let absx = x.abs();
-    // Work with |x|: flip the tail's sign along with x's.
-    if sign != 0 {
-        dx = -dx;
-    }
-    if absx < 0.126 {
-        let res = taylor_sin(absx * absx, absx, dx);
-        return f64::from_bits(res.to_bits() ^ sign);
-    }
-    let (tab_idx, x) = sincos_table_index_and_tail(absx);
-    if tab_idx >= (SINCOS_TAB.len() >> 2) {
-        let res = kernel_sin(absx, dx, 1);
-        return f64::from_bits(res.to_bits() ^ sign);
-    }
-
-    let xx = x * x;
-    let s = x + (dx + x * xx * (IBM_SN3 + xx * IBM_SN5));
-    let c = x * dx + xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
-    let cor = (ssn + s * ccs - sn * c) + cs * s;
-    let res = sn + cor;
-    f64::from_bits(res.to_bits() ^ sign)
-}
-
-// ---- FMA-specialized do_sin/do_cos (for glibc-like ifunc parity) ----
-
-#[cfg(target_arch = "x86_64")]
-use super::fma_hw as fma_f64;
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn do_cos_fma(x: f64, mut dx: f64) -> f64 {
-    if x < 0.0 {
-        dx = -dx;
-    }
-    let absx = x.abs();
-    let (tab_idx, tail) = sincos_table_index_and_tail(absx);
-    if tab_idx >= (SINCOS_TAB.len() >> 2) {
-        return kernel_cos(absx, dx);
-    }
-    let x = tail + dx;
-
-    let xx = x * x;
-    let t = unsafe { fma_f64(xx, IBM_SN5, IBM_SN3) };
-    let s = unsafe { fma_f64(x * xx, t, x) };
-    let t = unsafe { fma_f64(xx, IBM_CS6, IBM_CS4) };
-    let t = unsafe { fma_f64(xx, t, IBM_CS2) };
-    let c = xx * t;
-
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
-    let cor = unsafe { fma_f64(-sn, s, fma_f64(-cs, c, fma_f64(-s, ssn, ccs))) };
-    cs + cor
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
+fn do_sin<const HW: bool, const DIR: bool>(x: f64, mut dx: f64) -> f64 {
     let sign = x.to_bits() & SIGN_BIT;
     let absx = x.abs();
     // Work with |x|: flip the tail's sign along with x's.
@@ -717,15 +787,19 @@ unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
     }
     if absx < 0.126 {
         let xx = absx * absx;
-        let poly = unsafe {
-            fma_f64(
-                fma_f64(fma_f64(fma_f64(IBM_S5, xx, IBM_S4), xx, IBM_S3), xx, IBM_S2),
+        let t = if HW {
+            let fma = mla::<true>;
+            let poly = fma(
+                fma(fma(fma(IBM_S5, xx, IBM_S4), xx, IBM_S3), xx, IBM_S2),
                 xx,
                 IBM_S1,
-            )
+            );
+            fma(fma(poly, absx, -0.5 * dx), xx, dx)
+        } else {
+            let poly = (((IBM_S5 * xx + IBM_S4) * xx + IBM_S3) * xx + IBM_S2) * xx + IBM_S1;
+            (poly * absx - 0.5 * dx) * xx + dx
         };
-        let t = unsafe { fma_f64(fma_f64(poly, absx, -0.5 * dx), xx, dx) };
-        let res = absx + t;
+        let res = add_nearest::<DIR>(absx, t);
         return f64::from_bits(res.to_bits() ^ sign);
     }
     let (tab_idx, x) = sincos_table_index_and_tail(absx);
@@ -735,40 +809,32 @@ unsafe fn do_sin_fma(x: f64, mut dx: f64) -> f64 {
     }
 
     let xx = x * x;
-    let t = unsafe { fma_f64(xx, IBM_SN5, IBM_SN3) };
-    let s = x + unsafe { fma_f64(x * xx, t, dx) };
-
-    let t = unsafe { fma_f64(xx, IBM_CS6, IBM_CS4) };
-    let t = unsafe { fma_f64(xx, t, IBM_CS2) };
-    let v = xx * t;
-    let c = unsafe { fma_f64(x, dx, v) };
-
-    let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
-    let cor = unsafe { fma_f64(cs, s, fma_f64(-sn, c, fma_f64(s, ccs, ssn))) };
-    let res = sn + cor;
+    let (sn, cor) = if HW {
+        let fma = mla::<true>;
+        let t = fma(xx, IBM_SN5, IBM_SN3);
+        let s = x + fma(x * xx, t, dx);
+        let t = fma(xx, IBM_CS6, IBM_CS4);
+        let t = fma(xx, t, IBM_CS2);
+        let v = xx * t;
+        let c = fma(x, dx, v);
+        let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
+        (sn, fma(cs, s, fma(-sn, c, fma(s, ccs, ssn))))
+    } else {
+        let s = x + (dx + x * xx * (IBM_SN3 + xx * IBM_SN5));
+        let c = x * dx + xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
+        let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
+        (sn, (ssn + s * ccs - sn * c) + cs * s)
+    };
+    let res = add_nearest::<DIR>(sn, cor);
     f64::from_bits(res.to_bits() ^ sign)
 }
 
 #[inline(always)]
-fn do_sincos(a: f64, da: f64, n: i32) -> f64 {
+fn do_sincos<const HW: bool, const DIR: bool>(a: f64, da: f64, n: i32) -> f64 {
     let mut retval = if (n & 1) != 0 {
-        do_cos(a, da)
+        do_cos::<HW, DIR>(a, da)
     } else {
-        do_sin(a, da)
-    };
-    if (n & 2) != 0 {
-        retval = -retval;
-    }
-    retval
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
-    let mut retval = if (n & 1) != 0 {
-        unsafe { do_cos_fma(a, da) }
-    } else {
-        unsafe { do_sin_fma(a, da) }
+        do_sin::<HW, DIR>(a, da)
     };
     if (n & 2) != 0 {
         retval = -retval;
@@ -781,33 +847,29 @@ unsafe fn do_sincos_fma(a: f64, da: f64, n: i32) -> f64 {
 /// above, with fdlibm's `rem_pio2` (Payne-Hanek, exact in every rounding
 /// mode) as the fallback. `k` is the high word of |x|.
 ///
-/// Both fast reducers assume round-to-nearest. In other modes Cody-Waite can
-/// land in the neighbouring quadrant (|a| > 0.8) and its absolute error grows
-/// to ~2^-105, too much only when |a| < 2^-40; `branred` can be off by two
-/// quadrants, so directed modes skip it. In round-to-nearest, `branred`'s
-/// absolute error (~2^-93) is too large when |a| < 2^-20 (sin/cos/tan were
-/// 1e5 ULP off next to multiples of pi/2, as in glibc); about one random huge
-/// argument in a million takes the fallback there.
+/// Both fast reducers assume round-to-nearest; `DIR` says the mode is a
+/// directed one (the callers have tested it, see `rounds_to_nearest`). In
+/// those modes Cody-Waite can land in the neighbouring quadrant (|a| > 0.8)
+/// and its absolute error grows to ~2^-105, too much only when |a| < 2^-40;
+/// `branred` can be off by two quadrants, so directed modes skip it. In
+/// round-to-nearest, `branred`'s absolute error (~2^-93) is too large when
+/// |a| < 2^-20 (sin/cos/tan were 1e5 ULP off next to multiples of pi/2, as in
+/// glibc); about one random huge argument in a million takes the fallback
+/// there.
 #[inline(always)]
-pub(super) fn reduce_for_sincos(x: f64, k: u32) -> (i32, f64, f64) {
+pub(super) fn reduce_for_sincos<const DIR: bool>(x: f64, k: u32) -> (i32, f64, f64) {
     if k < 0x4199_21fb {
         let (n, a, da) = reduce_sincos(x);
-        if a.abs() <= 0.8 && (a.abs() >= TWO_POW_M40 || round_to_nearest()) {
+        if a.abs() <= 0.8 && (!DIR || a.abs() >= TWO_POW_M40) {
             return (n, a, da);
         }
-    } else if round_to_nearest() {
+    } else if !DIR {
         let (n, a, da) = branred(x);
         if a.abs() <= 0.8 && a.abs() >= TWO_POW_M20 {
             return (n, a, da);
         }
     }
     rem_pio2(x)
-}
-
-#[cold]
-#[inline(always)]
-fn round_to_nearest() -> bool {
-    super::arch::rounding_mode() == super::arch::Rounding::Nearest
 }
 
 const TWO_POW_M40: f64 = f64::from_bits(0x3d70_0000_0000_0000);
@@ -946,188 +1008,205 @@ fn branred(x: f64) -> (i32, f64, f64) {
     (n, s, t)
 }
 
+/// pi/2 - IBM_HP0 - IBM_HP1.
+const IBM_HP2: f64 = f64::from_bits(0xb91f_1976_b7ed_8fbc);
+
+// The functions as `*_impl::<HW, false>`, which in a directed rounding mode
+// hands over to the cold `*_impl::<HW, true>` (see `rounds_to_nearest`).
+
 #[inline(always)]
-fn sin_generic(x: f64) -> f64 {
+fn sin_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     let k = hi_word(x) & 0x7fff_ffff;
     if k < 0x3e50_0000 {
         return x;
     }
     if k < 0x3feb_6000 {
-        return do_sin(x, 0.0);
+        if !DIR && !rounds_to_nearest() {
+            return sin_directed::<HW>(x);
+        }
+        return do_sin::<HW, DIR>(x, 0.0);
     }
     if k < 0x4003_68fd {
+        if !DIR && !rounds_to_nearest() {
+            return sin_directed::<HW>(x);
+        }
         let t = IBM_HP0 - x.abs();
-        let v = do_cos(t, IBM_HP1);
+        let v = do_cos::<HW, DIR>(t, IBM_HP1);
         return if x.is_sign_negative() { -v } else { v };
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return do_sincos(a, da, n);
+        if !DIR && !rounds_to_nearest() {
+            return sin_directed::<HW>(x);
+        }
+        let (n, a, da) = reduce_for_sincos::<DIR>(x, k);
+        return do_sincos::<HW, DIR>(a, da, n);
     }
     x * 0.0
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn sin_directed<const HW: bool>(x: f64) -> f64 {
+    sin_impl::<HW, true>(x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
 unsafe fn sin_fma(x: f64) -> f64 {
-    let k = hi_word(x) & 0x7fff_ffff;
-    if k < 0x3e50_0000 {
-        return x;
-    }
-    if k < 0x3feb_6000 {
-        return unsafe { do_sin_fma(x, 0.0) };
-    }
-    if k < 0x4003_68fd {
-        let t = IBM_HP0 - x.abs();
-        let v = unsafe { do_cos_fma(t, IBM_HP1) };
-        return if x.is_sign_negative() { -v } else { v };
-    }
-    if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return unsafe { do_sincos_fma(a, da, n) };
-    }
-    x * 0.0
+    sin_impl::<true, false>(x)
+}
+
+#[inline(always)]
+fn sin_nearest<const HW: bool>(x: f64) -> f64 {
+    sin_impl::<HW, false>(x)
 }
 
 #[inline(always)]
 pub(super) fn sin(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if super::fma_available() {
-            return sin_fma(x);
-        }
+    dispatch_fma!(sin_nearest, sin_fma, x)
+}
+
+/// pi/2 - |x| as a double-double, for 0.855469 <= |x| < 2.426265 (`k` is
+/// the high word of |x|).
+#[inline(always)]
+fn pio2_minus(x: f64, k: u32) -> (f64, f64) {
+    let y = IBM_HP0 - x.abs();
+    let a = y + IBM_HP1;
+    let mut da = (y - a) + IBM_HP1;
+    // Within a few ULP of pi/2, cos(x) = a + da is so small that the next
+    // part of pi/2 counts (0.56 ULP at 0x1.921fb54442d19p+0 without it).
+    // Elsewhere it is far below da's ULP; a branch keeps the add off the
+    // common path's latency.
+    if k == 0x3ff9_21fb {
+        da = add_pio2_third_part(da);
     }
-    sin_generic(x)
+    (a, da)
+}
+
+#[cold]
+#[inline(never)]
+fn add_pio2_third_part(da: f64) -> f64 {
+    da + IBM_HP2
 }
 
 #[inline(always)]
-fn cos_generic(x: f64) -> f64 {
+fn cos_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     let k = hi_word(x) & 0x7fff_ffff;
     if k < 0x3e40_0000 {
         return 1.0;
     }
     if k < 0x3feb_6000 {
-        return do_cos(x, 0.0);
+        if !DIR && !rounds_to_nearest() {
+            return cos_directed::<HW>(x);
+        }
+        return do_cos::<HW, DIR>(x, 0.0);
     }
     if k < 0x4003_68fd {
-        let y = IBM_HP0 - x.abs();
-        let a = y + IBM_HP1;
-        let da = (y - a) + IBM_HP1;
-        return do_sin(a, da);
+        if !DIR && !rounds_to_nearest() {
+            return cos_directed::<HW>(x);
+        }
+        let (a, da) = pio2_minus(x, k);
+        return do_sin::<HW, DIR>(a, da);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return do_sincos(a, da, n + 1);
+        if !DIR && !rounds_to_nearest() {
+            return cos_directed::<HW>(x);
+        }
+        let (n, a, da) = reduce_for_sincos::<DIR>(x, k);
+        return do_sincos::<HW, DIR>(a, da, n + 1);
     }
     x * 0.0
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn cos_directed<const HW: bool>(x: f64) -> f64 {
+    cos_impl::<HW, true>(x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
 unsafe fn cos_fma(x: f64) -> f64 {
-    let k = hi_word(x) & 0x7fff_ffff;
-    if k < 0x3e40_0000 {
-        return 1.0;
-    }
-    if k < 0x3feb_6000 {
-        return unsafe { do_cos_fma(x, 0.0) };
-    }
-    if k < 0x4003_68fd {
-        let y = IBM_HP0 - x.abs();
-        let a = y + IBM_HP1;
-        let da = (y - a) + IBM_HP1;
-        return unsafe { do_sin_fma(a, da) };
-    }
-    if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return unsafe { do_sincos_fma(a, da, n + 1) };
-    }
-    x * 0.0
+    cos_impl::<true, false>(x)
+}
+
+#[inline(always)]
+fn cos_nearest<const HW: bool>(x: f64) -> f64 {
+    cos_impl::<HW, false>(x)
 }
 
 #[inline(always)]
 pub(super) fn cos(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if super::fma_available() {
-            return cos_fma(x);
-        }
-    }
-    cos_generic(x)
+    dispatch_fma!(cos_nearest, cos_fma, x)
 }
 
 #[inline(always)]
-fn sincos_generic(x: f64) -> (f64, f64) {
-    let k = hi_word(x) & 0x7fff_ffff;
-    if k < 0x3e50_0000 {
-        // sin(x) rounds to x here; cos(x) to 1 only below 2^-27 (as in cos).
-        return (x, if k < 0x3e40_0000 { 1.0 } else { do_cos(x, 0.0) });
-    }
-    if k < 0x3feb_6000 {
-        return (do_sin(x, 0.0), do_cos(x, 0.0));
-    }
-    if k < 0x4003_68fd {
-        let t = IBM_HP0 - x.abs();
-        let sin_v = do_cos(t, IBM_HP1);
-        let sin_v = if x.is_sign_negative() { -sin_v } else { sin_v };
-        let a = t + IBM_HP1;
-        let da = (t - a) + IBM_HP1;
-        let cos_v = do_sin(a, da);
-        return (sin_v, cos_v);
-    }
-    if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return (do_sincos(a, da, n), do_sincos(a, da, n + 1));
-    }
-    let nan = x * 0.0;
-    (nan, nan)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn sincos_fma(x: f64) -> (f64, f64) {
+fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
     let k = hi_word(x) & 0x7fff_ffff;
     if k < 0x3e50_0000 {
         // sin(x) rounds to x here; cos(x) to 1 only below 2^-27 (as in cos).
         let c = if k < 0x3e40_0000 {
             1.0
         } else {
-            unsafe { do_cos_fma(x, 0.0) }
+            if !DIR && !rounds_to_nearest() {
+                return sincos_directed::<HW>(x);
+            }
+            do_cos::<HW, DIR>(x, 0.0)
         };
         return (x, c);
     }
     if k < 0x3feb_6000 {
-        return (unsafe { do_sin_fma(x, 0.0) }, unsafe { do_cos_fma(x, 0.0) });
+        if !DIR && !rounds_to_nearest() {
+            return sincos_directed::<HW>(x);
+        }
+        return (do_sin::<HW, DIR>(x, 0.0), do_cos::<HW, DIR>(x, 0.0));
     }
     if k < 0x4003_68fd {
+        if !DIR && !rounds_to_nearest() {
+            return sincos_directed::<HW>(x);
+        }
         let t = IBM_HP0 - x.abs();
-        let sin_v = unsafe { do_cos_fma(t, IBM_HP1) };
+        let sin_v = do_cos::<HW, DIR>(t, IBM_HP1);
         let sin_v = if x.is_sign_negative() { -sin_v } else { sin_v };
-        let a = t + IBM_HP1;
-        let da = (t - a) + IBM_HP1;
-        let cos_v = unsafe { do_sin_fma(a, da) };
+        let (a, da) = pio2_minus(x, k);
+        let cos_v = do_sin::<HW, DIR>(a, da);
         return (sin_v, cos_v);
     }
     if k < 0x7ff0_0000 {
-        let (n, a, da) = reduce_for_sincos(x, k);
-        return (unsafe { do_sincos_fma(a, da, n) }, unsafe {
-            do_sincos_fma(a, da, n + 1)
-        });
+        if !DIR && !rounds_to_nearest() {
+            return sincos_directed::<HW>(x);
+        }
+        let (n, a, da) = reduce_for_sincos::<DIR>(x, k);
+        return (
+            do_sincos::<HW, DIR>(a, da, n),
+            do_sincos::<HW, DIR>(a, da, n + 1),
+        );
     }
     let nan = x * 0.0;
     (nan, nan)
 }
 
+#[cold]
+#[inline(never)]
+fn sincos_directed<const HW: bool>(x: f64) -> (f64, f64) {
+    sincos_impl::<HW, true>(x)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn sincos_fma(x: f64) -> (f64, f64) {
+    sincos_impl::<true, false>(x)
+}
+
+#[inline(always)]
+fn sincos_nearest<const HW: bool>(x: f64) -> (f64, f64) {
+    sincos_impl::<HW, false>(x)
+}
+
 /// (sin(x), cos(x)), sharing the argument reduction.
 #[inline(always)]
 pub fn sincos(x: f64) -> (f64, f64) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        if super::fma_available() {
-            return sincos_fma(x);
-        }
-    }
-    sincos_generic(x)
+    dispatch_fma!(sincos_nearest, sincos_fma, x)
 }
 
 #[cfg(test)]

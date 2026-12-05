@@ -11,9 +11,11 @@
 //!
 //! Accuracy, measured against MPFR: in round-to-nearest every function is
 //! within 1 ULP (most within about 0.5, several correctly rounded); in the
-//! directed rounding modes most are within 1 ULP, the exp family and `pow`
-//! up to about 1.25, `log1p` 1.22, `ln`/`log2`/`log10` near 1 and
-//! `sin`/`cos`/`tan` 1.05 (as good as or better than glibc). The exact
+//! directed rounding modes most are within 1 ULP, those built on `exp`
+//! (`exp`, `exp2`, `exp10`, `pow`, `sinh`, `cosh`, `tgamma`) up to about
+//! 1.015 and the logarithms and inverse hyperbolics up to about 1.005 (glibc:
+//! up to 1.2 and 2.9). `sin`/`cos`/`tan` round to nearest in every mode, as
+//! glibc's do (within 0.6 ULP). The exact
 //! operations (rounding, scaling, remainders, `fma`, `sqrt`, ...) are exact
 //! or correctly rounded in every mode.
 //!
@@ -3313,7 +3315,7 @@ mod tests {
                         #[cfg(feature = "mpfr")]
                         {
                             let err = mpfr_error(got, want);
-                            if err > 1.05 {
+                            if err > 0.6 {
                                 bad.push(format!(
                                     "{name}({x:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP"
                                 ));
@@ -3371,13 +3373,12 @@ mod tests {
     ))]
     fn directed_bound(name: &str) -> f64 {
         match name {
-            "exp" | "exp10" | "tgamma" => 1.15, // glibc 1.18, 1.13, 4.53
-            "exp2" | "log1p" => 1.2,            // glibc 1.21, 1.16
-            "pow" => 1.17,                      // glibc 1.21
-            "sinh" => 1.12,                     // glibc 2.70
-            "cosh" => 1.11,                     // glibc 2.11
-            "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 1.05,
-            "hypot" => 1.03,
+            // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
+            // cosh 2.11, tgamma 4.53, log1p 1.16
+            "exp" | "exp2" | "exp10" | "pow" | "sinh" | "cosh" | "tgamma" => 1.02,
+            "log1p" => 1.005,
+            // Rounded to nearest in every mode, as glibc.
+            "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
             "ln" | "log" => 1.001,
             "atanh" => 1.01, // glibc 2.75
             _ => 1.0,
@@ -3389,7 +3390,8 @@ mod tests {
     /// is the true error in ULP: below 1 for most functions; above it where
     /// the result is not computed with extra precision and the directed final
     /// rounding adds a full ULP (glibc's errors in these modes are listed for
-    /// comparison; sin/cos/tan/tgamma there compute in round-to-nearest).
+    /// comparison; glibc's sin/cos/tan/tgamma, and fastmaths' sin/cos/tan,
+    /// round to nearest in every mode).
     #[cfg(all(
         feature = "mpfr",
         target_os = "linux",
@@ -3402,7 +3404,7 @@ mod tests {
         type Dist = (f64, f64, bool, bool);
         type Unary = (&'static str, fn(f64) -> f64, fn(f64) -> f64, Dist, f64);
         const N: usize = 1500;
-        let unary: [Unary; 37] = [
+        let unary: [Unary; 41] = [
             // name, f, MPFR reference, inputs, bound (// glibc's max error in
             // these modes, where above 1). Unmarked bounds of 1.0 hold.
             (
@@ -3410,21 +3412,21 @@ mod tests {
                 fastmaths::exp,
                 mpfr_exp_f64,
                 (-745.0, 709.7, false, false),
-                1.15,
+                1.02,
             ), // glibc 1.18
             (
                 "exp2",
                 fastmaths::exp2,
                 mpfr_exp2_f64,
                 (-1074.0, 1023.9, false, false),
-                1.2,
+                1.02,
             ), // glibc 1.21
             (
                 "exp10",
                 fastmaths::exp10,
                 mpfr_exp10_f64,
                 (-323.0, 308.2, false, false),
-                1.15,
+                1.02,
             ), // glibc 1.13
             (
                 "expm1",
@@ -3466,35 +3468,63 @@ mod tests {
                 fastmaths::log1p,
                 mpfr_log1p_f64,
                 (1e-20, 1e300, true, false),
-                1.2,
+                1.005,
             ), // glibc 1.16
             (
                 "log1p",
                 fastmaths::log1p,
                 mpfr_log1p_f64,
                 (-0.999, 0.0, false, false),
-                1.2,
+                1.005,
             ), // glibc 1.16
+            (
+                "ln",
+                fastmaths::ln,
+                mpfr_ln_f64,
+                (0.3, 3.0, false, false),
+                1.006,
+            ), // near 1
+            (
+                "log2",
+                fastmaths::log2,
+                mpfr_log2_f64,
+                (0.3, 3.0, false, false),
+                1.006,
+            ), // near 1
+            (
+                "log10",
+                fastmaths::log10,
+                mpfr_log10_f64,
+                (0.3, 3.0, false, false),
+                1.006,
+            ), // near 1
+            (
+                "log1p",
+                fastmaths::log1p,
+                mpfr_log1p_f64,
+                (-0.07, 0.07, false, false),
+                1.006,
+            ), // near 1
             (
                 "sin",
                 fastmaths::sin,
                 mpfr_sin_f64,
                 (1e-10, 1e6, true, true),
-                1.03,
+                0.6,
             ), // glibc 0.51
             (
                 "cos",
                 fastmaths::cos,
                 mpfr_cos_f64,
                 (1e-10, 1e6, true, true),
-                1.01,
+                0.6,
             ), // glibc 0.51
             (
                 "tan",
                 fastmaths::tan,
                 mpfr_tan_f64,
                 (1e-10, 1e6, true, true),
-                1.01,
+                0.6,
             ), // glibc 0.54
             // The whole range (huge arguments need the long reduction).
             (
@@ -3558,14 +3588,14 @@ mod tests {
                 fastmaths::sinh,
                 mpfr_sinh_f64,
                 (1e-10, 709.0, true, true),
-                1.12,
+                1.02,
             ), // glibc 2.70
             (
                 "cosh",
                 fastmaths::cosh,
                 mpfr_cosh_f64,
                 (1e-10, 709.0, true, true),
-                1.11,
+                1.02,
             ), // glibc 2.11
             (
                 "tanh",
@@ -3635,7 +3665,7 @@ mod tests {
                 fastmaths::tgamma,
                 mpfr_tgamma_f64,
                 (-50.0, 171.0, false, false),
-                1.15,
+                1.02,
             ), // glibc 4.53
             (
                 "atan2",
@@ -3649,21 +3679,21 @@ mod tests {
                 |x| fastmaths::hypot(x, 3.5),
                 |x| mpfr_hypot_f64(x, 3.5),
                 (1e-20, 1e20, true, true),
-                1.03,
+                1.0,
             ), // glibc 1.00
             (
                 "pow",
                 |y| fastmaths::pow(2.75, y),
                 |y| mpfr_pow_f64(2.75, y),
                 (-600.0, 600.0, false, false),
-                1.17,
+                1.02,
             ), // glibc 1.21
             (
                 "pow",
                 |x| fastmaths::pow(x, -3.3),
                 |x| mpfr_pow_f64(x, -3.3),
                 (1e-80, 1e80, true, false),
-                1.17,
+                1.02,
             ), // glibc 1.21
         ];
         let mut state = 0x5eed_d1ec_7ed0_0001u64;
@@ -4517,8 +4547,6 @@ mod tests {
                     // about 1/2 ULP (correctly rounded but for the hardest
                     // cases) except for these.
                     let bound = match name {
-                        "log1p" => 0.71,
-                        "cos" | "sincos.cos" => 0.57,
                         "acosh" => 0.52,
                         _ => 0.502,
                     };

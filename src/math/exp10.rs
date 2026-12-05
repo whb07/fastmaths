@@ -12,6 +12,8 @@ const EXP_TABLE_BITS: u32 = 7;
 const N: u64 = 1u64 << EXP_TABLE_BITS;
 const SHIFT: f64 = f64::from_bits(0x4338_0000_0000_0000);
 
+/// Just above log10(2)/2N, the largest |r| with k = round(z).
+const R_MAX: f64 = 0.001_177;
 const INVLOG10_2N: f64 = f64::from_bits(0x407a_934f_0979_a371);
 const NEGLOG10_2HI_N: f64 = f64::from_bits(0xbf63_4413_50a0_0000);
 const NEGLOG10_2LO_N: f64 = f64::from_bits(0x3d10_c021_9dc1_da99);
@@ -55,10 +57,19 @@ pub fn exp10(x: f64) -> f64 {
 
     let z = INVLOG10_2N * x;
     let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
+    let mut ki = f64_to_bits(kd);
+    let mut kd = kd - SHIFT;
+    let mut r = x + kd * NEGLOG10_2HI_N + kd * NEGLOG10_2LO_N;
+    if r.abs() > R_MAX {
+        // Directed rounding modes round z to its floor or ceiling, leaving
+        // |r| up to log10(2)/N, twice the polynomial's interval (exp10 was
+        // 1.19 ULP off rounding down): step k to the nearest integer.
+        let step = if r > 0.0 { 1.0 } else { -1.0 };
+        kd += step;
+        ki = ki.wrapping_add(step as i64 as u64);
+        r = x + kd * NEGLOG10_2HI_N + kd * NEGLOG10_2LO_N;
+    }
     let k = kd as i64;
-    let r = x + kd * NEGLOG10_2HI_N + kd * NEGLOG10_2LO_N;
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);

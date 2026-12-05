@@ -1,119 +1,126 @@
 //! log1p(x) implementation.
 //!
-//! For tiny x uses series/polynomial to avoid cancellation; for larger x uses
-//! log(1+x) with compensated argument reduction. Coefficients are derived from
-//! glibc/fdlibm minimax fits.
+//! For |x| < 2^-4, ln's near-1 polynomial in x itself (x is the exact
+//! argument there); otherwise ln of the double-double 1 + x = h + l,
+//! ln(h) + l/h with ln(h) a double-double. Both keep the error before the
+//! final rounding below about 0.006 ULP, so the directed rounding modes stay
+//! within about 1.006 ULP (fdlibm's algorithm, used before, reached 1.22).
 
-use super::{LN2_HI, LN2_LO, hi_word, lo_word, with_hi_lo};
-const LP: [f64; 8] = [
-    0.0,
-    6.666_666_666_666_735_130e-01,
-    3.999_999_999_940_941_908e-01,
-    2.857_142_874_366_239_149e-01,
-    2.222_219_843_214_978_396e-01,
-    1.818_357_216_161_805_012e-01,
-    1.531_383_769_920_937_332e-01,
-    1.479_819_860_511_658_591e-01,
-];
+use super::log::{ln_dd, ln_of_dd, ln1p_near1};
+
+const TWO_M4: u64 = 0x3fb0_0000_0000_0000; // 2^-4
+const TWO_M35: u64 = 0x3dc0_0000_0000_0000; // 2^-35
+const TWO_M500: u64 = 0x20b0_0000_0000_0000; // 2^-500
+const TWO_53: f64 = f64::from_bits(0x4340_0000_0000_0000);
 
 /// ln(1 + x), accurate also for x near 0.
 #[inline]
 pub fn log1p(x: f64) -> f64 {
-    let hx = hi_word(x) as i32;
-    let ax = (hx & 0x7fff_ffff) as u32;
+    dispatch_fma!(log1p_impl, log1p_fma, x)
+}
 
-    let mut k = 1i32;
-    let mut f = 0.0;
-    let mut c = 0.0;
-    let mut hu: u32 = 0;
-    if hx < 0x3fda_827a {
-        if ax >= 0x3ff0_0000 {
-            if x == -1.0 {
-                return f64::NEG_INFINITY;
-            }
-            // A negative NaN (returned quieted), or x < -1 (NaN, INVALID).
-            return if x.is_nan() {
-                x + x
-            } else {
-                super::domain_nan(x)
-            };
-        }
-        if ax < 0x3e20_0000 {
-            if ax < 0x3c90_0000 {
-                return x;
-            }
-            return x - x * x * 0.5;
-        }
-        if hx > 0 || hx <= 0xbfd2_bec3u32 as i32 {
-            k = 0;
-            f = x;
-            hu = 1;
-        }
-    } else if ax >= 0x7ff0_0000 {
-        return x + x;
-    }
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "fma")]
+unsafe fn log1p_fma(x: f64) -> f64 {
+    log1p_impl::<true>(x)
+}
 
-    if k != 0 {
-        if hx < 0x4340_0000 {
-            let mut u = 1.0 + x;
-            hu = hi_word(u);
-            k = ((hu >> 20) & 0x7ff) as i32 - 1023;
-            c = if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) };
-            c /= u;
-            hu &= 0x000f_ffff;
-            if hu < 0x6a09e {
-                u = with_hi_lo(hu | 0x3ff0_0000, lo_word(u));
-            } else {
-                k += 1;
-                u = with_hi_lo(hu | 0x3fe0_0000, lo_word(u));
-                hu = (0x0010_0000 - hu) >> 2;
-            }
-            f = u - 1.0;
-        } else {
-            let mut u = x;
-            hu = hi_word(u);
-            k = ((hu >> 20) & 0x7ff) as i32 - 1023;
-            c = 0.0;
-            hu &= 0x000f_ffff;
-            if hu < 0x6a09e {
-                u = with_hi_lo(hu | 0x3ff0_0000, lo_word(u));
-            } else {
-                k += 1;
-                u = with_hi_lo(hu | 0x3fe0_0000, lo_word(u));
-                hu = (0x0010_0000 - hu) >> 2;
-            }
-            f = u - 1.0;
+#[inline(always)]
+fn log1p_impl<const HW: bool>(x: f64) -> f64 {
+    let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    if ax < TWO_M4 {
+        if ax < TWO_M35 {
+            return log1p_tiny::<HW>(x);
         }
+        let (h, l) = ln1p_near1::<HW>(x);
+        return h + l;
     }
+    if x > -1.0 && x < TWO_53 {
+        // 1 + x = h + l exactly (two-sum; |l| <= ulp(h)/2), and
+        // ln(h + l) = ln(h) + l/h - (l/h)^2/2 with (l/h)^2 below 2^-106.
+        let (h, l) = super::two_sum(1.0, x);
+        let (lh, ll) = ln_of_dd::<HW>(h, l);
+        return lh + ll;
+    }
+    log1p_special::<HW>(x)
+}
 
-    let hfsq = 0.5 * f * f;
-    if hu == 0 {
-        if f == 0.0 {
-            if k == 0 {
-                return 0.0;
-            }
-            c += (k as f64) * LN2_LO;
-            return (k as f64) * LN2_HI + c;
-        }
-        let r = hfsq * (1.0 - 0.666_666_666_666_666_66 * f);
-        if k == 0 {
-            return f - r;
-        }
-        return (k as f64) * LN2_HI - ((r - ((k as f64) * LN2_LO + c)) - f);
+/// |x| < 2^-35: x - x^2/2 (x^3/3 is below 2^-18 ULP).
+#[inline(always)]
+fn log1p_tiny<const HW: bool>(x: f64) -> f64 {
+    let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    if ax < TWO_M500 {
+        return log1p_tiniest(x);
     }
+    // x^2 / 2 >= 2^-1001 stays normal: no spurious UNDERFLOW.
+    super::mla::<HW>(-0.5 * x, x, x)
+}
 
-    let s = f / (2.0 + f);
-    let z = s * s;
-    let r1 = z * LP[1];
-    let z2 = z * z;
-    let r2 = LP[2] + z * LP[3];
-    let z4 = z2 * z2;
-    let r3 = LP[4] + z * LP[5];
-    let z6 = z4 * z2;
-    let r4 = LP[6] + z * LP[7];
-    let r = r1 + z2 * r2 + z4 * r3 + z6 * r4;
-    if k == 0 {
-        return f - (hfsq - s * (hfsq + r));
+/// |x| < 2^-500, where x^2 would underflow: log1p(x) is x less a tiny
+/// positive amount (x^2/2 < 2^-500 ulp(x)), which only shows when rounding
+/// down (or toward zero for x > 0). Applied at x 2^200, so that it neither
+/// underflows nor vanishes, and scaled back exactly for normal results.
+#[cold]
+#[inline(never)]
+fn log1p_tiniest(x: f64) -> f64 {
+    if x == 0.0 {
+        return x; // log1p(+-0) = +-0, exact
     }
-    (k as f64) * LN2_HI - ((hfsq - (s * (hfsq + r) + ((k as f64) * LN2_LO + c))) - f)
+    const UP: f64 = f64::from_bits(0x4c70_0000_0000_0000); // 2^200
+    const DOWN: f64 = f64::from_bits(0x3370_0000_0000_0000); // 2^-200
+    const EPS: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
+    let t = x * UP;
+    let t = t - t.abs() * EPS;
+    if x.abs() < f64::MIN_POSITIVE {
+        // A subnormal result is tiny and inexact: raise UNDERFLOW (as glibc
+        // does) even when the scaling back happens to be exact.
+        core::hint::black_box(core::hint::black_box(f64::from_bits(1)) * 0.5);
+    }
+    t * DOWN
+}
+
+/// x <= -1, x >= 2^53, NaN and infinities.
+#[cold]
+#[inline(never)]
+fn log1p_special<const HW: bool>(x: f64) -> f64 {
+    if x >= TWO_53 {
+        if x == f64::INFINITY {
+            return x;
+        }
+        // 1 + x = x (1 + 1/x): ln(x) + 1/x, the 1/x capped at 2^-1000
+        // (far below the rounding of ln(x)) so that it does not underflow.
+        let (lh, ll) = ln_dd::<HW>(x);
+        let inv = 1.0 / x.min(f64::from_bits(0x7e70_0000_0000_0000)); // 2^1000
+        return lh + (ll + inv);
+    }
+    if x == -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    // A NaN (returned quieted), or x < -1 (NaN, INVALID).
+    if x.is_nan() {
+        x + x
+    } else {
+        super::domain_nan(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log1p_special_values() {
+        assert_eq!(log1p(0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(log1p(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(log1p(-1.0), f64::NEG_INFINITY);
+        assert_eq!(log1p(f64::INFINITY), f64::INFINITY);
+        assert!(log1p(f64::NEG_INFINITY).is_nan());
+        assert!(log1p(-1.5).is_nan());
+        assert!(log1p(f64::NAN).is_nan());
+        let sub = f64::from_bits(1);
+        assert_eq!(log1p(sub), sub);
+        assert_eq!(log1p(-sub), -sub);
+        assert_eq!(log1p(1e-300), 1e-300);
+        assert_eq!(log1p(f64::MAX), 709.782712893384);
+    }
 }

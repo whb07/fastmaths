@@ -319,6 +319,22 @@ fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
 
+/// Just above ln2/2N, the largest |r| with k = round(x N / ln2).
+const R_MAX: f64 = 0.002_71;
+
+/// In directed rounding modes `z + SHIFT` rounds x N / ln2 to its floor or
+/// ceiling, leaving |r| up to ln2/N, twice the interval the polynomial is
+/// designed for (exp was 1.24 ULP off rounding down): step k to the nearest
+/// integer. A branch, so round-to-nearest pays no latency for it.
+#[cold]
+#[inline(always)]
+fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (f64, u64, f64) {
+    let step = if r > 0.0 { 1.0 } else { -1.0 };
+    let kd = kd + step;
+    let r = mla::<HW>(kd, NEG_LN2_LO_N, mla::<HW>(kd, NEG_LN2_HI_N, x));
+    (kd, ki.wrapping_add(step as i64 as u64), r)
+}
+
 /// e^(x + xtail), as glibc's exp: x = k ln2/N + r, e^x = 2^(k/N) e^r.
 /// `TAIL`: add a small `xtail` (pow's y log(x) tail) and negate the result
 /// if `negative` (so that it rounds in the right direction); otherwise both
@@ -370,11 +386,14 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     // by xtail, which the polynomial covers.
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
-    let k = kd as i32;
+    let mut ki = f64_to_bits(kd);
+    let mut kd = kd - SHIFT;
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
+    if r.abs() > R_MAX {
+        (kd, ki, r) = nearest_k::<HW>(x, kd, ki, r);
+    }
+    let k = kd as i32;
     if TAIL {
         r += xtail;
     }
@@ -450,13 +469,16 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     debug_assert!(x.abs() <= 745.2);
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
-    let ki = f64_to_bits(kd);
+    let mut ki = f64_to_bits(kd);
     let kd = kd - SHIFT;
     // kd * NEG_LN2_HI_N is exact (36-bit constant, |kd| < 2^18) and so is
     // the sum, so the multiply-add needs no fusing; the second product's
     // rounding (~2^-82) is far below the ~2^-62 of the polynomial.
-    let r = mla::<HW>(kd, NEG_LN2_HI_N, x);
-    let r = mla::<HW>(kd, NEG_LN2_LO_N, r);
+    let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
+    r = mla::<HW>(kd, NEG_LN2_LO_N, r);
+    if r.abs() > R_MAX {
+        (_, ki, r) = nearest_k::<HW>(x, kd, ki, r);
+    }
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);

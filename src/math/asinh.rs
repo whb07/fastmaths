@@ -3,7 +3,9 @@
 //! asinh(|x|) = ln(|x| + sqrt(x^2 + 1)) with the argument formed as a
 //! double-double (near 0 as 1 + u with u kept exactly) and the logarithm
 //! taken of that double-double, so the result is rounded essentially once.
-//! For |x| >= 2^26, asinh(|x|) = ln(2|x|) to well below an ULP.
+//! For |x| >= 2^32, asinh(|x|) = ln(2|x|) + 1/(4x^2) - ... is ln(2|x|) to
+//! within 2^-18 ULP. (From 2^26, the omitted 1/(4x^2) reached 0.014 ULP,
+//! enough to misround in the directed modes.)
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
@@ -26,8 +28,8 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
     let e = ((ux >> 52) & 0x7ff) as i32;
     let ax = f64::from_bits(ux & 0x7fff_ffff_ffff_ffffu64);
 
-    let (h, l) = if e >= 0x3ff + 26 {
-        // |x| >= 2^26, inf or NaN.
+    let (h, l) = if e >= 0x3ff + 32 {
+        // |x| >= 2^32, inf or NaN.
         if e == 0x7ff {
             return x + x;
         }
@@ -35,7 +37,7 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
         let (sh, se) = two_sum(lh, LN2_HI);
         (sh, se + (ll + LN2_LO))
     } else if e >= 0x3ff - 26 {
-        // 2^-26 <= |x| < 2^26: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
+        // 2^-26 <= |x| < 2^32: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
         // and err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
         let zh = ax * ax;
         let zl = mul_err::<HW>(ax, ax, zh);

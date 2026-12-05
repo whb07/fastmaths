@@ -6,32 +6,23 @@
 //! sin/cos reducer `reduce_for_sincos`.
 
 use super::SPLIT;
-#[cfg(not(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
+#[cfg(not(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ),
+    target_arch = "aarch64"
 )))]
 use super::floor_f64;
-use super::trig::{kernel_cos, kernel_sin, reduce_for_sincos, rem_pio2};
+use super::mla;
+use super::trig::{
+    add_nearest, kernel_cos, kernel_sin, mla_nearest, reduce_for_sincos, rem_pio2,
+    rounds_to_nearest,
+};
 use super::utan_tables::*;
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
-
-#[cfg(target_arch = "x86_64")]
-use super::fma_hw as fma_f64;
-
-#[inline(always)]
-fn fma_opt<const USE_FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
-    if USE_FMA {
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: USE_FMA is only true inside `tan_fma`, which runs after
-            // fma_available() and is compiled with the fma target feature.
-            return unsafe { fma_f64(a, b, c) };
-        }
-    }
-    a * b + c
-}
 
 #[inline(always)]
 fn eadd(x: f64, y: f64) -> (f64, f64) {
@@ -44,9 +35,12 @@ fn eadd(x: f64, y: f64) -> (f64, f64) {
     (z, zz)
 }
 
-#[cfg(not(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
+#[cfg(not(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ),
+    target_arch = "aarch64"
 )))]
 #[inline(always)]
 fn round_ties_even_nonnegative(x: f64) -> i32 {
@@ -60,7 +54,7 @@ fn round_ties_even_nonnegative(x: f64) -> i32 {
 }
 
 #[inline(always)]
-fn tan_table_index(ya: f64) -> usize {
+fn tan_table_index<const HW: bool>(ya: f64) -> usize {
     // Round ya * 256 to the nearest integer, ties to even, independently of
     // the current rounding mode (an add-2^52 trick would round up under
     // FE_UPWARD and could index past the table for ya near pi/4).
@@ -72,20 +66,51 @@ fn tan_table_index(ya: f64) -> usize {
     {
         super::rounding::roundsd::<8>(ya * 256.0) as usize - 16
     }
-    #[cfg(not(all(
+    #[cfg(all(
         any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    )))]
+        not(target_feature = "sse4.1")
+    ))]
+    {
+        if HW {
+            // fma_available() also checked AVX, so VROUNDSD is available.
+            let mut r = ya * 256.0;
+            // SAFETY: HW is only true when the CPU supports FMA and AVX.
+            unsafe {
+                core::arch::asm!(
+                    "vroundsd {0}, {0}, {0}, 8",
+                    inout(xmm_reg) r,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            }
+            return r as usize - 16;
+        }
+        (round_ties_even_nonnegative(ya * 256.0) - 16) as usize
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // FRINTN rounds to nearest, ties to even, whatever FPCR's mode.
+        let mut r = ya * 256.0;
+        // SAFETY: FRINTN only rounds the register.
+        unsafe {
+            core::arch::asm!(
+                "frintn {0:d}, {0:d}",
+                inout(vreg) r,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r as usize - 16
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
         (round_ties_even_nonnegative(ya * 256.0) - 16) as usize
     }
 }
 
 #[inline(always)]
-fn mul12<const USE_FMA: bool>(x: f64, y: f64) -> (f64, f64) {
+fn mul12<const HW: bool>(x: f64, y: f64) -> (f64, f64) {
     let z = x * y;
-    if USE_FMA {
-        let zz = fma_opt::<true>(x, y, -z);
+    if HW {
+        let zz = mla::<true>(x, y, -z);
         return (z, zz);
     }
     let p = SPLIT * x;
@@ -99,9 +124,9 @@ fn mul12<const USE_FMA: bool>(x: f64, y: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn div2<const USE_FMA: bool>(x: f64, xx: f64, y: f64, yy: f64) -> (f64, f64) {
+fn div2<const HW: bool>(x: f64, xx: f64, y: f64, yy: f64) -> (f64, f64) {
     let c = x / y;
-    let (u, uu) = mul12::<USE_FMA>(c, y);
+    let (u, uu) = mul12::<HW>(c, y);
     let cc = (((x - u) - uu) + xx - c * yy) / y;
     let z = c + cc;
     let zz = (c - z) + cc;
@@ -109,28 +134,27 @@ fn div2<const USE_FMA: bool>(x: f64, xx: f64, y: f64, yy: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn tan_poly<const USE_FMA: bool>(a: f64, da: f64, n: i32) -> f64 {
+fn tan_poly<const HW: bool, const DIR: bool>(a: f64, da: f64, n: i32) -> f64 {
     let a2 = a * a;
-    let mut t2 = fma_opt::<USE_FMA>(a2, UTAN_D11, UTAN_D9);
-    t2 = fma_opt::<USE_FMA>(a2, t2, UTAN_D7);
-    t2 = fma_opt::<USE_FMA>(a2, t2, UTAN_D5);
-    t2 = fma_opt::<USE_FMA>(a2, t2, UTAN_D3);
+    let mut t2 = mla::<HW>(a2, UTAN_D11, UTAN_D9);
+    t2 = mla::<HW>(a2, t2, UTAN_D7);
+    t2 = mla::<HW>(a2, t2, UTAN_D5);
+    t2 = mla::<HW>(a2, t2, UTAN_D3);
     let a3 = a * a2;
-    t2 = fma_opt::<USE_FMA>(a3, t2, da);
+    t2 = mla::<HW>(a3, t2, da);
 
     if n != 0 {
         let (b, db) = eadd(a, t2);
-        let (c, dc) = div2::<USE_FMA>(1.0, 0.0, b, db);
-        let y = c + dc;
-        -y
+        let (c, dc) = div2::<HW>(1.0, 0.0, b, db);
+        -add_nearest::<DIR>(c, dc)
     } else {
-        a + t2
+        add_nearest::<DIR>(a, t2)
     }
 }
 
 #[inline(always)]
-fn tan_table<const USE_FMA: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
-    let idx = tan_table_index(ya);
+fn tan_table<const HW: bool, const DIR: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
+    let idx = tan_table_index::<HW>(ya);
     if idx >= UTAN_XFG.len() {
         let tan_y = kernel_sin(ya, yya, 1) / kernel_cos(ya, yya);
         return if n != 0 { -sy / tan_y } else { sy * tan_y };
@@ -139,24 +163,24 @@ fn tan_table<const USE_FMA: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
     let z0 = ya - UTAN_XFG[idx][0];
     let z = z0 + yya;
     let z2 = z * z;
-    let poly = fma_opt::<USE_FMA>(z2, UTAN_E1, UTAN_E0);
-    let pz = fma_opt::<USE_FMA>(z * z2, poly, z);
+    let poly = mla::<HW>(z2, UTAN_E1, UTAN_E0);
+    let pz = mla::<HW>(z * z2, poly, z);
     let fi = UTAN_XFG[idx][1];
     let gi = UTAN_XFG[idx][2];
 
     if n != 0 {
         let t2 = pz * (fi + gi) / (fi + pz);
-        let y = gi - t2;
+        let y = add_nearest::<DIR>(gi, -t2);
         -sy * y
     } else {
         let t2 = pz * (gi + fi) / (gi - pz);
-        let y = fi + t2;
+        let y = add_nearest::<DIR>(fi, t2);
         sy * y
     }
 }
 
 #[inline(always)]
-fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
+fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     let xb = x.to_bits();
     if (xb & EXP_MASK) == EXP_MASK {
         // NaN (returned quieted) or inf (NaN, INVALID).
@@ -169,18 +193,24 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
         return x;
     }
 
+    if !DIR && !rounds_to_nearest() {
+        // In a directed rounding mode, rerun with the final additions
+        // rounded to nearest (as glibc, which computes tan in that mode).
+        return tan_directed::<HW>(x);
+    }
+
     if w <= UTAN_G2 {
         let x2 = x * x;
-        let mut t2 = fma_opt::<USE_FMA>(x2, UTAN_D11, UTAN_D9);
-        t2 = fma_opt::<USE_FMA>(x2, t2, UTAN_D7);
-        t2 = fma_opt::<USE_FMA>(x2, t2, UTAN_D5);
-        t2 = fma_opt::<USE_FMA>(x2, t2, UTAN_D3);
+        let mut t2 = mla::<HW>(x2, UTAN_D11, UTAN_D9);
+        t2 = mla::<HW>(x2, t2, UTAN_D7);
+        t2 = mla::<HW>(x2, t2, UTAN_D5);
+        t2 = mla::<HW>(x2, t2, UTAN_D3);
         let x3 = x * x2;
-        return fma_opt::<USE_FMA>(x3, t2, x);
+        return mla_nearest::<HW, DIR>(x3, t2, x);
     }
 
     if w <= UTAN_G3 {
-        let idx = tan_table_index(w);
+        let idx = tan_table_index::<HW>(w);
         if idx >= UTAN_XFG.len() {
             let y = kernel_sin(w, 0.0, 1) / kernel_cos(w, 0.0);
             return if sign { -y } else { y };
@@ -188,16 +218,16 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
 
         let z = w - UTAN_XFG[idx][0];
         let z2 = z * z;
-        let poly = fma_opt::<USE_FMA>(z2, UTAN_E1, UTAN_E0);
-        let pz = fma_opt::<USE_FMA>(z * z2, poly, z);
+        let poly = mla::<HW>(z2, UTAN_E1, UTAN_E0);
+        let pz = mla::<HW>(z * z2, poly, z);
         let fi = UTAN_XFG[idx][1];
         let gi = UTAN_XFG[idx][2];
         let t2 = pz * (gi + fi) / (gi - pz);
-        let y = fi + t2;
+        let y = add_nearest::<DIR>(fi, t2);
         return if sign { -y } else { y };
     }
 
-    let (n_full, a_raw, da_raw) = reduce(x, (xb >> 32) as u32 & 0x7fff_ffff);
+    let (n_full, a_raw, da_raw) = reduce::<DIR>(x, (xb >> 32) as u32 & 0x7fff_ffff);
     let n = n_full & 0x0000_0001;
     let (a, da) = eadd(a_raw, da_raw);
 
@@ -208,10 +238,10 @@ fn tan_impl<const USE_FMA: bool>(x: f64) -> f64 {
     };
 
     if ya <= UTAN_GY2 {
-        return tan_poly::<USE_FMA>(a, da, n);
+        return tan_poly::<HW, DIR>(a, da, n);
     }
 
-    tan_table::<USE_FMA>(ya, yya, sy, n)
+    tan_table::<HW, DIR>(ya, yya, sy, n)
 }
 
 /// Largest reduced |a| the table path can index: round(256 |a|) - 16 <= 185
@@ -222,32 +252,33 @@ const TABLE_ARG_LIMIT: f64 = 201.5 / 256.0;
 /// |a| < TABLE_ARG_LIMIT, slightly above the reducer's pi/4 (+ rounding), so
 /// the `rem_pio2` fallback is a guard. `k` is the high word of |x|.
 #[inline(always)]
-fn reduce(x: f64, k: u32) -> (i32, f64, f64) {
-    let (n, a, da) = reduce_for_sincos(x, k);
+fn reduce<const DIR: bool>(x: f64, k: u32) -> (i32, f64, f64) {
+    let (n, a, da) = reduce_for_sincos::<DIR>(x, k);
     if a.abs() < TABLE_ARG_LIMIT {
         return (n, a, da);
     }
     rem_pio2(x)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
 unsafe fn tan_fma(x: f64) -> f64 {
-    tan_impl::<true>(x)
+    tan_impl::<true, false>(x)
+}
+
+#[cold]
+#[inline(never)]
+fn tan_directed<const HW: bool>(x: f64) -> f64 {
+    tan_impl::<HW, true>(x)
 }
 
 #[inline(always)]
-fn tan_generic(x: f64) -> f64 {
-    tan_impl::<false>(x)
+fn tan_nearest<const HW: bool>(x: f64) -> f64 {
+    tan_impl::<HW, false>(x)
 }
 
 /// Tangent (x in radians).
 #[inline(always)]
 pub fn tan(x: f64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { tan_fma(x) };
-    }
-    tan_generic(x)
+    dispatch_fma!(tan_nearest, tan_fma, x)
 }

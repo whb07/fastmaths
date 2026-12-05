@@ -3,8 +3,15 @@
 //!
 //! x = 2^k z, z near a table point c (128 entries), r = z/c - 1:
 //! ln x = k ln2 + ln c + log1p(r) with a polynomial for log1p, in
-//! double-double; near 1 a direct polynomial in x - 1. log2 and log10 use the
-//! same reduction with their own tables (`log2_or_log10`).
+//! double-double; near 1 a direct polynomial in x - 1 (`ln1p_near1`, which
+//! log1p also uses). log2 and log10 use the same reduction with their own
+//! tables (`log2_or_log10`).
+//!
+//! Where |ln x| is small (near 1, and |k| <= 1), the terms that would cost
+//! up to 0.02-0.06 ULP before the final rounding (r's own rounding, r^2/2
+//! and r^3/3 near 1) are carried exactly or in double-double: the error
+//! before rounding stays below about 0.006 ULP, which the directed rounding
+//! modes add to their full ULP.
 
 use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fasttwosum};
 
@@ -546,7 +553,6 @@ const LOG_A2: f64 = f64::from_bits(0xbfcfffffffeb4590);
 const LOG_A3: f64 = f64::from_bits(0x3fc999b324f10111);
 const LOG_A4: f64 = f64::from_bits(0xbfc55575e506c89f);
 
-const LOG_B0: f64 = f64::from_bits(0xbfe0000000000000);
 const LOG_B1: f64 = f64::from_bits(0x3fd5555555555577);
 const LOG_B2: f64 = f64::from_bits(0xbfcffffffffffdcb);
 const LOG_B3: f64 = f64::from_bits(0x3fc999999995dd0c);
@@ -1602,6 +1608,16 @@ const INV_LN10_LO: f64 = f64::from_bits(0x3c695355baaafad3);
 const LOG10_2_HI: f64 = f64::from_bits(0x3fd3_4413_509f_6000);
 const LOG10_2_LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
 
+/// |k| <= 1 in ln's reduction x = 2^k z: x in [0x1.6p-2, 0x1.6p+1).
+const K1_LO: u64 = 0x3fd6_0000_0000_0000;
+const K1_HI: u64 = 0x4006_0000_0000_0000;
+
+/// Marks the enclosing branch as the less likely one, so that the common
+/// path (|k| >= 2) is laid out first.
+#[cold]
+#[inline(always)]
+fn branch_hint_unlikely() {}
+
 /// log2(x) (`TEN` false) or log10(x) (`TEN` true).
 ///
 /// With ln's reduction x = 2^k z, r = z invc - 1 (z invc = 1 + r exactly):
@@ -1612,30 +1628,45 @@ const LOG10_2_LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
 /// double-double times 1/ln(b).
 #[inline(always)]
 pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
-    let (mh, ml) = if TEN {
-        (INV_LN10_HI, INV_LN10_LO)
-    } else {
-        (INV_LN2_HI, INV_LN2_LO)
-    };
-    let mut ix = f64_to_bits(x);
-    let top = (ix >> 48) as u32;
-    if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
-        if ix == f64_to_bits(1.0) {
-            return 0.0; // +0 in every rounding mode
+    let ix = f64_to_bits(x);
+    if ix.wrapping_sub(K1_LO) < K1_HI - K1_LO {
+        branch_hint_unlikely();
+        if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
+            if ix == f64_to_bits(1.0) {
+                return 0.0; // +0 in every rounding mode
+            }
+            let (mh, ml) = if TEN {
+                (INV_LN10_HI, INV_LN10_LO)
+            } else {
+                (INV_LN2_HI, INV_LN2_LO)
+            };
+            let (h, l) = ln1p_near1::<HW>(x - 1.0);
+            let p = h * mh;
+            let e = super::mla::<HW>(l, mh, super::mul_err::<HW>(h, mh, p) + h * ml);
+            return p + e;
         }
-        let (h, l) = ln_dd::<HW>(x);
-        let p = h * mh;
-        let e = super::mul_err::<HW>(h, mh, p) + (h * ml + l * mh);
-        return p + e;
+        return log_b_table::<HW, TEN, true>(ix);
     }
+    let top = (ix >> 48) as u32;
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
         let (ix2, special) = log_special(ix);
         if let Some(value) = special {
             return value;
         }
-        ix = ix2;
+        return log_b_table::<HW, TEN, false>(ix2);
     }
+    log_b_table::<HW, TEN, false>(ix)
+}
 
+/// log2_or_log10 outside the near-1 window, for the bits of a positive
+/// normal x; `ACC` (|k| <= 1) corrects the reduced argument's rounding.
+#[inline(always)]
+fn log_b_table<const HW: bool, const TEN: bool, const ACC: bool>(ix: u64) -> f64 {
+    let (mh, ml) = if TEN {
+        (INV_LN10_HI, INV_LN10_LO)
+    } else {
+        (INV_LN2_HI, INV_LN2_LO)
+    };
     let tmp = ix.wrapping_sub(OFF);
     let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
@@ -1645,11 +1676,10 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
     let iz = ix.wrapping_sub(tmp & (0xfff_u64 << 52));
     let invc = f64_from_bits(LOG_INVC_U64[i]);
     let z = f64_from_bits(iz);
-    let r = if HW {
-        super::fma_t::<HW>(z, invc, -1.0)
-    } else {
-        (z - f64_from_bits(LOG_CHI_U64[i]) - f64_from_bits(LOG_CLO_U64[i])) * invc
-    };
+    let (r, rlin, rl) = reduce::<HW, ACC>(z, invc, i, -0.0); // x + -0.0 is x
+    // Here the linear term is on the critical path (r / ln(b) leads the
+    // final sum): take r itself, with rlin - r (exact) moved into rl.
+    let rl = if ACC { (rlin - r) + rl } else { rl };
     let kd = k as f64;
     let (ch, cl) = if TEN { LOG10_C[i] } else { LOG2_C[i] };
     // t = k log_b(2) + log_b(c): k log_b(2) is 0 or at least 0.3 in
@@ -1661,8 +1691,9 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
     } else {
         fasttwosum(kd, ch, &mut tl)
     };
-    let tl = if TEN {
-        tl + (cl + kd * LOG10_2_LO)
+    let cl = if TEN { cl + kd * LOG10_2_LO } else { cl };
+    let tl = if ACC {
+        tl + super::mla::<HW>(rl, mh, cl)
     } else {
         tl + cl
     };
@@ -1678,32 +1709,16 @@ pub(crate) fn log2_or_log10<const HW: bool, const TEN: bool>(x: f64) -> f64 {
 
 #[inline(always)]
 pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let mut ix = f64_to_bits(x);
-    let top = (ix >> 48) as u32;
-
-    if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
-        if ix == f64_to_bits(1.0) {
-            return (0.0, 0.0);
+    let ix = f64_to_bits(x);
+    if ix.wrapping_sub(K1_LO) < K1_HI - K1_LO {
+        branch_hint_unlikely();
+        if ix.wrapping_sub(NEAR1_LO) < (NEAR1_HI - NEAR1_LO) {
+            if ix == f64_to_bits(1.0) {
+                return (0.0, 0.0);
+            }
+            return ln1p_near1::<HW>(x - 1.0); // x - 1 is exact
         }
-        let r = x - 1.0;
-        let r2 = r * r;
-        let r3 = r * r2;
-        let y = r3
-            * (LOG_B1
-                + r * LOG_B2
-                + r2 * LOG_B3
-                + r3 * (LOG_B4
-                    + r * LOG_B5
-                    + r2 * LOG_B6
-                    + r3 * (LOG_B7 + r * LOG_B8 + r2 * LOG_B9 + r3 * LOG_B10)));
-        let w = r * f64::from_bits(0x4190000000000000); // 2^27
-        let rhi = r + w - w;
-        let rlo = r - rhi;
-        let w = rhi * rhi * LOG_B0;
-        let hi = r + w;
-        let mut lo = r - hi + w;
-        lo += LOG_B0 * rlo * (rhi + r);
-        return (hi, lo + y);
+        return ln_table::<HW, true>(ix);
     }
 
     // Fast path for exact powers of two (positive normals only).
@@ -1717,14 +1732,22 @@ pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
         }
     }
 
+    let top = (ix >> 48) as u32;
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
         let (ix2, special) = log_special(ix);
         if let Some(value) = special {
             return (value, 0.0);
         }
-        ix = ix2;
+        return ln_table::<HW, false>(ix2);
     }
+    ln_table::<HW, false>(ix)
+}
 
+/// ln_dd outside the near-1 window, for the bits of a positive normal x:
+/// k ln2 + log(c) + log1p(r). `ACC` (|k| <= 1) corrects the reduced
+/// argument's rounding.
+#[inline(always)]
+fn ln_table<const HW: bool, const ACC: bool>(ix: u64) -> (f64, f64) {
     let tmp = ix.wrapping_sub(OFF);
     let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
@@ -1733,26 +1756,124 @@ pub(crate) fn ln_dd<const HW: bool>(x: f64) -> (f64, f64) {
     let invc = unsafe { f64_from_bits(*LOG_INVC_U64.get_unchecked(i)) };
     let logc = unsafe { f64_from_bits(*LOG_LOGC_U64.get_unchecked(i)) };
     let z = f64_from_bits(iz);
-    // With FMA, r = z invc - 1 in one rounding; without, the split
-    // c = chi + clo makes (z - chi - clo) invc as accurate. (Chosen by HW, not
-    // by the build's target features, so generic builds on FMA hardware get
-    // the shorter form too.)
-    let r = if HW {
-        super::fma_t::<HW>(z, invc, -1.0)
-    } else {
-        (z - unsafe { f64_from_bits(*LOG_CHI_U64.get_unchecked(i)) }
-            - unsafe { f64_from_bits(*LOG_CLO_U64.get_unchecked(i)) })
-            * invc
-    };
     let kd = k as f64;
+    let (r, rlin, rl) = reduce::<HW, ACC>(z, invc, i, kd * LN2_LO);
 
+    // w = k ln2hi + log(c) is exact, and |w| > |r| (k = 0 only outside the
+    // near-1 window, where |log c| > 0.06), so lo is hi's exact error.
     let w = kd * LN2_HI + logc;
-    let hi = w + r;
-    let lo = w - hi + r + kd * LN2_LO;
+    let hi = w + rlin;
+    let lo = (w - hi + rlin) + rl;
 
-    let r2 = r * r;
-    let poly = eval_poly::<HW>(r, r2);
+    let poly = eval_poly::<HW>(r, r * r);
     (hi, lo + poly)
+}
+
+/// The reduced argument z invc - 1 (z/c - 1, c = chi + clo = 1/invc to
+/// 2^-109) as (r, rlin, rl): r for the polynomial, and with `ACC`
+/// rlin + rl = z invc - 1 to about 2^-66 for the linear term, where rlin is
+/// r to within 2^-13 r (so rlin - r is exact) and |rl| < 2^-13; `extra` is
+/// added to rl.
+///
+/// r alone is up to 2^-61 off (2^-60 without FMA, from two roundings), as
+/// much as 0.03-0.06 ULP of ln, log2 and log10 for |k| <= 1, which the
+/// directed rounding modes add to their full ULP (for |k| >= 2, |ln x| > 1
+/// and it is below 0.004 ULP). rl is computed beside the polynomial in r,
+/// which is the longer chain.
+#[inline(always)]
+fn reduce<const HW: bool, const ACC: bool>(
+    z: f64,
+    invc: f64,
+    i: usize,
+    extra: f64,
+) -> (f64, f64, f64) {
+    // SAFETY (table reads): i < N, the tables' length (masked index).
+    if HW {
+        let r = super::fma_t::<HW>(z, invc, -1.0);
+        if !ACC {
+            return (r, r, extra);
+        }
+        // z invc - 1 = (p - 1) + pl exactly, with p = z invc rounded: p - 1
+        // is exact (Sterbenz). The polynomial still takes r (the error of
+        // r^2 P(r) from r - (p - 1 + pl) is below 2^-69).
+        let p = z * invc;
+        let pl = super::mul_err::<HW>(z, invc, p);
+        (r, p - 1.0, pl + extra)
+    } else {
+        // Without FMA, the split c = chi + clo makes (z - chi - clo) invc
+        // about as accurate (z - chi is exact).
+        let chi = unsafe { f64_from_bits(*LOG_CHI_U64.get_unchecked(i)) };
+        let clo = unsafe { f64_from_bits(*LOG_CLO_U64.get_unchecked(i)) };
+        let d = z - chi;
+        let r = (d - clo) * invc;
+        if !ACC {
+            return (r, r, extra);
+        }
+        // d is a multiple of 2^-53 below 2^-8 in magnitude (at most 46
+        // bits), so its product with ih, invc rounded to a multiple of 2^-6
+        // (7 bits), is exact; the rest is below 2^-13 (error 2^-66). Cheaper
+        // than an exact product and a two-sum, and as accurate in the end.
+        const C: f64 = f64::from_bits(0x42d8_0000_0000_0000); // 1.5 * 2^46
+        let ih = (invc + C) - C;
+        let a = d * ih;
+        let t = d * (invc - ih) - clo * invc;
+        (r, a, t + extra)
+    }
+}
+
+const LOG_B1_HI: f64 = f64::from_bits(0x3fd5_5555_5000_0000); // 25 bits
+const LOG_B1_LO: f64 = f64::from_bits(0x3e35_5555_dc00_0000); // B1 - B1_HI
+
+/// ln(1 + r) as a double-double, for exact r with 2^-250 < |r| <= 0x1.09p-4
+/// (ln's near-1 window; below the lower bound r^4 would underflow).
+///
+/// glibc's polynomial r - r^2/2 + r^3 (B1 + B2 r + ... + B10 r^8), with
+/// r^2/2 and B1 r^3 (up to 2^-9.6 of the result) carried exactly or in
+/// double-double, so that the error before the final rounding stays below
+/// about 0.006 ULP in every rounding mode. (The directed modes add a full
+/// ULP at that rounding; with only r^2/2 exact this was 0.02-0.025.)
+#[inline(always)]
+pub(crate) fn ln1p_near1<const HW: bool>(r: f64) -> (f64, f64) {
+    use super::mla;
+    // ln(1 + r) = r - r^2/2 + r^2 q, q = B1 r + r^2 Q(r).
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    // Q(r) = B2 + B3 r + ... + B10 r^8 in Estrin form; its rounding errors
+    // are scaled by r^4 / ln(1 + r), below 2^-12.
+    let c0 = mla::<HW>(LOG_B3, r, LOG_B2);
+    let c1 = mla::<HW>(LOG_B5, r, LOG_B4);
+    let c2 = mla::<HW>(LOG_B7, r, LOG_B6);
+    let c3 = mla::<HW>(LOG_B10, r2, mla::<HW>(LOG_B9, r, LOG_B8));
+    let d0 = mla::<HW>(c1, r2, c0);
+    let d1 = mla::<HW>(c3, r2, c2);
+    let q4 = mla::<HW>(d1, r4, d0);
+    if HW {
+        // r^2 = r2 + r2l and B1 r = qh + ql exactly.
+        let r2l = super::mul_err::<HW>(r, r, r2);
+        let qh = LOG_B1 * r;
+        let ql = super::mul_err::<HW>(LOG_B1, r, qh);
+        let w = -0.5 * r2;
+        let hi = r + w;
+        let lo = (r - hi) + w; // exact: |w| < |r|
+        let small = mla::<HW>(-0.5, r2l, lo) + mla::<HW>(r2l, qh, r2 * ql);
+        // r^2 q = r2 qh + the small terms, rounded once.
+        let t = mla::<HW>(r4, q4, small);
+        (hi, mla::<HW>(r2, qh, t))
+    } else {
+        // r = rhi + rlo with rhi of 26 bits: rhi^2 and B1_HI rhi are exact,
+        // and r2l = r^2 - r2 (Dekker's product; rlo^2 dropped, 2^-104 r^2).
+        let rhi = f64_from_bits(f64_to_bits(r) & 0xffff_ffff_f800_0000);
+        let rlo = r - rhi;
+        let r2l = (rhi * rhi - r2) + rlo * (rhi + r);
+        let w = -0.5 * r2;
+        let hi = r + w;
+        let lo = (r - hi) + w;
+        let qh = LOG_B1_HI * rhi;
+        let ql = LOG_B1_HI * rlo + LOG_B1_LO * r; // B1 r - qh
+        let small = (lo - 0.5 * r2l) + (r2l * qh + r2 * ql);
+        let t = r4 * q4 + small;
+        (hi, r2 * qh + t)
+    }
 }
 
 /// ln(h + l) as a double-double, for a positive double-double argument
@@ -1801,6 +1922,7 @@ fn ln_impl<const HW: bool>(x: f64) -> f64 {
     hi + lo
 }
 
+/// r^2 (A0 + A1 r + ... + A4 r^4): ln(1 + r) - r for |r| < 2^-8.
 #[inline(always)]
 fn eval_poly<const HW: bool>(r: f64, r2: f64) -> f64 {
     if HW {

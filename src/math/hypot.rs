@@ -1,46 +1,144 @@
 //! hypot(x,y) implementation.
 //!
 //! Scales inputs to avoid overflow/underflow, orders by magnitude, then computes
-//! sqrt(x^2+y^2) with a correction for the rounding of the sum of squares:
-//! exact (double-double) with FMA, glibc's correction terms without.
+//! sqrt(x^2+y^2) with a correction for the rounding of the sum of squares,
+//! which is formed exactly (double-double) with or without FMA.
 
-use super::{mul_err, residual, sqrt, two_sum};
+use super::{mla, mul_err, residual, sqrt, two_sum};
+use core::hint::black_box;
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
 const LARGE_VAL: f64 = f64::from_bits(0x5fe0_0000_0000_0000); // 2^511
 const TINY_VAL: f64 = f64::from_bits(0x2340_0000_0000_0000); // 2^-459
-const EPS: f64 = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+const R27: f64 = f64::from_bits(0x3e40_0000_0000_0000); // 2^-27
+const TWO29: f64 = f64::from_bits(0x41c0_0000_0000_0000); // 2^29
+const EPS60: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
 
+/// a = hi + lo exactly with hi the top 26 bits of a (lo has at most 27), so
+/// hi * hi and hi * lo are exact. A mask, unlike Veltkamp's split, is exact
+/// in every rounding mode and short: on x86_64 one ANDPD (LLVM compiles
+/// the bit operations on a scalar through the integer unit, a round trip
+/// that made the no-FMA hypot ~8% slower).
+#[inline(always)]
+fn split_mask(a: f64) -> (f64, f64) {
+    const MASK: u64 = 0xffff_ffff_f800_0000;
+    #[cfg(target_arch = "x86_64")]
+    let hi = {
+        use core::arch::x86_64::_mm_set1_epi64x;
+        use core::arch::x86_64::{_mm_and_pd, _mm_castsi128_pd, _mm_cvtsd_f64, _mm_set_sd};
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            _mm_cvtsd_f64(_mm_and_pd(
+                _mm_set_sd(a),
+                _mm_castsi128_pd(_mm_set1_epi64x(MASK as i64)),
+            ))
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let hi = f64::from_bits(a.to_bits() & MASK);
+    (hi, a - hi)
+}
+
+/// a^2 - p for p = a * a rounded, to within 2^-106 a^2 (only lo * lo is
+/// rounded), without FMA. Needs a^2 far from underflow.
+#[inline(always)]
+fn sq_err(a: f64, p: f64) -> f64 {
+    let (hi, lo) = split_mask(a);
+    ((hi * hi - p) + (hi + hi) * lo) + lo * lo
+}
+
+/// sqrt(ax^2 + ay^2) as h + n / (2h) with h = sqrt(sh) rounded and n the
+/// residual ax^2 + ay^2 - h^2, returned as (h, n), for ax >= ay with the
+/// squares far from overflow and underflow.
+///
+/// ax^2 + ay^2 is formed exactly as sh + sl (FMA, or a masked split,
+/// recovers the products' errors) and n to ~2^-104 h^2 (exactly with FMA),
+/// so h + n / (2h) is within ~2^-100 of the true value. (sqrt(fma(ax, ax,
+/// ay * ay)) alone misrounded ~13% of inputs; glibc's non-FMA correction
+/// terms reached 0.56 ULP rounding to nearest and 1.05 in the directed
+/// modes.)
+#[inline(always)]
+fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
+    let p = ax * ax;
+    let q = ay * ay;
+    let (sh, se) = two_sum(p, q);
+    let h = sqrt(sh);
+    if HW {
+        let sl = se + (mul_err::<HW>(ax, ax, p) + mul_err::<HW>(ay, ay, q));
+        return (h, residual::<HW>(h, h, sh) + sl);
+    }
+    let sl = se + (sq_err(ax, p) + sq_err(ay, q));
+    // sh - h^2 = ((sh - hh^2) - 2 hh hl) - hl^2: the first two steps are
+    // exact (Sterbenz, then a multiple of ulp(hh hl) below 2^26 of them);
+    // hl^2 joins sl off the critical path. (Written hl (hh - h) = -hl^2 so
+    // that LLVM does not pair it with hh^2 in a vector, which lengthened
+    // the chain by a quarter.)
+    let (hh, hl) = split_mask(h);
+    (h, ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)))
+}
+
+/// sqrt(ax^2 + ay^2) = h + n / (2h), rounded once (one FMA when `HW`).
+///
+/// n times 1 / (2h) rather than n / (2h): the division then runs alongside
+/// the residual instead of after it (hypot's latency 10% lower with FMA;
+/// without, the exact residual costs ~3% instead of ~25%). 0.5 / h is
+/// inexact for most h, so exact results (n == 0) branch around it: a select
+/// would raise INEXACT for them (the out-of-line `exact` keeps LLVM from
+/// turning the branch into one).
+///
+/// The reciprocal is taken of HALF_UP = 0.5 (1 + 2^-48), so that in every
+/// rounding mode the correction exceeds n / (2h) in magnitude by up to
+/// ~2^-47 of it. Where h is an ULP or two off an exactly representable
+/// result r (x^2 + y^2 = r^2 with x^2 or y^2 rounded: h is below r rounding
+/// down and above it rounding up), the corrected value then lands just
+/// past r on the far side from h, and the final rounding returns r. With a
+/// plain 0.5 / h (or a division) it could stop just short of r: one ULP
+/// off, in 70-80% of such cases when rounding down or up. Elsewhere 2^-47
+/// of the correction is far below the distance to a rounding boundary.
 #[inline(always)]
 fn kernel<const HW: bool>(ax: f64, ay: f64) -> f64 {
-    if HW {
-        // ax^2 + ay^2 exactly as sh + sl (FMA recovers the products'
-        // errors), h = sqrt(sh), and the first-order correction from the
-        // exact residual sh - h^2: the result is rounded essentially once.
-        // (sqrt(fma(ax, ax, ay * ay)) alone misrounded ~13% of inputs.)
-        let p = ax * ax;
-        let q = ay * ay;
-        let (sh, se) = two_sum(p, q);
-        let sl = se + (mul_err::<HW>(ax, ax, p) + mul_err::<HW>(ay, ay, q));
-        let h = sqrt(sh);
-        return h + (residual::<HW>(h, h, sh) + sl) / (h + h);
+    let (h, n) = kernel_parts::<HW>(ax, ay);
+    if n == 0.0 {
+        return exact(h);
     }
+    mla::<HW>(n, HALF_UP / h, h)
+}
 
-    // glibc's correction for the rounding of ax^2 + ay^2 without FMA.
-    let mut h = sqrt(ax * ax + ay * ay);
-    let (t1, t2) = if h <= 2.0 * ay {
-        let delta = h - ay;
-        let t1 = ax * (2.0 * delta - ax);
-        let t2 = (delta - 2.0 * (ax - ay)) * delta;
-        (t1, t2)
-    } else {
-        let delta = h - ax;
-        let t1 = 2.0 * delta * (ax - 2.0 * ay);
-        let t2 = (4.0 * delta - ay) * ay + delta * delta;
-        (t1, t2)
-    };
-    h -= (t1 + t2) / (2.0 * h);
+const HALF_UP: f64 = f64::from_bits(0x3fe0_0000_0000_0010); // 0.5 + 2^-49
+
+#[cold]
+#[inline(never)]
+fn exact(h: f64) -> f64 {
     h
+}
+
+/// kernel(ax, ay) * SCALE for ax, ay scaled up by 1/SCALE, rounded once.
+/// A result in the subnormal range rounded first to 53 bits and then to
+/// the subnormal grid could be off by 0.75 ULP rounding to nearest; there
+/// h + c is instead rounded directly to the (scaled) grid, as an addend of
+/// C = 2^-422, whose ULP is the scaled subnormal ULP 2^-474.
+#[cold]
+fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
+    const C: f64 = f64::from_bits(0x2590_0000_0000_0000); // 2^-422
+    let (h, n) = kernel_parts::<HW>(ax, ay);
+    if n == 0.0 {
+        return exact(h) * SCALE; // h * SCALE is the result, rounded once
+    }
+    let c = n * (HALF_UP / h);
+    if h >= C {
+        return (h + c) * SCALE; // a normal result: the scaling is exact
+    }
+    // s = h rounded to the grid; e = h - (s - C) and v - s are exact.
+    let s = C + h;
+    let e = h - (s - C);
+    let t = e + c;
+    let v = s + t;
+    if t != v - s {
+        // Inexact: (v - C) * SCALE below is exact and would not raise
+        // UNDERFLOW (nor INEXACT, if nothing before did).
+        black_box(black_box(f64::from_bits(1)) * 0.5);
+    }
+    (v - C) * SCALE
 }
 
 /// sqrt(x^2 + y^2) without undue overflow or underflow.
@@ -79,23 +177,33 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
     if ax == 0.0 {
         return 0.0;
     }
+    // For ay <= 2^-27 ax, hypot(ax, ay) = ax (1 + d) with 0 <= d < 2^-55,
+    // which rounds in every mode as ax plus any positive amount below
+    // ulp(ax)/2 does (to ax, or to its successor rounding up; ay == 0 gives
+    // ax exactly). A computed correction, ~2^-53 relative, could land on the
+    // wrong side of ax there in the directed modes.
     if ax > LARGE_VAL {
-        if ay <= ax * EPS {
-            return ax + ay;
+        if ay <= ax * R27 {
+            return ax + f64::min(ay, ax * EPS60);
         }
         return kernel::<HW>(ax * SCALE, ay * SCALE) / SCALE;
     }
     if ay < TINY_VAL {
-        if ax >= ay / EPS {
-            return ax + ay;
+        if ax > TINY_VAL * TWO29 {
+            return ax + f64::min(ay, ax * EPS60); // ay < 2^-29 ax
         }
-        let res = kernel::<HW>(ax / SCALE, ay / SCALE) * SCALE;
-        return res;
+        // In the scaled domain, where ay is normal (rounding up, to the
+        // successor of ax there, which the scaling takes to its successor in
+        // any range).
+        let (axs, ays) = (ax / SCALE, ay / SCALE);
+        if ays <= axs * R27 {
+            return (axs + f64::min(ays, axs * EPS60)) * SCALE;
+        }
+        return kernel_tiny::<HW>(axs, ays);
     }
-    if ay <= ax * EPS {
-        return ax + ay;
+    if ay <= ax * R27 {
+        return ax + f64::min(ay, ax * EPS60);
     }
-
     kernel::<HW>(ax, ay)
 }
 
@@ -112,5 +220,103 @@ mod special_case_tests {
         }
         assert!(hypot(f64::NAN, 1.0).is_nan());
         assert!(hypot(1.0, f64::NAN).is_nan());
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod directed_tests {
+    use super::hypot;
+    use core::hint::black_box;
+
+    unsafe extern "C" {
+        fn fesetround(round: i32) -> i32;
+    }
+    // to nearest, downward, upward, toward zero (glibc's <fenv.h> values)
+    #[cfg(target_arch = "x86_64")]
+    const MODES: [i32; 4] = [0, 0x400, 0x800, 0xc00];
+    #[cfg(target_arch = "aarch64")]
+    const MODES: [i32; 4] = [0, 0x80_0000, 0x40_0000, 0xc0_0000];
+
+    fn in_mode(mode: i32, x: f64, y: f64) -> f64 {
+        unsafe { fesetround(mode) };
+        let r = black_box(hypot(black_box(x), black_box(y)));
+        unsafe { fesetround(MODES[0]) };
+        r
+    }
+
+    #[test]
+    fn hypot_exact_results_in_every_mode() {
+        // (m^2 - k^2, 2mk, m^2 + k^2): the squares need more than 53 bits,
+        // so h is off r by an ULP or two before the correction. Scaled into
+        // the plain, scaled-up and scaled-down paths.
+        for (m, k) in [(35553u64, 31509u64), (44812, 41361), (55290, 10864)] {
+            for e in [-539, -60, 0, 900] {
+                let s = 2f64.powi(e);
+                let x = (m * m - k * k) as f64 * s;
+                let y = (2 * m * k) as f64 * s;
+                let r = (m * m + k * k) as f64 * s;
+                for mode in MODES {
+                    assert_eq!(in_mode(mode, x, y), r, "hypot({x:e}, {y:e}) mode {mode:#x}");
+                }
+            }
+        }
+        for x in [f64::from_bits(0x0009_3540_a9ca_1f17), 3.0, 1e300] {
+            for mode in MODES {
+                assert_eq!(in_mode(mode, x, 0.0), x);
+            }
+        }
+    }
+
+    #[test]
+    fn hypot_far_apart_rounds_like_the_larger() {
+        // y <= 2^-27 x: hypot(x, y) = x (1 + d) with 0 < d < 2^-55.
+        let tiny = f64::from_bits(1);
+        for (x, y) in [
+            (1.0, 2f64.powi(-28)),
+            (1.0, 2f64.powi(-53)),
+            (1.5, 2f64.powi(-80)),
+            (1e300, 1e290),
+            (f64::from_bits(0x0010_0000_0000_0003), tiny),
+            (f64::from_bits(0x0000_0000_1000_0001), tiny),
+        ] {
+            let up = x.next_up();
+            for (mode, want) in MODES.into_iter().zip([x, x, up, x]) {
+                assert_eq!(
+                    in_mode(mode, x, y),
+                    want,
+                    "hypot({x:e}, {y:e}) mode {mode:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hypot_subnormal_results_round_once() {
+        // Correctly rounded (MPFR); rounding to 53 bits and then to the
+        // subnormal grid gave the neighbour.
+        for (x, y, r) in [
+            (
+                0x0003_f57b_b28d_91d5,
+                0x0006_3340_ebda_5fb6,
+                0x0007_5b38_a1fc_e771,
+            ),
+            (
+                0x0001_9ef3_9b4a_e4c6,
+                0x000d_76fa_f343_808f,
+                0x000d_8fdd_dadc_d2dd,
+            ),
+            (
+                0x000a_6489_bd30_7c7c,
+                0x0000_be3c_ead2_8384,
+                0x000a_6b54_a9ef_7221,
+            ),
+        ] {
+            let got = in_mode(MODES[0], f64::from_bits(x), f64::from_bits(y));
+            assert_eq!(got.to_bits(), r, "hypot({x:#x}, {y:#x})");
+        }
     }
 }

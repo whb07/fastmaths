@@ -14,6 +14,21 @@ const EXP_TABLE_BITS: u32 = 7;
 const N: u64 = 1u64 << EXP_TABLE_BITS;
 const EXP2_SHIFT: f64 = f64::from_bits(0x42c8_0000_0000_0000); // 0x1.8p45
 
+/// Just above 1/2N, the largest |r| with k = round(x N).
+const R_MAX: f64 = 0.003_91;
+
+/// In directed rounding modes `x + EXP2_SHIFT` rounds x N to its floor or
+/// ceiling, leaving |r| up to 1/N, twice the polynomial's interval (exp2 was
+/// 1.27 ULP off rounding down): step k to the nearest integer. A branch, so
+/// round-to-nearest pays no latency for it.
+#[cold]
+#[inline(always)]
+fn nearest_k(x: f64, kd: f64, ki: u64, r: f64) -> (f64, u64, f64) {
+    let step = if r > 0.0 { 1.0 } else { -1.0 };
+    let kd = kd + step / N as f64;
+    (kd, ki.wrapping_add(step as i64 as u64), x - kd)
+}
+
 const C1: f64 = f64::from_bits(0x3fe6_2e42_fefa_39ef);
 const C2: f64 = f64::from_bits(0x3fce_bfbd_ff82_c424);
 const C3: f64 = f64::from_bits(0x3fac_6b08_d70c_f4b5);
@@ -80,9 +95,12 @@ fn exp2_generic(x: f64) -> f64 {
     }
 
     let kd = x + EXP2_SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - EXP2_SHIFT;
-    let r = x - kd;
+    let mut ki = f64_to_bits(kd);
+    let mut kd = kd - EXP2_SHIFT;
+    let mut r = x - kd;
+    if r.abs() > R_MAX {
+        (kd, ki, r) = nearest_k(x, kd, ki, r);
+    }
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
@@ -135,9 +153,12 @@ unsafe fn exp2_fma(x: f64) -> f64 {
     }
 
     let kd = x + EXP2_SHIFT;
-    let ki = f64_to_bits(kd);
-    let kd = kd - EXP2_SHIFT;
-    let r = x - kd;
+    let mut ki = f64_to_bits(kd);
+    let mut kd = kd - EXP2_SHIFT;
+    let mut r = x - kd;
+    if r.abs() > R_MAX {
+        (kd, ki, r) = nearest_k(x, kd, ki, r);
+    }
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
