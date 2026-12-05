@@ -47,6 +47,7 @@ The numerical review starts at `75dcfa8`.
 - `cce58e6` evaluates the scaled complementary error function directly from a Taylor table for `x > 2`. This removes the reciprocal and its compensated residual. The table adds 11 KiB of read-only data. The exponential's scale stays separate through the rounding check. [NIST DLMF, complementary error function definition](https://dlmf.nist.gov/7.2.E2)
 - `c36900d` uses hardware conversion instructions for `lrint` and `llrint` on x86-64 and AArch64. On x86-64, `lround` and `llround` round fractional inputs in integer arithmetic. AArch64 uses its ties-away instruction, including the `INEXACT` behavior of the local glibc. All four functions now raise invalid on NaNs, infinities, and out-of-range inputs.
 - `566dfb4` uses side-effecting assembly for public hardware `fma` and `sqrt` and removes incorrect flag and purity annotations from the assembly used by internal FMA operations. Exception flags remain observable when callers discard the result. [Rust Reference, rules for inline assembly](https://doc.rust-lang.org/reference/inline-assembly.html#rules-for-inline-assembly)
+- `cc34d8a` groups the quadratic and higher terms of the software-FMA `erf` polynomial. The compensated constant and linear terms keep their precision. The rounding check accounts for the magnitude of the grouped terms, which also improves the `erfc` path that uses this polynomial.
 
 ## Benchmark
 
@@ -201,6 +202,8 @@ In the pinned generic integer-rounding benchmark with inputs from ±100, `lrint`
 
 The hardware exception fix kept `sqrt` latency within 0.05 ns/call on native and generic x86-64. In the native build, ordinary `hypot` took 4.29 ns/call for throughput and 11.71 ns/call for latency, compared with 4.13 and 11.57 ns/call before the fix. Glibc took 5.48 and 15.04 ns/call in the same comparison.
 
+The grouped polynomial at `cc34d8a` reduced software-FMA `erf` throughput and latency from 16.07 and 27.79 to 11.88 and 23.89 ns/call. Glibc took 11.17 and 20.91 ns/call in the same run. Software-FMA `erfc` improved from 20.00 and 30.11 to 18.41 and 28.62 ns/call. Glibc took 12.13 and 22.70 ns/call. Native and generic results changed by less than 2%.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -222,6 +225,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The direct `erfc` table passed 50 focused MPFR runs in generic and `soft-fma` builds. The four-mode test walks the neighbors of every table boundary. A generic survey matched the MPFR result bits on 431,877 inputs in all four modes, and 400,000 additional finite inputs passed the exception-flag sweep.
 - The integer-rounding regressions check result values and flags in all four modes, including subnormals, ties, NaNs, and limits of the signed 64-bit range. The separate survey matched glibc on 140,006 inputs per rounding mode and function on x86-64 and under AArch64 emulation. The focused MPFR loops passed 50 runs for the integer-rounding functions in generic and `soft-fma` builds.
 - The hardware exception regression checks `INVALID` after an unused `sqrt` result and `OVERFLOW` and `INEXACT` after an unused `fma` result on x86-64 and AArch64. With this fix the full release MPFR suite passed 50 runs each in generic and `soft-fma` builds, with 100,000 cases per property test.
+- The grouped `erf` polynomial passed 50 focused MPFR iterations in generic and `soft-fma` builds. The four-mode regression checks both signs around its bin midpoints and edges. The software-FMA survey matched MPFR bits and the expected IEEE flags in 611,776 `erf` and `erfc` calls.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
