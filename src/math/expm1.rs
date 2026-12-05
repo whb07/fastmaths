@@ -14,10 +14,9 @@
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
 use super::{fasttwosum, mla, mul_err, two_sum};
 
-const HUGE: f64 = 1.0e300;
 static TINY: f64 = 1.0e-300;
 const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
-/// |x| < 2^-54: expm1(x) rounds to x.
+/// |x| < 2^-54: expm1(x) is strictly between x and its upper midpoint.
 const TINY_BITS: u64 = 0x3c90_0000_0000_0000;
 /// |x| >= 38.8 (hi word 0x4043687a): for x < 0, expm1(x) rounds to -1.
 const BIG_BITS: u64 = 0x4043_687a_0000_0000;
@@ -98,12 +97,26 @@ fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
 fn expm1_special(x: f64) -> Option<f64> {
     let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     if ax < TINY_BITS {
-        if x == 0.0 {
+        if ax == 0 {
             return Some(x);
         }
-        // x, raising INEXACT.
-        let t = HUGE + x;
-        return Some(x - (t - (HUGE + x)));
+        use super::arch::{Rounding, rounding_mode};
+
+        // Subnormal inputs give tiny results even after rounding to full
+        // precision. At -MIN_POSITIVE, the exact result is tiny but its
+        // magnitude rounds below MIN_POSITIVE only toward +infinity.
+        if ax < f64::MIN_POSITIVE.to_bits()
+            || (x == -f64::MIN_POSITIVE
+                && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+                    || matches!(rounding_mode(), Rounding::Up | Rounding::TowardZero)))
+        {
+            super::utils::raise_underflow();
+        }
+        // The positive perturbation |x|*2^-64 and the true correction both
+        // lie below the midpoint above x. Adding in a scaled binade raises
+        // INEXACT. Nearest rounds the addition back to the scaled x, and
+        // rounding twice in the same directed mode preserves the result.
+        return Some((x * TWO64 + x.abs()) * (1.0 / TWO64));
     }
     if ax >= 0x7ff0_0000_0000_0000 {
         if ax > 0x7ff0_0000_0000_0000 {

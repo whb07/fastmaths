@@ -3260,6 +3260,67 @@ mod tests {
         assert_eq!(fastmaths::expm1(-0.0).to_bits(), (-0.0f64).to_bits());
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn expm1_rounds_tiny_inputs_and_raises_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            let round = match mode {
+                FE_DOWNWARD => Round::Down,
+                FE_UPWARD => Round::Up,
+                FE_TOWARDZERO => Round::Zero,
+                _ => Round::Nearest,
+            };
+            for x in [
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE.next_down(),
+                f64::MIN_POSITIVE,
+                f64::MIN_POSITIVE.next_up(),
+                f64::from_bits(0x3c8f_ffff_ffff_ffff),
+            ] {
+                for x in [x, -x] {
+                    let mut reference = Float::with_val(MPFR_PREC, x);
+                    // Directed evaluation keeps the sign of the correction
+                    // even when its magnitude is below the MPFR precision.
+                    reference.exp_m1_round(round);
+                    let expected = reference.to_f64_round(round);
+                    let (actual, flags) = with_rounding_mode(mode, || {
+                        with_ieee_flags(|| fastmaths::expm1(black_box(x)))
+                    });
+                    let expected_flags = if x == 0.0 {
+                        0
+                    } else if x.abs() < f64::MIN_POSITIVE
+                        || (x == -f64::MIN_POSITIVE
+                            && (cfg!(target_arch = "aarch64")
+                                || matches!(mode, FE_UPWARD | FE_TOWARDZERO)))
+                    {
+                        underflow | inexact
+                    } else {
+                        inexact
+                    };
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{x:e}, mode {mode:#x}"
+                    );
+                    assert_eq!(flags, expected_flags, "{x:e}, mode {mode:#x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn expm1_matches_reference_ulps() {
         for &x in &expm1_inputs() {
