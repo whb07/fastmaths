@@ -5872,16 +5872,15 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
         return super::overflow(false);
     }
 
-    let fx = floor(x);
-    if fx == x {
-        if x <= 0.0 {
-            *signgamp = 1 - 2 * ((t >> 63) as i32);
-            return f64::INFINITY;
-        }
-        if x == 1.0 || x == 2.0 {
-            *signgamp = 1;
-            return 0.0;
-        }
+    let negative = t >> 63 != 0;
+    let fx = if negative { floor(x) } else { 0.0 };
+    if x == fx {
+        *signgamp = if negative { -1 } else { 1 };
+        return f64::INFINITY;
+    }
+    if x == 1.0 || x == 2.0 {
+        *signgamp = 1;
+        return 0.0;
     }
 
     let mut au = (nx >> 38) as u32;
@@ -5963,27 +5962,24 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
             }
 
             lh = fastsum(lh, ll, LGAMMA_ASYM_C[0][0], LGAMMA_ASYM_C[0][1], &mut ll);
-            let mut fh1;
-            let mut fl1;
-            if ax < f64::from_bits(0x47b0000000000000) {
+            let correction = if ax < f64::from_bits(0x47b0000000000000) {
                 // 0x1p100
                 let zh = 1.0 / ax;
-                let zl = residual::<HW>(zh, ax, 1.0) * zh;
                 let z2h = zh * zh;
                 let z4h = z2h * z2h;
                 let q0 = LGAMMA_ASYM_Q[0] + z2h * LGAMMA_ASYM_Q[1];
                 let q2 = LGAMMA_ASYM_Q[2] + z2h * LGAMMA_ASYM_Q[3];
                 let q4 = LGAMMA_ASYM_Q[4];
-                fl1 = z2h * (q0 + z4h * (q2 + z4h * q4));
-                fh1 = fasttwosum(LGAMMA_ASYM_C[1][0], fl1, &mut fl1);
-                fl1 += LGAMMA_ASYM_C[1][1];
-                fh1 = muldd2::<HW>(fh1, fl1, zh, zl, &mut fl1);
+                zh * mla::<HW>(z2h, q0 + z4h * (q2 + z4h * q4), LGAMMA_ASYM_C[1][0])
             } else {
-                fh1 = 0.0;
-                fl1 = 0.0;
-            }
-            fh = fastsum(lh, ll, fh1, fl1, &mut fl);
-            eps = fh.abs() * 4.5e-20;
+                0.0
+            };
+            fh = fastsum(lh, ll, correction, 0.0, &mut fl);
+            // The first Stirling correction is about 1/(12x). Account for
+            // rounding the reciprocal, the product, and the coefficient sum,
+            // plus dropping the low coefficient. The higher polynomial
+            // terms are below 2^-11 of the correction on this interval.
+            eps = fh.abs() * 4.5e-20 + correction * 1.0e-15;
         } else {
             // x in [0.5, 8.29541]
             let ou = au - UBRD[0];
@@ -6013,9 +6009,9 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
             eps = fh.abs() * 8.3e-20 + 1e-24;
         }
 
-        if (t >> 63) != 0 {
+        if negative {
             let mut sl = 0.0;
-            let sh = as_sinpipid::<HW>(x - floor(x), &mut sl);
+            let sh = as_sinpipid::<HW>(x - fx, &mut sl);
             let sh = mulddd2::<HW>(-x, sh, sl, &mut sl);
             let mut ll = 0.0;
             let lh = as_logd::<HW>(sh, &mut ll);
