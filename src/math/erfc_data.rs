@@ -1877,6 +1877,27 @@ pub(super) static ERFCX: [[f64; 13]; 116] = [
     ],
 ];
 
+// Quantize the first two high coefficients to multiples of 2^-54 and
+// 2^-33 for the software kernel. Keep their residuals with the table.
+pub(super) static ERFCX_SOFT: [[f64; 13]; ERFCX.len()] = {
+    const CONSTANT_SCALE: f64 = (1u64 << 54) as f64;
+    const LINEAR_SCALE: f64 = (1u64 << 33) as f64;
+    let mut table = [[0.0; 13]; ERFCX.len()];
+    let mut i = 0;
+    while i < ERFCX.len() {
+        let mut row = ERFCX[i];
+        let constant = (row[0] * CONSTANT_SCALE) as i64 as f64 / CONSTANT_SCALE;
+        let linear = (row[2] * LINEAR_SCALE) as i64 as f64 / LINEAR_SCALE;
+        row[1] += row[0] - constant;
+        row[0] = constant;
+        row[3] += row[2] - linear;
+        row[2] = linear;
+        table[i] = row;
+        i += 1;
+    }
+    table
+};
+
 pub const E2: &[f64] = &[
     f64::from_bits(0x3ff0000000000000),
     f64::from_bits(0xb960000000000000),

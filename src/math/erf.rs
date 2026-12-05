@@ -5,7 +5,7 @@
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
 use super::exp::{EXP_TAB_U64, EXP_TABLE_BITS, INV_LN2_N, N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
-use super::utils::mul_err_approx;
+use super::utils::{mul_err_approx, split_26, square_err_approx};
 use super::{
     asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
 };
@@ -306,6 +306,23 @@ fn erf_table_soft(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     tail.abs() * f64::from_bits(0x3ce0_0000_0000_0000) + *h * f64::from_bits(0x3bc0_0000_0000_0000)
 }
 
+// The shared exponential table stores a rounded significand and a
+// relative tail. The software kernel uses a 26-bit significand and
+// folds the original tail into its low part.
+static ERFC_EXP_SOFT: [[f64; 2]; N as usize] = {
+    let mut table = [[0.0; 2]; N as usize];
+    let mut i = 0;
+    while i < N as usize {
+        let bits = EXP_TAB_U64[2 * i + 1] + ((i as u64) << (52 - EXP_TABLE_BITS));
+        let scale = f64::from_bits(bits);
+        let hi = f64::from_bits(bits & (!0u64 << 27));
+        let tail = f64::from_bits(EXP_TAB_U64[2 * i]);
+        table[i] = [hi, (scale - hi) + scale * tail];
+        i += 1;
+    }
+    table
+};
+
 // Approximate exp(xh + xl) as (hi + lo) times the returned power of two.
 #[inline(always)]
 fn erfc_exp_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -> f64 {
@@ -321,6 +338,29 @@ fn erfc_exp_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -
     // exceeds |zh|, the sum and residual still have absolute error < 2^-79.
     let zh = xh + k * NEG_LN2_HI_N;
     let zl = mla::<HW>(k, NEG_LN2_LO_N, xl);
+    let factor = asdouble(((ki >> EXP_TABLE_BITS) + 0x3ff) << 52);
+    if !HW {
+        // Compute exp(r) - 1 - r with |r| < 0.005416. The error in
+        // the rounded r only enters the nonlinear terms. The bound
+        // in erfc_asympt_fast covers their roundoff and the remainder.
+        let r = zh + zl;
+        let r2 = r * r;
+        let p3 = 1.0 / 6.0 + r * (1.0 / 24.0);
+        let p5 = 1.0 / 120.0 + r * ((1.0 / 720.0) + r * (1.0 / 5040.0));
+        let q = r2 * (0.5 + r * (p3 + r2 * p5));
+        let [sh, sl] = ERFC_EXP_SOFT[j as usize];
+        let (rh, rl) = split_26(zh);
+        // Retain the exact product of the two 26-bit parts. Put the
+        // remaining linear and higher-order terms in the correction.
+        let leading = sh * rh;
+        let mut error = 0.0;
+        *hi = fasttwosum(sh, leading, &mut error);
+        *lo = (error + (sh * rl + sl * (1.0 + zh))) + (sh + sl) * (zl + q);
+        return factor;
+    }
+
+    let tail = asdouble(EXP_TAB_U64[2 * j as usize]);
+    let scale = asdouble(EXP_TAB_U64[2 * j as usize + 1] + (j << (52 - EXP_TABLE_BITS)));
     let mut re = 0.0;
     let r = fasttwosum(zh, zl, &mut re);
 
@@ -338,23 +378,11 @@ fn erfc_exp_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -
     let d = fasttwosum(r, 0.5 * r2, &mut de);
     de += re + mla::<HW>(r, re, 0.5 * r2e) + rest;
 
-    let tail = asdouble(EXP_TAB_U64[2 * j as usize]);
-    // Restore the table entry's significand. Its tail is relative to scale.
-    let scale = asdouble(EXP_TAB_U64[2 * j as usize + 1] + (j << (52 - EXP_TABLE_BITS)));
     de += mla::<HW>(tail, d, tail);
-    let residual = if HW {
-        *hi = mla::<HW>(scale, d, scale);
-        mla::<HW>(scale, d, scale - *hi)
-    } else {
-        let mut ph = 0.0;
-        let mut pl = 0.0;
-        a_mul_fast::<HW>(&mut ph, &mut pl, scale, d);
-        let mut e = 0.0;
-        *hi = fasttwosum(scale, ph, &mut e);
-        e + pl
-    };
-    *lo = mla::<HW>(scale, de, residual);
-    asdouble(((ki >> EXP_TABLE_BITS) + 0x3ff) << 52)
+    *hi = mla::<HW>(scale, d, scale);
+    let error = mla::<HW>(scale, d, scale - *hi);
+    *lo = mla::<HW>(scale, de, error);
+    factor
 }
 
 // Retain fused cross terms when a rounding-boundary check needs their
@@ -487,9 +515,8 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     }
     let mut eh = 0.0;
     let mut el = 0.0;
-    let mut uh = 0.0;
-    let mut ul = 0.0;
-    a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
+    let uh = x * x;
+    let ul = square_err_approx::<HW>(x, uh);
     let scale = erfc_exp_fast::<HW>(&mut eh, &mut el, -uh, -ul);
     const BIN_SHIFT: u32 = 47;
     const FIRST_BIN: u64 = ERFCX_START.to_bits() >> BIN_SHIFT;
@@ -497,8 +524,12 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     let center = f64::from_bits((bin << BIN_SHIFT) | (1 << (BIN_SHIFT - 1)));
     // The subtraction is exact and |z / center| <= 1/64.
     let z = x - center;
-    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] =
-        erfc_data::ERFCX[(bin - FIRST_BIN) as usize];
+    let index = (bin - FIRST_BIN) as usize;
+    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] = if HW {
+        erfc_data::ERFCX[index]
+    } else {
+        erfc_data::ERFCX_SOFT[index]
+    };
     let p2 = mla::<HW>(c3, z, c2);
     let p4 = mla::<HW>(c5, z, c4);
     let p6 = mla::<HW>(c7, z, c6);
@@ -508,13 +539,27 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     let t = mla::<HW>(c10, z2, p8);
     let t = mla::<HW>(t, z2, p6);
     let t = mla::<HW>(t, z4, mla::<HW>(p4, z2, p2));
-    let linear = c1 * z;
-    let linear_lo = mla::<HW>(c1l, z, mul_err_approx::<HW>(c1, z, linear));
-    let mut e = 0.0;
-    let p = fasttwosum(c0, linear, &mut e);
-    let mut pl = 0.0;
-    let p = fasttwosum(p, z2 * t, &mut pl);
-    pl += (c0l + e) + linear_lo;
+    let (p, pl) = if HW {
+        let linear = c1 * z;
+        let linear_lo = mla::<HW>(c1l, z, mul_err_approx::<HW>(c1, z, linear));
+        let mut e = 0.0;
+        let p = fasttwosum(c0, linear, &mut e);
+        let mut pl = 0.0;
+        let p = fasttwosum(p, z2 * t, &mut pl);
+        pl += (c0l + e) + linear_lo;
+        (p, pl)
+    } else {
+        // The input high part and the center lie on the 2^-21 grid
+        // or a coarser one. The constant and linear tables put the
+        // leading product and sum on the 2^-54 grid.
+        let xh = f64::from_bits(x.to_bits() & (!0u64 << 30));
+        let zh = xh - center;
+        let linear = c1 * zh;
+        let extra = c1 * (x - xh) + c1l * z;
+        let mut pl = 0.0;
+        let p = fasttwosum(c0 + linear, (c0l + extra) + z2 * t, &mut pl);
+        (p, pl)
+    };
     d_mul::<HW>(h, l, p, pl, eh, el);
 
     // From the integral of exp(-t² - 2*center*t), the Taylor coefficients
@@ -524,7 +569,11 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     // higher term, including the rounding of the coefficients. Their
     // combined error is below A*6.4*2^-52*r². Since erfcx(x) > 0.86*A,
     // 2^-60 also covers the compensated products and the exponential.
-    (f64::from_bits(0x3c30_0000_0000_0000) * *h, scale) // 2^-60
+    // The software exponential's low part can reach 2^-16 relative.
+    // Allow an extra 2^-63 for the roundoff and the omitted product
+    // with the normalized low part of erfcx(x).
+    let error = f64::from_bits(0x3c30_0000_0000_0000);
+    (if HW { error } else { error * 1.125 } * *h, scale)
 }
 
 // Return the absolute error bound in the working scale and the factor
