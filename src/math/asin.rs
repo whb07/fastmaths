@@ -11,7 +11,7 @@
 //! essentially once (correctly rounded except in rare hard cases).
 
 use super::invtrig_data::ASIN_G;
-use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt, two_sum};
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
 
@@ -28,16 +28,16 @@ const TWO44: f64 = 17_592_186_044_416.0;
 fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
     let mut c = s - TWO44;
     let mut j = (s.to_bits() & 0x7f) as usize;
-    // d = wh - c is exact for the nearest c (Sterbenz); the two-sum keeps
-    // it exact in directed rounding modes too.
-    let (mut d, mut de) = two_sum(wh, -c);
-    let mut d2 = d * d;
-    // |d| > 1/512 (tested on d^2, needed anyway): c is not the nearest point.
-    if d2 > 1.0 / 262_144.0 {
+    let mut d = wh - c;
+    // At distance at most half a step, the subtraction is exact by
+    // Sterbenz (and also when c is zero). Include equality in this check:
+    // a directed rounding can hide a slightly larger distance to c = 1/256
+    // when wh is just below 1/512. At an exact tie either point works.
+    if d.abs() >= 1.0 / 512.0 {
         (c, j) = nearest_point(wh, c, j);
-        (d, de) = two_sum(wh, -c);
-        d2 = d * d;
+        d = wh - c;
     }
+    let d2 = d * d;
     let g = &ASIN_G[j.min(64)];
     // G2 + G3 d + ... + G6 d^4 (Estrin).
     let q = mla::<HW>(
@@ -46,11 +46,11 @@ fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
         mla::<HW>(d, g[5], g[4]),
     );
     // G0 + G1 d in double-double (G0 >= 1 > |G1 d|, so the fast two-sum is
-    // exact); wl and de enter through the derivative G1 + 2 G2 d. The low
+    // exact); wl enters through the derivative G1 + 2 G2 d. The low
     // terms not depending on q are summed first, so only one operation
     // follows the polynomial.
     let p1 = g[2] * d;
-    let low = (wl + de) * (g[2] + 2.0 * g[4] * d);
+    let low = wl * (g[2] + 2.0 * g[4] * d);
     let mut e = 0.0;
     let hi = fasttwosum(g[0], p1, &mut e);
     let early = e + (g[1] + (mul_err::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
