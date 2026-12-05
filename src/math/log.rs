@@ -1615,12 +1615,15 @@ const K1_HI: u64 = 0x4006_0000_0000_0000;
 // Each exact power of ten lands in a different row of the log table.
 // log10(1) is handled separately in the near-one path.
 const LOG10_EXACT: [u64; N as usize] = {
-    let mut table = [0; N as usize];
+    // This bit pattern cannot occur for a positive normal or for the
+    // sign-extended exponent of a normalized subnormal (0 through -51).
+    const EMPTY: u64 = (-0.0f64).to_bits();
+    let mut table = [EMPTY; N as usize];
     let mut n = 1;
     while n < super::exp10::POWERS_OF_TEN.len() {
         let ix = super::exp10::POWERS_OF_TEN[n].to_bits();
         let i = ((ix.wrapping_sub(OFF) >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
-        assert!(table[i] == 0);
+        assert!(table[i] == EMPTY);
         table[i] = ix;
         n += 1;
     }
