@@ -55,8 +55,7 @@ fn acos_core<const HW: bool, const RN: bool>(x: f64, ax: f64, ux: u64) -> f64 {
     if ax < 0.5 {
         // pi/2 - asin(x), asin(x) = sign(x) asin(|x|): asin(|x|) < 1/2 <
         // pi/2, so the fast two-sum is exact.
-        let (h, l) = asin_small_dd::<HW, RN>(ax);
-        let (h, l) = if ux >> 63 == 0 { (-h, -l) } else { (h, l) };
+        let (h, l) = asin_small_dd::<HW, RN>(-x);
         let mut e = 0.0;
         let r = fasttwosum(PIO2_HI, h, &mut e);
         return finish::<true, RN>(x, r, e + (PIO2_LO + l));
