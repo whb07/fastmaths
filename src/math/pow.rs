@@ -676,14 +676,17 @@ fn pow_exp(x: f64, y: f64, negative: bool) -> f64 {
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
     if y == 0.0 {
-        return 1.0;
+        return if super::is_snan(x) { x + x } else { 1.0 };
     }
     if x == 1.0 {
-        return 1.0;
+        return if super::is_snan(y) { y + y } else { 1.0 };
     }
     if x.is_nan() || y.is_nan() {
         // A NaN argument, quieted.
         return x + y;
+    }
+    if y == 2.0 {
+        return square(x);
     }
     if y.is_infinite() {
         let ax = x.abs();
@@ -790,9 +793,36 @@ pub fn pow(x: f64, y: f64) -> f64 {
     pow_exp(ax, y, sign_neg)
 }
 
+// Keep the multiplication on the selected path. For other exponents it
+// could raise flags even when the requested power is representable.
+#[cold]
+#[inline(never)]
+fn square(x: f64) -> f64 {
+    x * x
+}
+
 #[cfg(test)]
 mod special_case_tests {
     use super::pow;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pow_identity_cases_quiet_signaling_nan_and_preserve_exact_squares() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        let snan = f64::from_bits(0x7ff0_0000_0000_0123);
+        for (x, y) in [(snan, 0.0), (1.0, snan)] {
+            let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(y)));
+            assert_eq!(got.to_bits(), 0x7ff8_0000_0000_0123);
+            assert_eq!(flags, 1);
+        }
+        for (x, want) in [(3.0, 9.0f64), (-3.0, 9.0), (-0.0, 0.0)] {
+            let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(2.0)));
+            assert_eq!(got.to_bits(), want.to_bits());
+            assert_eq!(flags, 0);
+        }
+    }
 
     #[test]
     fn pow_minus_one_to_infinity_is_one() {
