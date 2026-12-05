@@ -65,11 +65,20 @@ fn asin_g_dd<const HW: bool, const RN: bool>(wh: f64, wl: f64, s: f64) -> (f64, 
     // exact); wl enters through the derivative G1 + 2 G2 d. The low
     // terms not depending on q are summed first, so only one operation
     // follows the polynomial.
-    let p1 = g[2] * d;
     let low = wl * (g[2] + 2.0 * g[4] * d);
-    let mut e = 0.0;
-    let hi = fasttwosum(g[0], p1, &mut e);
-    let early = e + (g[1] + (mul_err_approx::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
+    let (hi, early) = if HW {
+        let hi = mla::<HW>(g[2], d, g[0]);
+        // Since g[0] and hi differ only by the small linear term, the
+        // subtraction is exact. Recover the error of the first FMA.
+        let e = mla::<HW>(g[2], d, g[0] - hi);
+        (hi, e + (g[1] + mla::<HW>(g[3], d, low)))
+    } else {
+        let p1 = g[2] * d;
+        let mut e = 0.0;
+        let hi = fasttwosum(g[0], p1, &mut e);
+        let early = e + (g[1] + (mul_err_approx::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
+        (hi, early)
+    };
     (hi, mla::<HW>(d2, q, early))
 }
 
