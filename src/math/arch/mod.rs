@@ -14,7 +14,7 @@ pub(crate) use x86::sse41_detected;
 pub(crate) use x86::{fma_detected, fma_hw};
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) use aarch64::fma_hw;
+pub(crate) use aarch64::{fma_hw, mul_sub_hw, sub_mul_hw};
 
 /// A rounding direction of the floating-point environment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

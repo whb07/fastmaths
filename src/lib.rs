@@ -3742,6 +3742,27 @@ mod tests {
         assert!(!failed, "directed rounding errors:\n{}", report.join("\n"));
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn lgamma_reflection_keeps_the_rounded_product() {
+        // MPFR values for a cancellation in the reflection formula.
+        let x = f64::from_bits(0xc004_3bd8_75e0_ed80);
+        let down = 0xbfb5_9b44_485f_5237;
+        let up = 0xbfb5_9b44_485f_5236;
+        for (mode, want) in [
+            (FE_TONEAREST, down),
+            (FE_DOWNWARD, down),
+            (FE_UPWARD, up),
+            (FE_TOWARDZERO, up),
+        ] {
+            let got = with_rounding_mode(mode, || fastmaths::lgamma(core::hint::black_box(x)));
+            assert_eq!(got.to_bits(), want, "lgamma({x:e}) mode {mode:#x}");
+        }
+    }
+
     /// Functions whose result depends on the rounding mode by definition, or
     /// must not: rint, nearbyint, lrint and llrint round in the current
     /// direction (nearbyint without raising INEXACT); sqrt and fma are

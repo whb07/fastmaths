@@ -50,7 +50,11 @@ pub(crate) fn mla<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
 /// else Dekker's product (for |a|, |b| < 2^995 and a * b far from underflow).
 #[inline(always)]
 pub(crate) fn mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
+    if HW {
+        return super::arch::mul_sub_hw(a, b, p);
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(a, b, -p) };
@@ -64,7 +68,11 @@ pub(crate) fn mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
 /// is exact (a division or square-root residual): one FMA when `HW`.
 #[inline(always)]
 pub(crate) fn residual<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
+    if HW {
+        return super::arch::sub_mul_hw(a, b, c);
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(-a, b, c) };
