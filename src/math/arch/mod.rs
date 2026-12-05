@@ -5,6 +5,11 @@ mod aarch64;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86;
 
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+pub(crate) use x86::inexact_is_masked_and_set;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     not(target_feature = "sse4.1")

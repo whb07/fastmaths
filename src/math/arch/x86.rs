@@ -123,22 +123,35 @@ fn detect_sse41() -> bool {
     leaf1.ecx & (1 << 19) != 0
 }
 
-/// The rounding direction in MXCSR (bits 13-14), which governs SSE
-/// arithmetic.
 #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-pub(crate) fn rounding_mode() -> super::Rounding {
-    let mut csr: u32 = 0;
+fn mxcsr() -> u32 {
+    let mut csr = core::mem::MaybeUninit::<u32>::uninit();
     // SAFETY: STMXCSR only stores MXCSR to the given address (SSE is
     // available per the cfg).
     unsafe {
         core::arch::asm!(
             "stmxcsr [{p}]",
-            p = in(reg) &mut csr as *mut u32,
+            p = in(reg) csr.as_mut_ptr(),
             options(nostack, preserves_flags)
         );
+        csr.assume_init()
     }
-    match (csr >> 13) & 3 {
+}
+
+#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn inexact_is_masked_and_set() -> bool {
+    const MASK_AND_STATUS: u32 = (1 << 12) | (1 << 5);
+    mxcsr() & MASK_AND_STATUS == MASK_AND_STATUS
+}
+
+/// The rounding direction in MXCSR (bits 13-14), which governs SSE
+/// arithmetic.
+#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn rounding_mode() -> super::Rounding {
+    match (mxcsr() >> 13) & 3 {
         0 => super::Rounding::Nearest,
         1 => super::Rounding::Down,
         2 => super::Rounding::Up,

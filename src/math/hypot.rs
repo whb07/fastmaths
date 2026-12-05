@@ -85,8 +85,8 @@ fn ordered_squares(p: f64, q: f64) -> (f64, f64) {
 ///
 /// h / (2 sh) approximates 1 / (2 h) and starts its division alongside the
 /// square root. Compute this as (h / 4) * (2 / sh) so the reciprocal stays
-/// normal even when sh reaches 2^1023. A zero residual skips the division,
-/// which can raise INEXACT on an exact norm.
+/// normal even when sh reaches 2^1023. Callers check for exact norms
+/// before entering the kernel when INEXACT needs to be preserved.
 ///
 /// Bias the reciprocal by 1 + 2^-48. This covers the rounding of h and the
 /// reciprocal, so the correction exceeds n / (2h) in magnitude. Where h
@@ -100,9 +100,6 @@ fn ordered_squares(p: f64, q: f64) -> (f64, f64) {
 #[inline(always)]
 fn kernel<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> f64 {
     let (h, n, sh) = kernel_parts::<HW, ORDERED>(x, y);
-    if n == 0.0 {
-        return exact(h);
-    }
     let reciprocal = (4.0 * HALF_UP) / sh;
     mla::<HW>(n, (0.25 * h) * reciprocal, h)
 }
@@ -115,27 +112,46 @@ fn exact(h: f64) -> f64 {
     h
 }
 
-/// Exact norm of two ordered normal magnitudes, if representable. Used
-/// only after scaling extreme inputs, where the integer work is cold.
-#[cold]
-#[inline(never)]
-fn exact_scaled_norm(ax: f64, ay: f64) -> Option<f64> {
-    const FRACTION: u64 = (1 << 52) - 1;
-    let x = ax.to_bits();
-    let y = ay.to_bits();
+/// Express two ordered normal magnitudes as integer legs of a possible
+/// Pythagorean triple, in units of the larger input's ulp.
+#[inline(always)]
+fn exact_norm_legs(x: u64, y: u64) -> Option<(u64, u64, u32)> {
+    const IMPLICIT: u64 = 1 << 52;
+    const FRACTION: u64 = IMPLICIT - 1;
     let xe = (x >> 52) as u32;
-    let d = xe - (y >> 52) as u32;
-    let m = (x & FRACTION) | (1 << 52);
-    let n = (y & FRACTION) | (1 << 52);
+    let shift = xe - (y >> 52) as u32;
     // In units of ulp(ax), both ax and a representable norm are integers.
-    // Their squared difference is an integer only if ay is an integer too.
-    if d > n.trailing_zeros() {
+    // Their squared difference is an integer only if ay aligns, too.
+    let x_zeros = (x | IMPLICIT).trailing_zeros();
+    let y_zeros = (y | IMPLICIT).trailing_zeros().wrapping_sub(shift);
+    // A wrapped y_zeros means ay does not align. For aligned legs, their
+    // counts must differ by at least two. After removing the common
+    // power of two, an even leg must be divisible by 4 since the only
+    // square residues mod 8 are 0, 1, and 4.
+    if y_zeros > 52 || x_zeros.abs_diff(y_zeros) < 2 {
         return None;
     }
-    let n = n >> d;
-    // Divide both by their common power of two. The even leg must be
-    // divisible by 4 since the only square residues mod 8 are 0, 1 and 4.
-    if m.trailing_zeros().abs_diff(n.trailing_zeros()) < 2 {
+    let m = (x & FRACTION) | IMPLICIT;
+    let n = ((y & FRACTION) | IMPLICIT) >> shift;
+    Some((m, n, xe))
+}
+
+#[inline(always)]
+fn exact_norm(ax: f64, ay: f64) -> Option<f64> {
+    let (m, n, xe) = exact_norm_legs(ax.to_bits(), ay.to_bits())?;
+    exact_norm_on_grid::<false>(m, n, xe)
+}
+
+#[cold]
+#[inline(never)]
+fn exact_norm_on_grid<const UNSCALED: bool>(m: u64, n: u64, xe: u32) -> Option<f64> {
+    // In the unscaled kernel, intermediate rounding can only add INEXACT
+    // on an exact norm. If it is already set and masked, use that kernel.
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
+    if UNSCALED && super::arch::inexact_is_masked_and_set() {
         return None;
     }
     let m = u128::from(m);
@@ -176,7 +192,7 @@ fn exact_scaled_norm(ax: f64, ay: f64) -> Option<f64> {
 #[cold]
 fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     const C: f64 = f64::from_bits(0x2590_0000_0000_0000); // 2^-422
-    if let Some(norm) = exact_scaled_norm(ax, ay) {
+    if let Some(norm) = exact_norm(ax, ay) {
         return norm * SCALE;
     }
     let (h, n, _) = kernel_parts::<HW, true>(ax, ay);
@@ -266,33 +282,37 @@ unsafe fn hypot_fma(x: f64, y: f64) -> f64 {
 
 #[inline(always)]
 fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
-    let (ax, ay) = (x.abs(), y.abs());
-    let (ax, ay) = if HW {
-        if ax.is_infinite() || ay.is_infinite() || ax.is_nan() || ay.is_nan() {
-            return hypot_nonfinite(x, y);
+    let ix = x.abs().to_bits();
+    let iy = y.abs().to_bits();
+    const SPAN: u64 = LARGE_VAL.to_bits() - TINY_VAL.to_bits();
+    // Unsigned offsets above SPAN include values below TINY_VAL.
+    let x_offset = ix.wrapping_sub(TINY_VAL.to_bits());
+    let y_offset = iy.wrapping_sub(TINY_VAL.to_bits());
+    // Subtracting 27 exponent steps is exact in these normal binades.
+    // The magnitude encodings therefore also test ay > ax * 2^-27.
+    if UNORDERED_KERNEL && x_offset.max(y_offset) <= SPAN && ix.abs_diff(iy) < (27u64 << 52) {
+        // WebAssembly has no floating-point exception flags.
+        if !cfg!(target_family = "wasm") {
+            let exact = exact_norm_legs(ix.max(iy), ix.min(iy))
+                .and_then(|(m, n, xe)| exact_norm_on_grid::<true>(m, n, xe));
+            if let Some(norm) = exact {
+                return norm;
+            }
         }
-        if ax < ay { (ay, ax) } else { (ax, ay) }
-    } else {
-        // Ordering the absolute encodings avoids an FP conditional swap.
-        // NaNs and infinities sort above all finite magnitudes.
-        let ix = ax.to_bits();
-        let iy = ay.to_bits();
-        const SPAN: u64 = LARGE_VAL.to_bits() - TINY_VAL.to_bits();
-        // Unsigned offsets above SPAN include values below TINY_VAL.
-        let x_offset = ix.wrapping_sub(TINY_VAL.to_bits());
-        let y_offset = iy.wrapping_sub(TINY_VAL.to_bits());
-        // Subtracting 27 exponent steps is exact in these normal binades.
-        // The magnitude encodings therefore also test ay > ax * 2^-27.
-        if UNORDERED_KERNEL && x_offset.max(y_offset) <= SPAN && ix.abs_diff(iy) < (27u64 << 52) {
-            return kernel::<HW, false>(x, y);
-        }
-        let hi = ix.max(iy);
-        let lo = ix.min(iy);
-        if hi >= f64::INFINITY.to_bits() {
-            return hypot_nonfinite(x, y);
-        }
-        (f64::from_bits(hi), f64::from_bits(lo))
-    };
+        return kernel::<HW, false>(x, y);
+    }
+    hypot_special::<HW>(x, y, ix, iy)
+}
+
+#[cfg_attr(not(target_family = "wasm"), cold, inline(never))]
+#[cfg_attr(target_family = "wasm", inline(always))]
+fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
+    // NaNs and infinities sort above all finite magnitudes.
+    let hi = ix.max(iy);
+    if hi >= f64::INFINITY.to_bits() {
+        return hypot_nonfinite(x, y);
+    }
+    let (ax, ay) = (f64::from_bits(hi), f64::from_bits(ix.min(iy)));
     if ay == 0.0 {
         return ax;
     }
@@ -306,7 +326,7 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
             return ax + f64::min(ay, ax * EPS60);
         }
         let (ax, ay) = (ax * SCALE, ay * SCALE);
-        if let Some(norm) = exact_scaled_norm(ax, ay) {
+        if let Some(norm) = exact_norm(ax, ay) {
             return norm / SCALE;
         }
         return kernel::<HW, true>(ax, ay) / SCALE;
@@ -330,7 +350,7 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         }
         return kernel_tiny::<HW>(axs, ays);
     }
-    if (HW || !UNORDERED_KERNEL) && ay > ax * R27 {
+    if !UNORDERED_KERNEL && ay > ax * R27 {
         return kernel::<HW, true>(ax, ay);
     }
     ax + f64::min(ay, ax * EPS60)
@@ -431,13 +451,19 @@ mod directed_tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn hypot_exact_scaled_results_raise_no_flags() {
+    fn hypot_exact_norms_raise_no_flags() {
         use crate::math::test_fenv::with_ieee_flags;
 
         for (m, k) in [(35553u64, 31509u64), (44812, 41361)] {
-            for scale in [f64::from_bits(1), 2f64.powi(-539), 2f64.powi(900)] {
+            for scale in [
+                f64::from_bits(1),
+                2f64.powi(-539),
+                2f64.powi(-60),
+                1.0,
+                2f64.powi(450),
+                2f64.powi(900),
+            ] {
                 let x = (m * m - k * k) as f64 * scale;
                 let y = (2 * m * k) as f64 * scale;
                 let norm = (m * m + k * k) as f64 * scale;
