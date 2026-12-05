@@ -235,31 +235,44 @@ pub(super) fn raise_underflow() {
     unsafe { core::ptr::write_volatile(&mut sink, underflow(false)) };
 }
 
-/// Round a tiny odd-function result that lies less than half an ULP
-/// farther from zero than its input.
+/// Round a tiny odd-function result that differs from its input by less
+/// than half the distance to the adjacent float in that direction.
 #[cold]
 #[inline(never)]
-pub(super) fn round_tiny_away(x: f64) -> f64 {
-    if x == 0.0 {
+pub(super) fn round_tiny_odd<const AWAY: bool>(x: f64) -> f64 {
+    use super::arch::{Rounding, rounding_mode};
+
+    let ax = x.to_bits() & !(1 << 63);
+    if ax == 0 {
         return x;
     }
-    if x.abs() < f64::MIN_POSITIVE {
-        // The correction is too small to remove tininess, even when the
-        // largest subnormal rounds to the least normal value.
+    // A subnormal input stays tiny at full precision. An inward correction
+    // at the least normal input is tiny before rounding. On x86 it stays
+    // tiny after full-precision rounding only in a mode that rounds inward.
+    if ax < f64::MIN_POSITIVE.to_bits()
+        || (!AWAY
+            && ax == f64::MIN_POSITIVE.to_bits()
+            && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+                || matches!(
+                    (x.is_sign_negative(), rounding_mode()),
+                    (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
+                )))
+    {
         raise_underflow();
     }
     const SCALE: f64 = f64::from_bits(0x43f0_0000_0000_0000); // 2^64
-    // The scaled addition raises INEXACT and rounds x (1 + 2^-64)
+    // The scaled addition raises INEXACT and rounds x (1 ± 2^-64)
     // like the true result. If scaling back is inexact, rounding twice
     // in the same directed mode preserves the result.
-    (x * SCALE + x) * (1.0 / SCALE)
+    let correction = if AWAY { x } else { -x };
+    (x * SCALE + correction) * (1.0 / SCALE)
 }
 
-/// Round a signed angle whose exact magnitude is between `hi.abs()`
+/// Round a signed constant whose exact magnitude is between `hi.abs()`
 /// and the next midpoint, such as pi and its quarter turns.
 #[cold]
 #[inline(never)]
-pub(super) fn round_angle(hi: f64) -> f64 {
+pub(super) fn round_constant_away(hi: f64) -> f64 {
     static TINY: f64 = f64::from_bits(0x3870_0000_0000_0000); // 2^-120
     // SAFETY: reading a valid static. The volatile load keeps the add
     // from folding so it uses the active rounding mode and raises INEXACT.

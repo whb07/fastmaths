@@ -5394,6 +5394,161 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn atan_asinh_and_cosh_round_tiny_inputs_and_raise_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+        let functions = [
+            (
+                "atan",
+                fastmaths::atan as fn(f64) -> f64,
+                Float::atan_round as fn(&mut Float, Round) -> _,
+            ),
+            ("asinh", fastmaths::asinh, Float::asinh_round),
+            ("cosh", fastmaths::cosh, Float::cosh_round),
+        ];
+        for magnitude in [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE.next_up(),
+            f64::from_bits(0x3c7f_ffff_ffff_ffff),
+        ] {
+            for x in [magnitude, -magnitude] {
+                for (mode, round) in [
+                    (FE_TONEAREST, Round::Nearest),
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    for (name, f, reference) in functions {
+                        let mut expected = Float::with_val(MPFR_PREC, x);
+                        reference(&mut expected, round);
+                        let expected = expected.to_f64_round(round);
+                        let expected_flags = if x == 0.0 {
+                            0
+                        } else if name != "cosh"
+                            && (magnitude < f64::MIN_POSITIVE
+                                || (magnitude == f64::MIN_POSITIVE
+                                    && (expected.abs() < f64::MIN_POSITIVE
+                                        || cfg!(target_arch = "aarch64"))))
+                        {
+                            underflow | inexact
+                        } else {
+                            inexact
+                        };
+                        let (actual, flags) =
+                            with_rounding_mode(mode, || with_ieee_flags(|| f(black_box(x))));
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{name}({x:e}), mode {mode:#x}"
+                        );
+                        assert_eq!(flags, expected_flags, "{name}({x:e}), mode {mode:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn asinh_rounds_with_its_sign_in_every_mode() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        for x in [-0.125, -0.5, -0.99, -1.0, -100.0, -1e200] {
+            let reference = Float::with_val(MPFR_PREC, x).asinh();
+            for (mode, round) in [
+                (FE_TONEAREST, Round::Nearest),
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let actual = with_rounding_mode(mode, || fastmaths::asinh(black_box(x)));
+                assert_eq!(
+                    actual.to_bits(),
+                    reference.to_f64_round(round).to_bits(),
+                    "asinh({x:e}), mode {mode:#x}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn atan2_rounds_tiny_quotients_once() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        let large = 3.0 * 2f64.powi(70);
+        for (magnitude, x) in [
+            (5.551_115_123_125_783e-17, 5.551_115_123_125_782e43),
+            (1.0, large),
+            (3.0, large),
+            (f64::from_bits(1), 2.0),
+            (f64::from_bits(3), 2.0),
+            (f64::from_bits(0x001f_ffff_ffff_ffff), 2.0),
+            (f64::MIN_POSITIVE.next_down(), 1.0),
+            (f64::MIN_POSITIVE, 1.0),
+            (f64::MIN_POSITIVE.next_up(), 1.0),
+        ] {
+            for y in [magnitude, -magnitude] {
+                // Resolve the cubic correction even at half the least subnormal.
+                let reference = Float::with_val(2400, y).atan2(&Float::with_val(2400, x));
+                for (mode, round) in [
+                    (FE_TONEAREST, Round::Nearest),
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let expected = reference.to_f64_round(round);
+                    #[cfg(target_arch = "x86_64")]
+                    let tiny =
+                        Float::with_val_round(53, &reference, round).0.abs() < f64::MIN_POSITIVE;
+                    #[cfg(target_arch = "aarch64")]
+                    let tiny = reference.clone().abs() < f64::MIN_POSITIVE;
+                    let expected_flags = inexact | if tiny { underflow } else { 0 };
+                    let (actual, flags) = with_rounding_mode(mode, || {
+                        with_ieee_flags(|| fastmaths::atan2(black_box(y), black_box(x)))
+                    });
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "atan2({y:e}, {x:e}), mode {mode:#x}"
+                    );
+                    assert_eq!(flags, expected_flags, "atan2({y:e}, {x:e}), mode {mode:#x}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn tanh_rounds_signed_results_in_every_mode() {
         use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;

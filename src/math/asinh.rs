@@ -8,6 +8,7 @@
 //! enough to misround in the directed modes.)
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
+use super::utils::{round_tiny_odd, signed_sum};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
 /// Inverse hyperbolic sine.
@@ -54,9 +55,8 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
             ln_sum_with_sqrt_corr::<HW>(ah, ae, s, err)
         }
     } else {
-        // |x| < 2^-26: asinh(x) = x to within half an ULP.
-        return x;
+        // |x| < 2^-26: the correction is below the midpoint toward zero.
+        return round_tiny_odd::<false>(x);
     };
-    let y = h + l;
-    if ux >> 63 != 0 { -y } else { y }
+    signed_sum(h, l, ux & (1 << 63))
 }

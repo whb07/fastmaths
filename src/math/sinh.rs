@@ -5,7 +5,7 @@
 //! overflowing near the threshold.
 
 use super::exp::{exp_dd_scaled, exp_nontiny, exp_pair_dd};
-use super::utils::{round_tiny_away, rounds_to_nearest};
+use super::utils::{round_tiny_odd, rounds_to_nearest};
 use super::{fasttwosum, mla, mul_err, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -54,7 +54,7 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
     }
     let ax = f64::from_bits(ax_bits);
     if ax < TINY {
-        return round_tiny_away(x);
+        return round_tiny_odd::<true>(x);
     }
     if ax < 1.0 {
         // Odd Taylor series x + x^3 P(x^2), truncated after x^21/21! (next

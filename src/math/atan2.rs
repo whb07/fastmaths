@@ -4,66 +4,46 @@
 //! atan(|y|/|x|) using atan's double-double core. Matches glibc sign/edge
 //! behavior.
 
+use super::arch::{Rounding, rounding_mode};
 use super::atan::atan_frac_dd;
-use super::utils::{round_angle, signed_sum};
-use super::{PIO2_HI, atan, fasttwosum, fma_internal};
+use super::utils::{raise_underflow, round_constant_away, round_tiny_odd, signed_sum};
+use super::{PIO2_HI, fasttwosum};
 
 const PI: f64 = core::f64::consts::PI;
 const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 const PIO4: f64 = core::f64::consts::FRAC_PI_4;
-const TWO_POW_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
 /// Biased exponent of 2^-900.
 const TOP_M900: i32 = 0x07b;
-const TWO_POW_M500: f64 = f64::from_bits(0x20b0_0000_0000_0000);
-const TWO_POW_M600: f64 = f64::from_bits(0x1a70_0000_0000_0000);
 
-/// `n / d` as a double-double, guarded against spurious over/underflow for
-/// far-apart or tiny operands (the unusual path of `atan2`).
+/// Round atan(y / x) for x > 0 and |y / x| < 2^-64.
 #[inline(always)]
-fn div_hi_lo_careful(n: f64, d: f64) -> (f64, f64) {
-    let r0 = n / d;
-    if !r0.is_finite() {
-        return (r0, 0.0);
-    }
-    if r0.abs() < TWO_POW_M900 {
-        // The low part would underflow (spurious UNDERFLOW for a normal
-        // result). It cannot affect rounding here: atan(r) = r to far below
-        // half an ULP, and y / x is never exactly a rounding midpoint.
-        return (r0, 0.0);
-    }
-    if n.is_subnormal() || d.is_subnormal() {
-        return (r0, 0.0);
-    }
-    if n.abs() < TWO_POW_M900 {
-        // n - r0 * d is ~2^-53 * |n| and would underflow. Form it with n and
-        // r0 scaled up by 2^600 (exact exponent adjustments: both are normal,
-        // and r0 < 2^424 since |d| >= 2^-1022), then scale the quotient back;
-        // r_lo ~ 2^-53 * r0 >= 2^-953 stays normal.
-        let n_s = f64::from_bits(n.to_bits() + (600u64 << 52));
-        let r_s = f64::from_bits(r0.to_bits() + (600u64 << 52));
-        let err_s = fma_internal(-r_s, d, n_s);
-        return (r0, (err_s / d) * TWO_POW_M600);
-    }
-    let err = fma_internal(-r0, d, n);
-    (r0, err / d)
-}
+fn atan2_tiny_ratio(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
+    const FRACTION: u64 = (1 << 52) - 1;
+    let y_bits = y.to_bits();
+    let numerator = (y_bits & FRACTION) | (u64::from(ey != 0) << 52);
+    let denominator = (x.to_bits() & FRACTION) | (1 << 52);
+    let denominator_twos = denominator.trailing_zeros();
+    let odd_denominator = denominator >> denominator_twos;
+    let significand = numerator / odd_denominator;
 
-#[inline(always)]
-fn atan_with_correction_careful(r: f64, r_lo: f64) -> f64 {
-    let z = atan(r);
-    if !r.is_finite() {
-        return z;
+    // The relative correction is below 2^-128. A quotient of two 53-bit
+    // significands can differ from a rounding boundary by less than that
+    // only if it lands exactly on the boundary. Such quotients are dyadic.
+    if significand * odd_denominator == numerator {
+        let numerator_twos = significand.trailing_zeros();
+        let exponent = ey.max(1) - ex + numerator_twos as i32 - denominator_twos as i32;
+        if exponent >= -1074 {
+            return round_tiny_odd::<false>(y / x);
+        }
+        if exponent == -1075 && rounding_mode() == Rounding::Nearest {
+            // At a subnormal midpoint the correction breaks the tie toward
+            // zero. The odd significand is in units of half a subnormal.
+            raise_underflow();
+            let magnitude = (significand >> numerator_twos) >> 1;
+            return f64::from_bits((y_bits & (1 << 63)) | magnitude);
+        }
     }
-    if r_lo == 0.0 {
-        return z;
-    }
-    // For |r| < 2^-500, r * r would underflow (spurious UNDERFLOW) while
-    // 1 + r^2 rounds to 1 anyway. Select the operand, not the result: LLVM
-    // may evaluate both arms of a select, so `if tiny { 1.0 } else { 1.0 +
-    // r * r }` still computed r * r.
-    let rr = if r.abs() < TWO_POW_M500 { 0.0 } else { r };
-    let denom = 1.0 + rr * rr;
-    z + r_lo / denom
+    y / x
 }
 
 /// Arctangent of y/x using the signs of both to pick the quadrant, in [-pi, pi] (C99 Annex F special cases).
@@ -81,34 +61,34 @@ pub fn atan2(y: f64, x: f64) -> f64 {
             } else {
                 3.0 * PIO4
             };
-            return round_angle(angle.copysign(y));
+            return round_constant_away(angle.copysign(y));
         }
         return if x.is_sign_positive() {
             0.0_f64.copysign(y)
         } else {
-            round_angle(PI.copysign(y))
+            round_constant_away(PI.copysign(y))
         };
     }
 
     if y.is_infinite() {
-        return round_angle(PIO2_HI.copysign(y));
+        return round_constant_away(PIO2_HI.copysign(y));
     }
 
     if x == 0.0 {
         if y == 0.0 {
             if x.is_sign_negative() {
-                return round_angle(PI.copysign(y));
+                return round_constant_away(PI.copysign(y));
             }
             return y;
         }
-        return round_angle(PIO2_HI.copysign(y));
+        return round_constant_away(PIO2_HI.copysign(y));
     }
 
     if y == 0.0 {
         if x.is_sign_positive() {
             return y;
         }
-        return round_angle(PI.copysign(y));
+        return round_constant_away(PI.copysign(y));
     }
 
     // Common case: exponents within 64 of each other and |y| >= 2^-900. Then
@@ -170,16 +150,14 @@ fn atan2_unusual(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
     // ~6e-17 / ~1.2e-16 tails of pi/2 and pi) leave the magnitude above
     // the nearest double and below the next midpoint.
     if ey - ex > 64 {
-        return round_angle(PIO2_HI.copysign(y));
+        return round_constant_away(PIO2_HI.copysign(y));
     }
     if ex - ey > 64 && x.is_sign_negative() {
-        return round_angle(PI.copysign(y));
+        return round_constant_away(PI.copysign(y));
     }
 
     if ex - ey > 64 {
-        // x > 0 here, and |y/x| < 2^-62: atan2 = atan(y/x) ~ y/x.
-        let (r, r_lo) = div_hi_lo_careful(y, x);
-        return atan_with_correction_careful(r, r_lo);
+        return atan2_tiny_ratio(y, x, ey, ex);
     }
     // Exponents within 64 but |y| < 2^-900: atan2 is invariant under scaling
     // both operands, so scale by 2^600 (exactly, on the bits, so nothing can

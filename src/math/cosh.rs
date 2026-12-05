@@ -3,17 +3,15 @@
 //! |x| < 22: (e^x + e^-x) / 2 with e^x as a double-double; beyond that e^|x| / 2,
 //! shared with sinh near the overflow threshold. Even: cosh(-x) = cosh(x).
 
-use super::arch::{Rounding, rounding_mode};
 use super::exp::{exp_dd, exp_nontiny, exp_pair_dd};
 use super::sinh::{SINH_OVERFLOW, finish_hyperbolic, half_exp_in_range};
-use super::utils::rounds_to_nearest;
+use super::utils::{round_constant_away, rounds_to_nearest};
 use super::{fasttwosum, residual};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
 const SMALL: f64 = 22.0;
 const TINY_BITS: u64 = TINY.to_bits();
-const TINY_SQ_SAFE_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
 const HALF_BITS: u64 = 0.5f64.to_bits();
 const SMALL_BITS: u64 = SMALL.to_bits();
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
@@ -38,13 +36,13 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
         return if ux > EXP_MASK { x + x } else { f64::INFINITY };
     }
     if ux < TINY_BITS {
-        // x*x/2 < 2^-111 below 2^-55. Select the rounded result directly
-        // so x * x cannot raise a spurious UNDERFLOW.
-        if ux < TINY_SQ_SAFE_BITS {
-            let up = ux != 0 && rounding_mode() == Rounding::Up;
-            return f64::from_bits(1.0f64.to_bits() + u64::from(up));
-        }
-        return 1.0 + x * x * 0.5;
+        // The result is less than half an ULP above 1. Round a normal
+        // perturbation to raise INEXACT without squaring a tiny input.
+        return if ux == 0 {
+            1.0
+        } else {
+            round_constant_away(1.0)
+        };
     }
     let ax = f64::from_bits(ux);
     if ux < SMALL_BITS {

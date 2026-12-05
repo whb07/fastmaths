@@ -1,6 +1,6 @@
 //! tanh(x) from its odd Taylor series or a compensated exponential quotient.
 //!
-//! - |x| < 2^-55: x (1 - 2^-60), rounded like x - x^3/3 in every mode.
+//! - |x| < 2^-55: x (1 - 2^-64), rounded like x - x^3/3 in every mode.
 //! - |x| < 2^-13: x - x^3/3 + 2x^5/15.
 //! - |x| < 1/4: x + x^3 y(x^2), with y's leading coefficient and the product
 //!   x^3 y in double-double, so the result is rounded essentially once
@@ -13,7 +13,7 @@ use super::arch::{Rounding, rounding_mode};
 use super::exp_precision::exp_series;
 use super::expm1::exp_add_dd;
 use super::fixed::Fixed;
-use super::utils::{mul_err_approx, raise_underflow, signed_sum, square_err_approx};
+use super::utils::{mul_err_approx, round_tiny_odd, signed_sum, square_err_approx};
 use super::{copysign, fasttwosum, mla, residual};
 
 const TINY_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
@@ -22,8 +22,6 @@ const SMALL_BITS: u64 = 0x3f20_0000_0000_0000; // 2^-13
 const SATURATION_BITS: u64 = 0x4033_0fc1_931f_09ca;
 const SIGN_MASK: u64 = 1 << 63;
 const INF_BITS: u64 = 0x7ff0_0000_0000_0000;
-const TWO60: f64 = f64::from_bits(0x43b0_0000_0000_0000);
-const TWO_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
 
 // Taylor coefficients a_n of x^(2n-1), tanh(x) = x + x^3 (a_2 + a_3 z + ...)
 // with z = x^2. The first two coefficients are double-double. Through a_13
@@ -62,30 +60,7 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
     if ax_bits.wrapping_sub(SMALL_BITS) >= SATURATION_BITS - SMALL_BITS {
         if ax_bits < SMALL_BITS {
             if ax_bits < TINY_BITS {
-                if ax_bits == 0 {
-                    return x;
-                }
-                // In the scaled calculation the final result can be
-                // exact, so explicitly raise the flags for tiny results.
-                if ax_bits < f64::MIN_POSITIVE.to_bits()
-                    || (ax_bits == f64::MIN_POSITIVE.to_bits()
-                        && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-                            || matches!(
-                                (x.is_sign_negative(), rounding_mode()),
-                                (_, Rounding::TowardZero)
-                                    | (false, Rounding::Down)
-                                    | (true, Rounding::Up)
-                            )))
-                {
-                    raise_underflow();
-                }
-                // tanh(x) = x - x^3/3 lies strictly between x and its
-                // neighbour towards zero, and so does x (1 - 2^-60): rounded
-                // once (the scalings are exact for a normal result) it is
-                // correct in every rounding mode, where x (1 + x) could
-                // round up two steps; scaling up first keeps the product
-                // from underflowing.
-                return (x * TWO60 - x) * TWO_M60;
+                return round_tiny_odd::<false>(x);
             }
             // At |x| <= 2^-13 the omitted O(x^7) term is below 2^-82 |x|, and
             // the correction is so small relative to x that a separate

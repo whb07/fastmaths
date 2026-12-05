@@ -7,7 +7,7 @@
 
 use super::arc_precision::finish;
 use super::asin::{asin_half_angle_dd, asin_small_dd};
-use super::utils::{round_angle, rounds_to_nearest};
+use super::utils::{round_constant_away, rounds_to_nearest};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla};
 
 const PI_HI: f64 = core::f64::consts::PI;
@@ -33,14 +33,18 @@ fn acos_impl<const HW: bool>(x: f64) -> f64 {
 
     if ix >= 0x3ff0_0000 {
         if ax == 1.0 {
-            return if x < 0.0 { round_angle(PI_HI) } else { 0.0 };
+            return if x < 0.0 {
+                round_constant_away(PI_HI)
+            } else {
+                0.0
+            };
         }
         // NaN (returned quieted, payload kept) or |x| > 1 (INVALID).
         return super::domain_nan(x);
     }
     if ix <= 0x3c60_0000 {
         // |x| <= 2^-57: acos(x) = pi/2 - x rounds to pi/2.
-        return round_angle(PIO2_HI);
+        return round_constant_away(PIO2_HI);
     }
 
     if rounds_to_nearest() {

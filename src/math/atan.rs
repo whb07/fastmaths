@@ -12,7 +12,7 @@
 //! - |x| > 128: atan(|x|) = pi/2 - atan(1/|x|) with c = 0.
 
 use super::invtrig_data::{ACOT_I64, ATAN_GRID, ATAN_I64};
-use super::utils::{round_angle, signed_sum};
+use super::utils::{round_constant_away, round_tiny_odd, signed_sum};
 use super::{PIO2_HI, fasttwosum, mla, mul_err, residual, two_sum};
 
 const C3: f64 = 1.0 / 3.0;
@@ -118,11 +118,11 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
         if ax.is_nan() {
             return x + x;
         }
-        return round_angle(PIO2_HI.copysign(x));
+        return round_constant_away(PIO2_HI.copysign(x));
     }
     if ix < 0x3e40_0000 {
-        // |x| < 2^-27: atan(x) = x - x^3/3 rounds to x.
-        return x;
+        // |x| < 2^-27: the correction is below the midpoint toward zero.
+        return round_tiny_odd::<false>(x);
     }
 
     let (h, l) = if ax <= 1.0 {
