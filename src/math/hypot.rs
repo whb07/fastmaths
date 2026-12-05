@@ -245,6 +245,12 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         // any range).
         let (axs, ays) = (ax / SCALE, ay / SCALE);
         if ays <= axs * R27 {
+            if ax < f64::MIN_POSITIVE {
+                // The exact norm is less than 1/8 subnormal ULP above
+                // ax. It is tiny even at the top of the subnormal
+                // range. The scaling can be exact, so raise the flags.
+                super::utils::raise_underflow();
+            }
             return (axs + f64::min(ays, axs * EPS60)) * SCALE;
         }
         return kernel_tiny::<HW>(axs, ays);
@@ -394,6 +400,33 @@ mod directed_tests {
                     want,
                     "hypot({x:e}, {y:e}) mode {mode:#x}"
                 );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hypot_far_apart_tiny_inputs_raise_expected_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        const INEXACT: u32 = 32;
+        const UNDERFLOW: u32 = 16;
+        let y = f64::from_bits(1);
+        for (x, want_flags) in [
+            (f64::from_bits(1 << 40), UNDERFLOW | INEXACT),
+            (f64::MIN_POSITIVE.next_down(), UNDERFLOW | INEXACT),
+            (f64::MIN_POSITIVE, INEXACT),
+        ] {
+            for (mode, want) in MODES.into_iter().zip([x, x, x.next_up(), x]) {
+                unsafe { fesetround(mode) };
+                let (got, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(y)));
+                unsafe { fesetround(MODES[0]) };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "hypot({x:e}, {y:e}) in mode {mode:#x}"
+                );
+                assert_eq!(flags, want_flags, "hypot({x:e}, {y:e}) in mode {mode:#x}");
             }
         }
     }
