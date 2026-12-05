@@ -71,7 +71,9 @@ fn main() {
     let max_ratio: Option<f64> = std::env::var("FASTMATHS_MAX_RATIO")
         .ok()
         .and_then(|v| v.parse().ok());
-    let lib = unsafe { libloading::Library::new("libm.so.6") }.expect("load glibc libm.so.6");
+    let libm = std::env::var_os("FASTMATHS_GLIBC_LIBM").unwrap_or_else(|| "libm.so.6".into());
+    let lib = unsafe { libloading::Library::new(&libm) }
+        .unwrap_or_else(|err| panic!("cannot load glibc libm {libm:?}: {err}"));
     let c1 = |name: &str| -> C1 { unsafe { *lib.get::<C1>(name.as_bytes()).expect(name) } };
     let c2 = |name: &str| -> C2 { unsafe { *lib.get::<C2>(name.as_bytes()).expect(name) } };
 
