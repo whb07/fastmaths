@@ -86,12 +86,12 @@ The same comparison at `fc253c5` measured the following `log1p` timings.
 
 At `33588d6`, `atanh` latency was 15.81 ns native, 16.35 ns generic, and 21.46 ns with software FMA. The `75dcfa8` latencies were 15.95, 16.47, and 21.45 ns, respectively. Glibc measured 23.44, 23.06, and 23.19 ns in the same runs. Throughput time stayed within 1% of the baseline in all three builds.
 
-The `8d21366` comparison against `75dcfa8` measured these minima in ns/call. The glibc timing from the same run is in parentheses.
+The final `pow` comparison at `2a32e32` and the `tgamma` comparison at `8d21366` used `75dcfa8` as the baseline. These are minima in ns/call, with the corresponding glibc timing in parentheses.
 
 | Function and metric | Native FMA | Generic | `soft-fma` |
 |---|---:|---:|---:|
-| `pow` throughput | 10.71 → 9.38 (10.87) | 13.87 → 10.68 (10.81) | 14.19 → 12.13 (10.54) |
-| `pow` latency | 21.63 → 20.82 (21.34) | 24.59 → 22.09 (21.27) | 24.75 → 25.06 (20.78) |
+| `pow` throughput | 10.36 → 9.01 (10.41) | 13.33 → 10.18 (10.46) | 14.12 → 11.69 (10.48) |
+| `pow` latency | 20.90 → 19.94 (20.65) | 23.59 → 21.69 (20.66) | 24.70 → 24.26 (20.60) |
 | `tgamma` throughput | 26.40 → 27.08 (69.10) | 35.15 → 34.25 (67.89) | 43.97 → 44.68 (66.54) |
 | `tgamma` latency | 38.85 → 38.99 (75.67) | 42.69 → 41.49 (74.32) | 52.37 → 52.33 (72.51) |
 
@@ -106,7 +106,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - `log1p` passed its focused 50-run loops in both configurations. A separate MPFR survey matched all directed results bit for bit on 520,270 inputs per build, with up to 1,200 bits of reference precision for tiny inputs.
 - `atanh` passed focused 50-run loops in both configurations. Its MPFR survey matched all directed results bit for bit on 442,472 inputs per build, with additional samples around the algorithm transitions, zero, and the poles.
 - `pow` and `tgamma` passed focused 50-run loops in both configurations. `pow` matched all directed MPFR results bit for bit on 643,445 input pairs per build, including arguments near 1, signed integer powers, and the overflow and subnormal boundaries. The `tgamma` reflection survey sampled 153,384 inputs per build around negative poles and the underflow region. Its largest remaining error was 1.01208 ULP.
-- The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes.
+- The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
 - Debug tests, both wasm profiles under wasmtime, and the MPFR-backed opt-in glibc checks passed on the final tree. Formatting, docs with warnings denied, and the generic, x86-64-v3, wasm, and aarch64 Clippy checks passed.
