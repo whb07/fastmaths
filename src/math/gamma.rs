@@ -6142,7 +6142,10 @@ fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
         return x + x;
     }
     if x == 0.5 {
-        return SQRT_PI_HI + SQRT_PI_LO; // rounded in the current mode
+        static RESIDUAL: f64 = SQRT_PI_LO;
+        // SAFETY: a read of a valid static. Keep the addition at runtime so
+        // that it rounds in the current mode and raises INEXACT.
+        return SQRT_PI_HI + unsafe { core::ptr::read_volatile(&RESIDUAL) };
     }
     if x == 0.0 {
         return if x.is_sign_negative() {

@@ -7440,6 +7440,28 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn tgamma_half_rounds_sqrt_pi_in_the_current_mode() {
+        let modes = [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+        let lower = 0x3ffc_5bf8_91b4_ef6a;
+        let upper = 0x3ffc_5bf8_91b4_ef6b;
+        for (mode, want) in modes.into_iter().zip([upper, lower, upper, lower]) {
+            let run = || fastmaths::tgamma(core::hint::black_box(0.5));
+            #[cfg(target_arch = "x86_64")]
+            let (got, flags) =
+                with_rounding_mode(mode, || crate::math::test_fenv::with_ieee_flags(run));
+            #[cfg(target_arch = "aarch64")]
+            let got = with_rounding_mode(mode, run);
+            assert_eq!(got.to_bits(), want, "rounding mode {mode:#x}");
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(flags, 32, "rounding mode {mode:#x}");
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn tgamma_reflection_rounds_at_underflow() {
         use core::hint::black_box;
 
