@@ -1,6 +1,6 @@
 # fastmaths handoff
 
-`AGENTS.md` sets the targets for this self-contained `no_std` library. Preserve glibc edge behavior, aim for less than 1 ULP against the true MPFR value, and measure performance through the shared benchmark harness. Exact results should raise no spurious exceptions. The libc wrappers handle any required flags the crate omits.
+`AGENTS.md` sets the targets for this self-contained `no_std` library. Preserve glibc edge behavior, aim for less than 1 ULP against the true MPFR value, and measure performance through the shared benchmark harness. Check the IEEE exception flags alongside returned values. Preserve the tested `fmax(+0, -0)` and signed-zero `remainder` behavior.
 
 The numerical review starts at `75dcfa8`.
 
@@ -36,6 +36,10 @@ The numerical review starts at `75dcfa8`.
 - `e95f08f` checks the approximation's error interval for directed `asin` and `acos`. When the interval crosses a rounding boundary, a fixed-point evaluation of the half-angle formula and arcsine series resolves the result. The round-to-nearest path retains the double-double approximation.
 - `2ee1209` reduces software-FMA `log1p` directly on the input grid when the rounded sum `1 + x` is in [1/2, 2) and |x| is at least 2^-4. It avoids the division used to recover the low part of the sum. The extra read-only table occupies 14 KiB in builds that include the software path.
 - `cedcf45` shares the exponential table with `erfc`, replacing two table products with one compensated lookup. `3256570` centers the fast asymptotic polynomial in each interval of 1/x². Only its first three coefficients need double-double evaluation. The interval selection compares x to the reciprocals of the original boundaries and is independent of the rounded reciprocal.
+- `cc6a598` fuses the linear term of the shared inverse-trig polynomial and recovers its rounding error with a second FMA. `bdb865a` applies the sign of the small-argument `acos` correction before evaluating the compensated product.
+- `1a9f727` starts the portable square root from a compile-time table of secants and updates the integer residual without repeated wide squares. `83f0e59` uses the stable WebAssembly SIMD square-root intrinsic when `simd128` is enabled and exercises it in CI. [Rust core SIMD square root](https://doc.rust-lang.org/core/arch/wasm32/fn.f64x2_sqrt.html)
+- `d071f7d` raises division by zero at the logarithm, power, and gamma poles and raises invalid for the negative-integer and negative-infinity `tgamma` domain errors.
+- `dbca186` rounds the last two finite `lgamma` results at run time. The two subtractions had been constant-folded, which returned the wrong value under downward and toward-zero rounding and omitted `INEXACT` in every mode.
 
 ## Benchmark
 
@@ -148,6 +152,24 @@ The shared exponential table and centered polynomial improved `erfc` in the same
 
 In a separate comparison against `cedcf45`, centering the polynomial reduced software-FMA throughput time from 38.25 to 31.47 ns/call and latency from 49.85 to 41.72 ns/call. Glibc measured 13.24 and 24.66 ns/call.
 
+The follow-up inverse-trig comparison against `75dcfa8` measured these median times in ns/call, with glibc in parentheses.
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `asin` throughput | 6.47 → 5.32 (4.98) | 7.12 → 6.34 (5.09) | 12.74 → 9.17 (5.05) |
+| `asin` latency | 15.25 → 14.02 (11.93) | 15.95 → 14.75 (11.92) | 22.15 → 16.43 (11.86) |
+| `acos` throughput | 5.94 → 5.54 (5.35) | 8.09 → 6.13 (5.54) | 12.06 → 8.98 (5.39) |
+| `acos` latency | 15.00 → 14.69 (12.57) | 17.44 → 15.01 (12.75) | 21.16 → 16.66 (12.42) |
+
+WASI release measurements under Wasmtime 36.0.2 on CPU 2 used the same input arrays and indirect calls across four interleaved runs. The pairs give throughput and latency in ns/call.
+
+| Function | Portable at `bdb865a` | Portable at `1a9f727` | `simd128` at `83f0e59` |
+|---|---:|---:|---:|
+| `sqrt` | 49.87 / 52.16 | 19.10 / 27.46 | 4.53 / 10.28 |
+| `hypot` | 59.91 / 64.58 | 28.45 / 39.62 | 8.59 / 19.76 |
+| `asin` | 33.62 / 43.52 | 20.39 / 31.02 | 11.90 / 21.72 |
+| `acos` | 33.15 / 44.11 | 19.43 / 31.52 | 11.59 / 22.03 |
+
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the same statistic for both snapshots. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
@@ -163,6 +185,8 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - After centering the `erfc` polynomial, `erf` and `erfc` passed 50 focused runs with 100,000 cases per test in generic and `soft-fma` builds. A 256-bit MPFR survey matched all four modes bit for bit for 416,913 inputs per build in generic, native FMA, and `soft-fma`. It covered the exponential grid, the asymptotic polynomial intervals, and the onset of subnormal results. The separate flag survey passed on 400,000 finite inputs per build in all four modes.
 - The scaled `hypot` changes passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A separate sweep of 72,000 exact input pairs per build checked result bits and exception flags in all four rounding modes.
 - The `asin` and `acos` changes passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A survey of 338,652 inputs per function matched all directed modes bit for bit in native, generic, and `soft-fma` builds. The earlier `acos` kernel reached 1.0000134 ULP. Round-to-nearest errors in the final survey reached 0.5000234 ULP for `asin` and 0.4999970 ULP for `acos`.
+- The square-root suites passed on scalar and SIMD WASI, including bit comparisons against the scalar reference around the interpolation boundaries and across 200,000 generated bit patterns and squares. Fifty focused MPFR iterations passed in both x86-64 builds with the portable kernel selected for the test.
+- The logarithm, power, and gamma pole tests check result bits and flags in all four modes. An independent test against the system glibc checked the same cases in round-to-nearest. The `lgamma` overflow survey matched MPFR bit for bit and checked the flags on 16,385 inputs per build in all four modes, with native FMA, generic, and `soft-fma`. Both 50-run `lgamma` loops passed.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
@@ -180,10 +204,10 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
 - An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
-- `erfc` and software-FMA `hypot` still trail glibc in throughput. Wasm continues to use the portable square root because the `f64_sqrt` intrinsic requires nightly.
+- `erfc` and software-FMA `hypot` still trail glibc in throughput.
 - Some exact `hypot` cases in the unscaled kernel still raise `INEXACT` when intermediate squares round. A prototype that saved the status register before arithmetic and used the final correction to screen for exactness passed a sweep of 96,000 unscaled input pairs in four modes with the default exception masks. Native throughput time increased from 4.55 to 6.26 ns/call. Glibc measured 5.88 ns/call in that comparison.
 - An integer prefilter using the exponent, the trailing significand zeros, and divisibility by three passed the same `hypot` sweep in native and software-FMA builds. The added work increased native throughput time from 5.38 to 10.80 ns/call. Glibc measured 7.09 ns/call.
-- The crate permits missing exception flags where the libc wrappers supply them. Examples include `ln(0)`, `log1p(-1)`, `pow(0, negative)`, and `lgamma` at its poles. Keep the tested `fmax(+0, -0)` and signed-zero `remainder` behavior.
+- Reading MXCSR before the unscaled `hypot` kernel and checking exactness when the inexact flag was clear or the trap enabled passed 96,000 exact pairs in all modes with clear flags, a sticky inexact flag, and inexact traps enabled. Native throughput time increased from 4.53 to 7.46 ns/call. Glibc measured 5.91 ns/call.
 - Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
 
 For any further numeric change, run the generic, native, `soft-fma`, wasm, and opt-in glibc checks in `AGENTS.md`. Test all four rounding modes, verify near boundaries with MPFR, and run the 50-iteration MPFR loop in both generic and `soft-fma` builds.
