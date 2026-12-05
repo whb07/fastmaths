@@ -2053,7 +2053,7 @@ fn eval_poly<const HW: bool>(r: f64, r2: f64) -> f64 {
 fn log_special(ix: u64) -> (u64, Option<f64>) {
     let top = (ix >> 48) as u16;
     if (ix << 1) == 0 {
-        return (ix, Some(f64::NEG_INFINITY));
+        return (ix, Some(super::utils::div_by_zero(-1.0)));
     }
     if ix == 0x7ff0_0000_0000_0000 {
         return (ix, Some(f64::INFINITY));

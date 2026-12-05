@@ -824,19 +824,12 @@ fn pow_special(x: f64, y: f64) -> f64 {
         };
     }
     if x == 0.0 {
-        let (y_is_int, y_is_odd) = classify_integer(y);
+        let (_, y_is_odd) = classify_integer(y);
+        let negative = x.is_sign_negative() && y_is_odd;
         if y.is_sign_positive() {
-            return if y_is_int && x.is_sign_negative() && y_is_odd {
-                -0.0
-            } else {
-                0.0
-            };
+            return if negative { -0.0 } else { 0.0 };
         }
-        return if y_is_int && x.is_sign_negative() && y_is_odd {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        return super::utils::div_by_zero(if negative { -1.0 } else { 1.0 });
     }
     if x.is_infinite() {
         let (_, y_is_odd) = classify_integer(y);

@@ -107,7 +107,7 @@ fn log1p_special<const HW: bool>(x: f64) -> f64 {
         return finish_log1p(x, lh, ll + inv);
     }
     if x == -1.0 {
-        return f64::NEG_INFINITY;
+        return super::utils::div_by_zero(-1.0);
     }
     // A NaN (returned quieted), or x < -1 (NaN, INVALID).
     if x.is_nan() {

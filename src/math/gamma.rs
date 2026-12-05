@@ -8,7 +8,7 @@
 //! is needed.
 
 use super::arch::{Rounding, rounding_mode};
-use super::utils::{raise_underflow, rounds_to_nearest, signed_sum};
+use super::utils::{div_by_zero, raise_underflow, rounds_to_nearest, signed_sum};
 use super::{asdouble, exp, expm1, fasttwosum, fma_t, mla, mul_err, residual, roundeven_finite};
 use super::{copysign, floor, rint};
 
@@ -5923,7 +5923,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
             return x + x;
         }
         if (t >> 63) != 0 {
-            return f64::INFINITY;
+            return div_by_zero(1.0);
         }
         return super::overflow(false);
     }
@@ -5932,7 +5932,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
     let fx = if negative { floor(x) } else { 0.0 };
     if x == fx {
         *signgamp = if negative { -1 } else { 1 };
-        return f64::INFINITY;
+        return div_by_zero(1.0);
     }
     if x == 1.0 || x == 2.0 {
         *signgamp = 1;
@@ -6181,21 +6181,17 @@ fn tgamma_impl<const HW: bool>(x: f64) -> f64 {
         return SQRT_PI_HI + unsafe { core::ptr::read_volatile(&RESIDUAL) };
     }
     if x == 0.0 {
-        return if x.is_sign_negative() {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        return div_by_zero(copysign(1.0, x));
     }
     if x.is_infinite() {
         return if x.is_sign_positive() {
             f64::INFINITY
         } else {
-            f64::NAN
+            super::domain_nan(x)
         };
     }
     if x <= 0.0 && x == floor(x) {
-        return f64::NAN;
+        return super::domain_nan(x);
     }
     if x <= -184.0 {
         // Non-integer x <= -184: |Gamma(x)| < 1.6e-325 even next to a pole

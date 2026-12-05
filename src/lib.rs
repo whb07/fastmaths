@@ -5521,6 +5521,86 @@ mod tests {
         assert!(fastmaths::tgamma(-2.0).is_nan());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn logarithm_power_and_gamma_poles_raise_expected_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        type Unary = fn(f64) -> f64;
+        type PoleCase = (f64, f64, u32);
+        let inf = f64::INFINITY;
+        let invalid = 1;
+        let divzero = 4;
+        let cases: [(&str, Unary, &[PoleCase]); 6] = [
+            (
+                "ln",
+                fastmaths::ln,
+                &[(0.0, -inf, divzero), (-0.0, -inf, divzero)],
+            ),
+            (
+                "log2",
+                fastmaths::log2,
+                &[(0.0, -inf, divzero), (-0.0, -inf, divzero)],
+            ),
+            (
+                "log10",
+                fastmaths::log10,
+                &[(0.0, -inf, divzero), (-0.0, -inf, divzero)],
+            ),
+            (
+                "log1p",
+                fastmaths::log1p,
+                &[(-1.0, -inf, divzero), (-0.0, -0.0, 0)],
+            ),
+            (
+                "lgamma",
+                fastmaths::lgamma,
+                &[
+                    (-f64::MAX, inf, divzero),
+                    (-2.0, inf, divzero),
+                    (0.0, inf, divzero),
+                    (-0.0, inf, divzero),
+                    (-inf, inf, 0),
+                ],
+            ),
+            (
+                "tgamma",
+                fastmaths::tgamma,
+                &[
+                    (0.0, inf, divzero),
+                    (-0.0, -inf, divzero),
+                    (-2.0, f64::NAN, invalid),
+                    (-inf, f64::NAN, invalid),
+                ],
+            ),
+        ];
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for (name, f, inputs) in cases {
+                for &(x, expected, expected_flags) in inputs {
+                    let (got, flags) =
+                        with_rounding_mode(mode, || with_ieee_flags(|| f(black_box(x))));
+                    assert_bits_eq(got, expected, &format!("{name}({x}) in mode {mode:#x}"));
+                    assert_eq!(flags, expected_flags, "{name}({x}) in mode {mode:#x}");
+                }
+            }
+            for (x, y, expected, expected_flags) in [
+                (-0.0, -3.0, -inf, divzero),
+                (-0.0, -4.0, inf, divzero),
+                (0.0, -3.0, inf, divzero),
+                (-0.0, -0.5, inf, divzero),
+                (-0.0, -inf, inf, 0),
+                (-0.0, 3.0, -0.0, 0),
+            ] {
+                let (got, flags) = with_rounding_mode(mode, || {
+                    with_ieee_flags(|| fastmaths::pow(black_box(x), black_box(y)))
+                });
+                assert_bits_eq(got, expected, &format!("pow({x}, {y}) in mode {mode:#x}"));
+                assert_eq!(flags, expected_flags, "pow({x}, {y}) in mode {mode:#x}");
+            }
+        }
+    }
+
     #[cfg(feature = "mpfr")]
     #[test]
     fn lgamma_tgamma_matches_reference_ulps() {
