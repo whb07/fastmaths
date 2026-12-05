@@ -17,7 +17,7 @@ const EPS60: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
 const UNORDERED_KERNEL: bool = !cfg!(all(target_arch = "wasm32", not(target_feature = "simd128")));
 
 /// sqrt(x^2 + y^2) as h + n / (2h) with h = sqrt(sh) rounded and n the
-/// residual x^2 + y^2 - h^2, returned as (h, n). The squares must be far
+/// residual x^2 + y^2 - h^2, returned as (h, n, sh). The squares must be far
 /// from overflow and underflow. `ORDERED` means |x| >= |y|.
 ///
 /// x^2 + y^2 is formed exactly as sh + sl (FMA, or a masked split,
@@ -27,7 +27,7 @@ const UNORDERED_KERNEL: bool = !cfg!(all(target_arch = "wasm32", not(target_feat
 /// terms reached 0.56 ULP rounding to nearest and 1.05 in the directed
 /// modes.)
 #[inline(always)]
-fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f64) {
+fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f64, f64) {
     let p = x * x;
     let q = y * y;
     let sh = p + q;
@@ -43,7 +43,7 @@ fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f6
     let h = sqrt(sh);
     if HW {
         let sl = se + (mul_err::<HW>(x, x, p) + mul_err::<HW>(y, y, q));
-        return (h, residual::<HW>(h, h, sh) + sl);
+        return (h, residual::<HW>(h, h, sh) + sl, sh);
     }
     let sl = se + (square_err_approx::<false>(x, p) + square_err_approx::<false>(y, q));
     // sh - h^2 = ((sh - hh^2) - 2 hh hl) - hl^2: the first two steps are
@@ -52,7 +52,11 @@ fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f6
     // that LLVM does not pair it with hh^2 in a vector, which lengthened
     // the chain by a quarter.)
     let (hh, hl) = split_26(h);
-    (h, ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)))
+    (
+        h,
+        ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)),
+        sh,
+    )
 }
 
 // Return the larger square first. Both squares are normal in the unscaled
@@ -79,16 +83,14 @@ fn ordered_squares(p: f64, q: f64) -> (f64, f64) {
 
 /// sqrt(x^2 + y^2) = h + n / (2h), rounded once (one FMA when `HW`).
 ///
-/// n times 1 / (2h) rather than n / (2h): the division then runs alongside
-/// the residual instead of after it (hypot's latency 10% lower with FMA;
-/// without, the exact residual costs ~3% instead of ~25%). 0.5 / h is
-/// inexact for most h, so exact results (n == 0) branch around it: a select
-/// would raise INEXACT for them (the out-of-line `exact` keeps LLVM from
-/// turning the branch into one).
+/// h / (2 sh) approximates 1 / (2 h) and starts its division alongside the
+/// square root. Compute this as (h / 4) * (2 / sh) so the reciprocal stays
+/// normal even when sh reaches 2^1023. A zero residual skips the division,
+/// which can raise INEXACT on an exact norm.
 ///
-/// The reciprocal is taken of HALF_UP = 0.5 (1 + 2^-48), so that in every
-/// rounding mode the correction exceeds n / (2h) in magnitude by up to
-/// ~2^-47 of it. Where h is an ULP or two off an exactly representable
+/// Bias the reciprocal by 1 + 2^-48. This covers the rounding of h and the
+/// reciprocal, so the correction exceeds n / (2h) in magnitude. Where h
+/// is an ULP or two off an exactly representable
 /// result r (x^2 + y^2 = r^2 with x^2 or y^2 rounded: h is below r rounding
 /// down and above it rounding up), the corrected value then lands just
 /// past r on the far side from h, and the final rounding returns r. With a
@@ -97,11 +99,12 @@ fn ordered_squares(p: f64, q: f64) -> (f64, f64) {
 /// of the correction is far below the distance to a rounding boundary.
 #[inline(always)]
 fn kernel<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> f64 {
-    let (h, n) = kernel_parts::<HW, ORDERED>(x, y);
+    let (h, n, sh) = kernel_parts::<HW, ORDERED>(x, y);
     if n == 0.0 {
         return exact(h);
     }
-    mla::<HW>(n, HALF_UP / h, h)
+    let reciprocal = (4.0 * HALF_UP) / sh;
+    mla::<HW>(n, (0.25 * h) * reciprocal, h)
 }
 
 const HALF_UP: f64 = f64::from_bits(0x3fe0_0000_0000_0010); // 0.5 + 2^-49
@@ -176,7 +179,7 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     if let Some(norm) = exact_scaled_norm(ax, ay) {
         return norm * SCALE;
     }
-    let (h, n) = kernel_parts::<HW, true>(ax, ay);
+    let (h, n, _) = kernel_parts::<HW, true>(ax, ay);
     if n == 0.0 {
         return exact(h) * SCALE; // h * SCALE is the result, rounded once
     }
@@ -450,6 +453,39 @@ mod directed_tests {
                     assert_eq!(flags, 0, "hypot({x:e}, {y:e}) mode {mode:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hypot_correction_preserves_flags_in_the_unscaled_range() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        #[cfg(target_arch = "x86_64")]
+        let inexact = 1 << 5;
+        #[cfg(target_arch = "aarch64")]
+        let inexact = 1 << 4;
+
+        let lower = f64::from_bits(0x3ff6_a09e_667f_3bcc + (511u64 << 52));
+        let upper = lower.next_up();
+        for (mode, result) in MODES.into_iter().zip([upper, lower, upper, lower]) {
+            unsafe { fesetround(mode) };
+            let x = super::LARGE_VAL;
+            let (largest, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(x)));
+            let (exact, exact_flags) = with_ieee_flags(|| hypot(black_box(3.0), black_box(4.0)));
+            unsafe { fesetround(MODES[0]) };
+
+            assert_eq!(
+                largest.to_bits(),
+                result.to_bits(),
+                "largest unscaled norm, mode {mode:#x}"
+            );
+            assert_eq!(flags, inexact, "largest unscaled norm, mode {mode:#x}");
+            assert_eq!(
+                exact.to_bits(),
+                5.0f64.to_bits(),
+                "hypot(3, 4), mode {mode:#x}"
+            );
+            assert_eq!(exact_flags, 0, "hypot(3, 4), mode {mode:#x}");
         }
     }
 
