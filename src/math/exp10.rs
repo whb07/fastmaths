@@ -69,7 +69,8 @@ pub fn exp10(x: f64) -> f64 {
         ki = ki.wrapping_add(step as i64 as u64);
         r = x + kd * NEGLOG10_2HI_N + kd * NEGLOG10_2LO_N;
     }
-    let k = kd as i64;
+    // The shift has zero low bits, so ki's low word is the signed k.
+    let k = i64::from(ki as i32);
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);

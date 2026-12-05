@@ -328,11 +328,11 @@ const R_MAX: f64 = 0.002_71;
 /// integer. A branch, so round-to-nearest pays no latency for it.
 #[cold]
 #[inline(always)]
-fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (f64, u64, f64) {
+fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
     let step = if r > 0.0 { 1.0 } else { -1.0 };
     let kd = kd + step;
     let r = mla::<HW>(kd, NEG_LN2_LO_N, mla::<HW>(kd, NEG_LN2_HI_N, x));
-    (kd, ki.wrapping_add(step as i64 as u64), r)
+    (ki.wrapping_add(step as i64 as u64), r)
 }
 
 /// e^(x + xtail), as glibc's exp: x = k ln2/N + r, e^x = 2^(k/N) e^r.
@@ -387,13 +387,14 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let mut ki = f64_to_bits(kd);
-    let mut kd = kd - SHIFT;
+    let kd = kd - SHIFT;
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
     if r.abs() > R_MAX {
-        (kd, ki, r) = nearest_k::<HW>(x, kd, ki, r);
+        (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
-    let k = kd as i32;
+    // The shift has zero low bits, so ki's low word is the signed k.
+    let k = ki as i32;
     if TAIL {
         r += xtail;
     }
@@ -477,7 +478,7 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
     if r.abs() > R_MAX {
-        (_, ki, r) = nearest_k::<HW>(x, kd, ki, r);
+        (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
