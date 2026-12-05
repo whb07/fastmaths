@@ -5336,6 +5336,74 @@ mod tests {
         assert_eq!(fastmaths::tanh(f64::NEG_INFINITY), -1.0);
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn tanh_rounds_signed_results_in_every_mode() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        let saturation = f64::from_bits(0x4033_0fc1_931f_09ca);
+        for magnitude in [
+            1000.0,
+            saturation.next_down(),
+            saturation,
+            f64::from_bits(0x3fd2_cf53_8833_87fc),
+            f64::from_bits(0x3fcd_3822_a39a_36c4),
+            f64::from_bits(0x3fcd_a8a1_7aae_83e0),
+            f64::from_bits(0x3fcc_985a_882f_dee0),
+            f64::from_bits(0x3fcc_885f_7321_79e2),
+            f64::MIN_POSITIVE.next_up(),
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE.next_down(),
+            f64::from_bits(1),
+            0.0,
+            f64::INFINITY,
+        ] {
+            for x in [magnitude, -magnitude] {
+                for (mode, round) in [
+                    (FE_TONEAREST, Round::Nearest),
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let mut reference = Float::with_val(MPFR_PREC, x);
+                    reference.tanh_round(round);
+                    let expected = reference.to_f64_round(round);
+                    let (actual, flags) = with_rounding_mode(mode, || {
+                        with_ieee_flags(|| fastmaths::tanh(black_box(x)))
+                    });
+                    let expected_flags = if magnitude == 0.0 || magnitude.is_infinite() {
+                        0
+                    } else if magnitude < f64::MIN_POSITIVE
+                        || (magnitude == f64::MIN_POSITIVE
+                            && (expected.abs() < f64::MIN_POSITIVE
+                                || cfg!(target_arch = "aarch64")))
+                    {
+                        underflow | inexact
+                    } else {
+                        inexact
+                    };
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{x:e}, mode {mode:#x}"
+                    );
+                    assert_eq!(flags, expected_flags, "{x:e}, mode {mode:#x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn sinh_cosh_tanh_matches_reference_ulps() {
         for &x in &sinh_inputs() {
