@@ -463,6 +463,24 @@ pub(crate) fn exp_dd<const HW: bool>(x: f64) -> (f64, f64) {
 #[inline(always)]
 pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     debug_assert!(x.abs() <= 745.2);
+    let (ki, r) = exp_reduce::<HW>(x);
+    exp_reduced_dd::<HW>(ki, r, e)
+}
+
+/// e^x and e^-x in double-double for |x| < 22. Their reductions use
+/// opposite k and r. Only the low bits of ki enter the table index and
+/// exponent, so wrapping negation supplies the encoding for -k.
+#[inline(always)]
+pub(super) fn exp_pair_dd<const HW: bool>(x: f64) -> ((f64, f64), (f64, f64)) {
+    let (ki, r) = exp_reduce::<HW>(x);
+    (
+        exp_reduced_dd::<HW>(ki, r, 0),
+        exp_reduced_dd::<HW>(ki.wrapping_neg(), -r, 0),
+    )
+}
+
+#[inline(always)]
+fn exp_reduce<const HW: bool>(x: f64) -> (u64, f64) {
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let mut ki = f64_to_bits(kd);
@@ -476,6 +494,11 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
         (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
 
+    (ki, r)
+}
+
+#[inline(always)]
+fn exp_reduced_dd<const HW: bool>(ki: u64, r: f64, e: i32) -> (f64, f64) {
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
     let tail = f64_from_bits(EXP_TAB_U64[idx]);

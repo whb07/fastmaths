@@ -4,7 +4,7 @@
 //! shared with sinh near the overflow threshold. Even: cosh(-x) = cosh(x).
 
 use super::arch::{Rounding, rounding_mode};
-use super::exp::{exp_dd, exp_nontiny};
+use super::exp::{exp_dd, exp_nontiny, exp_pair_dd};
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
 use super::{fasttwosum, residual};
 
@@ -13,6 +13,7 @@ const EXP_HI: f64 = 709.782_712_893_384;
 const SMALL: f64 = 22.0;
 const TINY_BITS: u64 = TINY.to_bits();
 const TINY_SQ_SAFE_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
+const HALF_BITS: u64 = 0.5f64.to_bits();
 const SMALL_BITS: u64 = SMALL.to_bits();
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
@@ -46,12 +47,17 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
     }
     let ax = f64::from_bits(ux);
     if ux < SMALL_BITS {
-        // (e^x + e^-x) / 2 with e^x as a double-double, rounded once (the
-        // single-double form reached 1.01 ULP). No cancellation: both terms
-        // are positive.
-        let (eh, el) = exp_dd::<HW>(ax);
-        let inv = 1.0 / eh;
-        let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
+        let ((eh, el), (inv, inv_lo)) = if ux < HALF_BITS {
+            // Computing the two exponentials independently can lose
+            // monotonicity close to 1. The reciprocal shares the positive
+            // exponential's error, which cancels to first order in the sum.
+            let (eh, el) = exp_dd::<HW>(ax);
+            let inv = 1.0 / eh;
+            let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
+            ((eh, el), (inv, inv_lo))
+        } else {
+            exp_pair_dd::<HW>(ax)
+        };
         let mut sl = 0.0;
         let sh = fasttwosum(eh, inv, &mut sl);
         return 0.5 * (sh + (sl + (el + inv_lo)));

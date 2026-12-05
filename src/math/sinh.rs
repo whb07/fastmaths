@@ -4,9 +4,9 @@
 //! double-double; up to the overflow threshold: e^|x| / 2, computed without
 //! overflowing near the threshold.
 
-use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny};
+use super::exp::{exp_dd_scaled, exp_nontiny, exp_pair_dd};
 use super::utils::{round_tiny_away, signed_sum};
-use super::{fasttwosum, mla, mul_err, residual, two_sum};
+use super::{fasttwosum, mla, mul_err, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
 const SINH_C: [f64; 10] = [
@@ -80,12 +80,9 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         return s + (e + tl);
     }
     if ax < SMALL {
-        // (e^x - e^-x) / 2 with e^x as a double-double, so its rounding is
-        // not amplified by the subtraction (in single double it reaches
-        // 1.17 ULP near x = 1.4).
-        let (eh, el) = exp_dd::<HW>(ax);
-        let inv = 1.0 / eh;
-        let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
+        // (e^x - e^-x) / 2 in double-double. Both exponentials use the
+        // same reduced argument with opposite signs.
+        let ((eh, el), (inv, inv_lo)) = exp_pair_dd::<HW>(ax);
         let (dh, dl) = two_sum(eh, -inv);
         return 0.5 * signed_sum(dh, dl + (el - inv_lo), ux & SIGN_MASK);
     }
