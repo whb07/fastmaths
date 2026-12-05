@@ -44,6 +44,9 @@ The numerical review starts at `75dcfa8`.
 - `ed9dace` starts the ordinary software-FMA `hypot` square root from the input squares and orders the squares when computing their sum residual. `e5bdfc5` keeps the ordered input kernel on scalar WebAssembly, where it benchmarked faster.
 - `59a2c5f` raises `UNDERFLOW` for widely separated subnormal `hypot` arguments. It also covers upward rounding to the least normal value.
 - `ca94a25` computes the exact squared norm near the least normal `hypot` result. The integer comparison detects tininess after full-precision rounding on x86 and before rounding on AArch64. The x86 result can be normal with `UNDERFLOW` set when the rounded value in an unbounded exponent range is tiny. [Berkeley SoftFloat, underflow and tininess](https://www.jhauser.us/arithmetic/SoftFloat-3/doc/SoftFloat-FAQ.html)
+- `cce58e6` evaluates the scaled complementary error function directly from a Taylor table for `x > 2`. This removes the reciprocal and its compensated residual. The table adds 11 KiB of read-only data. The exponential's scale stays separate through the rounding check. [NIST DLMF, complementary error function definition](https://dlmf.nist.gov/7.2.E2)
+- `c36900d` uses hardware conversion instructions for `lrint` and `llrint` on x86-64 and AArch64. On x86-64, `lround` and `llround` round fractional inputs in integer arithmetic. AArch64 uses its ties-away instruction, including the `INEXACT` behavior of the local glibc. All four functions now raise invalid on NaNs, infinities, and out-of-range inputs.
+- `566dfb4` uses side-effecting assembly for public hardware `fma` and `sqrt` and removes incorrect flag and purity annotations from the assembly used by internal FMA operations. Exception flags remain observable when callers discard the result. [Rust Reference, rules for inline assembly](https://doc.rust-lang.org/reference/inline-assembly.html#rules-for-inline-assembly)
 
 ## Benchmark
 
@@ -187,6 +190,17 @@ The comparison of `ca94a25` against `75dcfa8` measured the following median ordi
 
 The `logb` and `ilogb` benchmarks used ordinary inputs from ±100 with the same indirect-call harness and glibc. After the flag fix, throughput times ranged from 2.79 to 2.91 ns/call across all builds. Glibc took 4.88 ns/call for both. `ilogb` latency increased from 4.42 to 4.65 ns/call, matching glibc.
 
+The `erfc` comparison of `cce58e6` against `75dcfa8` measured the following median times in ns/call. Glibc is in parentheses.
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| Throughput | 17.16 → 11.50 (12.76) | 19.80 → 12.62 (12.83) | 42.42 → 21.13 (12.89) |
+| Latency | 24.86 → 20.69 (23.80) | 27.75 → 21.20 (24.05) | 52.43 → 31.80 (24.05) |
+
+In the pinned generic integer-rounding benchmark with inputs from ±100, `lrint` latency fell from 7.23 to 4.17 ns/call, matching glibc. In the follow-up paired run, the bit-based `lround` took 2.79 ns/call for throughput and 5.84 ns/call for latency. Glibc took 4.89 and 6.05 ns/call.
+
+The hardware exception fix kept `sqrt` latency within 0.05 ns/call on native and generic x86-64. In the native build, ordinary `hypot` took 4.29 ns/call for throughput and 11.71 ns/call for latency, compared with 4.13 and 11.57 ns/call before the fix. Glibc took 5.48 and 15.04 ns/call in the same comparison.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -205,6 +219,9 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The `logb` and `ilogb` flag regression checks signed zeros, infinities, negative quiet and signaling NaNs, and finite exponents in all four modes. The two routines passed focused 50-run MPFR loops in the generic and `soft-fma` builds.
 - The ordinary software-FMA `hypot` change passed focused 50-run MPFR loops in both builds. Its survey matched MPFR result bits and preserved the previous kernel's flags for 512,615 input pairs in all four modes. Scalar and SIMD WASI and the emulated AArch64 suites also passed.
 - The two `hypot` underflow fixes passed another 50-run MPFR loop in each build. The separate survey matched all four MPFR results on 512,615 pairs and checked 257,612 mode and input combinations around the least normal result against the IEEE tininess rule in each x86-64 build. On this system, glibc can set `UNDERFLOW` when the approximation used in its final scaling is tiny even though the exact norm falls outside that mode's tininess range.
+- The direct `erfc` table passed 50 focused MPFR runs in generic and `soft-fma` builds. The four-mode test walks the neighbors of every table boundary. A generic survey matched the MPFR result bits on 431,877 inputs in all four modes, and 400,000 additional finite inputs passed the exception-flag sweep.
+- The integer-rounding regressions check result values and flags in all four modes, including subnormals, ties, NaNs, and limits of the signed 64-bit range. The separate survey matched glibc on 140,006 inputs per rounding mode and function on x86-64 and under AArch64 emulation. The focused MPFR loops passed 50 runs for the integer-rounding functions in generic and `soft-fma` builds.
+- The hardware exception regression checks `INVALID` after an unused `sqrt` result and `OVERFLOW` and `INEXACT` after an unused `fma` result on x86-64 and AArch64. With this fix the full release MPFR suite passed 50 runs each in generic and `soft-fma` builds, with 100,000 cases per property test.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
@@ -222,11 +239,12 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
 - An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
-- `erfc` and software-FMA `hypot` still trail glibc in throughput.
+- Software-FMA `erfc` and `hypot` still trail glibc in throughput.
 - Some exact `hypot` cases in the unscaled kernel still raise `INEXACT` when intermediate squares round. A prototype that saved the status register before arithmetic and used the final correction to screen for exactness passed a sweep of 96,000 unscaled input pairs in four modes with the default exception masks. Native throughput time increased from 4.55 to 6.26 ns/call. Glibc measured 5.88 ns/call in that comparison.
 - An integer prefilter using the exponent, the trailing significand zeros, and divisibility by three passed the same `hypot` sweep in native and software-FMA builds. The added work increased native throughput time from 5.38 to 10.80 ns/call. Glibc measured 7.09 ns/call.
 - Reading MXCSR before the unscaled `hypot` kernel and checking exactness when the inexact flag was clear or the trap enabled passed 96,000 exact pairs in all modes with clear flags, a sticky inexact flag, and inexact traps enabled. Native throughput time increased from 4.53 to 7.46 ns/call. Glibc measured 5.91 ns/call.
 - Checking exactness before arithmetic only with traps enabled, then screening the correction when `INEXACT` was clear and masked, passed the same unscaled sweep in generic and software-FMA builds. Native throughput time increased from 4.05 to 6.53 ns/call and glibc measured 5.21 ns/call. The ordinary native latency stayed near 11.2 ns/call.
+- Moving the MXCSR read ahead of the unscaled range checks kept the same exactness and trap behavior in a follow-up prototype. The paired native throughput times were 4.04 ns/call before the check, 6.51 ns/call with it, and 5.17 ns/call for glibc.
 - Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
 
 For any further numeric change, run the generic, native, `soft-fma`, wasm, and opt-in glibc checks in `AGENTS.md`. Test all four rounding modes, verify near boundaries with MPFR, and run the 50-iteration MPFR loop in both generic and `soft-fma` builds.
