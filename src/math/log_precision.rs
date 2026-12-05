@@ -1,4 +1,4 @@
-//! Directed rounding for binary64 logarithms and inverse hyperbolic tangent.
+//! Directed rounding for binary64 logarithms and inverse hyperbolic functions.
 
 use super::arch::{Rounding, rounding_mode};
 use super::fixed::{Base, Fixed, LN2};
@@ -47,11 +47,17 @@ pub(super) fn atanh_directed(x: f64, hi: f64, lo: f64) -> f64 {
     log_near_boundary(LogInput::Atanh(x), hi, lo)
 }
 
+#[inline(always)]
+pub(super) fn asinh_directed(x: f64, hi: f64, lo: f64) -> f64 {
+    log_near_boundary(LogInput::Asinh(x), hi, lo)
+}
+
 #[derive(Clone, Copy)]
 enum LogInput {
     Encoded(u64, Base),
     OnePlus(f64),
     Atanh(f64),
+    Asinh(f64),
 }
 
 #[cold]
@@ -65,7 +71,7 @@ fn log_near_boundary(input: LogInput, hi: f64, lo: f64) -> f64 {
     }
     let negative = match input {
         LogInput::Encoded(ix, _) => (ix as i64) < (1.0f64.to_bits() as i64),
-        LogInput::OnePlus(x) | LogInput::Atanh(x) => x.is_sign_negative(),
+        LogInput::OnePlus(x) | LogInput::Atanh(x) | LogInput::Asinh(x) => x.is_sign_negative(),
     };
     let up = rounding_mode()
         == if negative {
@@ -99,12 +105,14 @@ fn log_interval<const M: usize>(input: LogInput, up: bool) -> (u64, u64) {
         // atanh(x) = (ln(1 + x) - ln(1 - x))/2. The logarithms
         // have opposite signs, so add their magnitudes.
         LogInput::Atanh(x) => log1p_magnitude::<M>(x).add(log1p_magnitude::<M>(-x)).shr(1),
+        LogInput::Asinh(x) => asinh_magnitude::<M>(x.abs()),
     };
 
     // |r| <= 1/3 limits propagation of Taylor-term truncation to a
     // geometric series. The errors from ln(2) and the reciprocal base
     // logarithm grow by factors at most 1074 and 745, respectively.
-    // The log1p correction contributes less than eight fixed-point units.
+    // The series for the small logarithm correction and the fixed-point
+    // square root contribute fewer than 32 fixed-point units combined.
     let error = Fixed::<M>::shifted(8192, 0);
     (
         log.sub(error).0.rounded_bits(0, up),
@@ -182,17 +190,75 @@ fn log1p_magnitude<const M: usize>(x: f64) -> Fixed<M> {
     // ln(1 + l/h) through the cubic term. |l/h| <= 2^-52 makes the
     // omitted fourth and higher terms smaller than one fixed-point unit.
     let r = delta.div_word(u128::from(significand));
-    let r2 = r.mul(r);
-    let even = r2.shr(1);
-    let odd = r.add(r2.mul(r).div_word(3));
-    let correction = if negative {
-        odd.add(even)
-    } else {
-        odd.sub(even).0
-    };
+    let correction = small_log1p_magnitude(r, negative);
     if negative == (x < 0.0) {
         log.add(correction)
     } else {
         log.sub(correction).0
     }
+}
+
+fn small_log1p_magnitude<const M: usize>(r: Fixed<M>, negative: bool) -> Fixed<M> {
+    let r2 = r.mul(r);
+    let even = r2.shr(1);
+    let odd = r.add(r2.mul(r).div_word(3));
+    if negative {
+        odd.add(even)
+    } else {
+        odd.sub(even).0
+    }
+}
+
+fn asinh_magnitude<const M: usize>(x: f64) -> Fixed<M> {
+    // Normalize by 2^k so x and sqrt(1 + x^2) fit in fixed point.
+    let k = (((x.to_bits() >> 52) as i32) - 1023).max(0);
+    let scaled_bits = x.to_bits() - ((k as u64) << 52);
+    let scaled = Fixed::<M>::from_float(f64::from_bits(scaled_bits));
+    let root = if 2 * k > Fixed::<M>::FRAC {
+        // The contribution of 2^-2k to the root is below one fixed-point unit.
+        scaled
+    } else {
+        let square = scaled
+            .mul(scaled)
+            .add(Fixed::shifted(1, Fixed::<M>::FRAC - 2 * k));
+        let h = f64::from_bits(square.rounded_bits(0, false));
+        sqrt_fixed(square, super::sqrt(h))
+    };
+    let arg = scaled.add(root);
+    let hi_bits = arg.rounded_bits(0, false);
+    let hi = Fixed::from_float(f64::from_bits(hi_bits));
+    let log = log_magnitude(hi_bits + ((k as u64) << 52));
+    let r = divide_by_float(arg.sub(hi).0, hi_bits, 0);
+    log.add(small_log1p_magnitude(r, false))
+}
+
+/// Refine a binary64 root using a fixed divisor. Each residual correction
+/// gains about 50 bits since the seed differs from the root by less than
+/// 2^-50 relative. The last correction's truncation is at fixed precision.
+fn sqrt_fixed<const M: usize>(square: Fixed<M>, seed: f64) -> Fixed<M> {
+    let mut root = Fixed::<M>::from_float(seed);
+    for _ in 0..M {
+        let squared = root.mul(root);
+        let (delta, negative) = square.sub(squared);
+        let residual = if negative {
+            squared.sub(square).0
+        } else {
+            delta
+        };
+        let correction = divide_by_float(residual, seed.to_bits(), 1);
+        root = if negative {
+            root.sub(correction).0
+        } else {
+            root.add(correction)
+        };
+    }
+    root
+}
+
+/// Divide by 2^scale times a positive binary64 value in [1, 8).
+fn divide_by_float<const M: usize>(value: Fixed<M>, bits: u64, scale: i32) -> Fixed<M> {
+    let exponent = (bits >> 52) as i32 - 1023;
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let factor = Fixed::shifted(1, Fixed::<M>::FRAC + 52 - exponent - scale);
+    value.mul(factor).div_word(u128::from(significand))
 }

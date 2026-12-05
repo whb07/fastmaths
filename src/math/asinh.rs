@@ -4,11 +4,11 @@
 //! double-double (near 0 as 1 + u with u kept exactly) and the logarithm
 //! taken of that double-double, so the result is rounded essentially once.
 //! For |x| >= 2^32, asinh(|x|) = ln(2|x|) + 1/(4x^2) - ... is ln(2|x|) to
-//! within 2^-18 ULP. (From 2^26, the omitted 1/(4x^2) reached 0.014 ULP,
-//! enough to misround in the directed modes.)
+//! within 2^-18 ULP. In directed modes an interval check resolves results
+//! near a rounding boundary with a fixed-point evaluation.
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
-use super::utils::{round_tiny_odd, signed_sum};
+use super::utils::{round_tiny_odd, rounds_to_nearest};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
 /// Inverse hyperbolic sine.
@@ -58,5 +58,14 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
         // |x| < 2^-26: the correction is below the midpoint toward zero.
         return round_tiny_odd::<false>(x);
     };
-    signed_sum(h, l, ux & (1 << 63))
+    if rounds_to_nearest() {
+        (h + l).copysign(x)
+    } else {
+        let (h, l) = if x.is_sign_negative() {
+            (-h, -l)
+        } else {
+            (h, l)
+        };
+        super::log_precision::asinh_directed(x, h, l)
+    }
 }

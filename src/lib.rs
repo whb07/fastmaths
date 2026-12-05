@@ -5491,6 +5491,42 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn asinh_resolves_directed_rounding_boundaries() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        for bits in [
+            0x3f8c_1565_2e3b_64fa,
+            0x3fe2_8a4f_5d27_b0f7,
+            0x3ff9_9907_9205_552b,
+            0x4009_1c2b_9622_3958,
+            0x4570_1a67_eb0a_5be4,
+        ] {
+            let magnitude = f64::from_bits(bits);
+            for x in [magnitude, -magnitude] {
+                let reference = Float::with_val(MPFR_PREC, x).asinh();
+                for (mode, round) in [
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let actual = with_rounding_mode(mode, || fastmaths::asinh(black_box(x)));
+                    assert_eq!(
+                        actual.to_bits(),
+                        reference.to_f64_round(round).to_bits(),
+                        "asinh({x:e}), mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn atan2_rounds_tiny_quotients_once() {
         use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;
