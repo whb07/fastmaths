@@ -3255,12 +3255,17 @@ mod tests {
         use rug::float::Round;
 
         type Case = (fn(f64) -> f64, fn(Float) -> Float, u64);
-        let cases: [Case; 4] = [
+        let cases: [Case; 8] = [
             (fastmaths::ln, Float::ln, 0x3fee_4ee0_9aed_65ac),
             (fastmaths::log2, Float::log2, 0x3fe8_f826_fb09_41ac),
             (fastmaths::log10, Float::log10, 0x400a_3364_156f_6824),
             // The normalized encoding of 2^-1023 has zero bits.
             (fastmaths::ln, Float::ln, 0x0008_0000_0000_0000),
+            (fastmaths::log1p, Float::ln_1p, 0x3fb4_7e1a_d1db_6890),
+            (fastmaths::log1p, Float::ln_1p, 0xbfea_0320_3a1a_23b0),
+            // 1 + x can round to 1 in the tiny-input path.
+            (fastmaths::log1p, Float::ln_1p, 0x3c90_0000_0000_0000),
+            (fastmaths::log1p, Float::ln_1p, 0xbc90_0000_0000_0000),
         ];
         for (candidate, reference, bits) in cases {
             let x = f64::from_bits(bits);
@@ -3449,7 +3454,6 @@ mod tests {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
             "pow" | "tgamma" => 1.02,
-            "log1p" => 1.005,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
             "atanh" => 1.01, // glibc 2.75
@@ -3540,14 +3544,14 @@ mod tests {
                 fastmaths::log1p,
                 mpfr_log1p_f64,
                 (1e-20, 1e300, true, false),
-                1.005,
+                1.0,
             ), // glibc 1.16
             (
                 "log1p",
                 fastmaths::log1p,
                 mpfr_log1p_f64,
                 (-0.999, 0.0, false, false),
-                1.005,
+                1.0,
             ), // glibc 1.16
             (
                 "ln",
@@ -3575,7 +3579,7 @@ mod tests {
                 fastmaths::log1p,
                 mpfr_log1p_f64,
                 (-0.07, 0.07, false, false),
-                1.006,
+                1.0,
             ), // near 1
             (
                 "sin",

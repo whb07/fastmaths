@@ -25,32 +25,48 @@ pub(super) fn finish_log(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
     if rounds_to_nearest() {
         return hi + lo;
     }
-    log_near_boundary(ix, hi, lo, base)
+    log_near_boundary::<false>(ix, hi, lo, base)
+}
+
+/// Round an inexact finite log1p, with |x| >= 2^-54.
+#[inline(always)]
+pub(super) fn finish_log1p(x: f64, hi: f64, lo: f64) -> f64 {
+    if rounds_to_nearest() {
+        return hi + lo;
+    }
+    log1p_directed(x, hi, lo)
+}
+
+#[inline(always)]
+pub(super) fn log1p_directed(x: f64, hi: f64, lo: f64) -> f64 {
+    log_near_boundary::<true>(x.to_bits(), hi, lo, Base::Natural)
 }
 
 #[cold]
 #[inline(never)]
-fn log_near_boundary(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
+fn log_near_boundary<const ONE_PLUS: bool>(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
     let error = hi.abs() * f64::from_bits(0x3c60_0000_0000_0000); // 2^-57
     let lower = hi + (lo - error);
     let upper = hi + (lo + error);
     if lower == upper {
         return lower;
     }
-    let k = ((ix as i64) >> 52) as i32 - 1023;
-    let fraction = ix & ((1u64 << 52) - 1);
-    let negative = k < 0;
+    let negative = if ONE_PLUS {
+        (ix as i64) < 0
+    } else {
+        (ix as i64) < (1.0f64.to_bits() as i64)
+    };
     let up = rounding_mode()
         == if negative {
             Rounding::Down
         } else {
             Rounding::Up
         };
-    let (lo, hi) = log_interval::<3>(fraction, k, up, base);
+    let (lo, hi) = log_interval::<3, ONE_PLUS>(ix, up, base);
     let bits = if lo == hi {
         lo
     } else {
-        let (lo, hi) = log_interval::<4>(fraction, k, up, base);
+        let (lo, hi) = log_interval::<4, ONE_PLUS>(ix, up, base);
         // When the narrower interval still crosses a representable value,
         // return that boundary as the faithful rounding.
         if up { lo } else { hi }
@@ -58,7 +74,32 @@ fn log_near_boundary(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
     f64::from_bits(bits | (u64::from(negative) << 63))
 }
 
-fn log_interval<const M: usize>(fraction: u64, k: i32, up: bool, base: Base) -> (u64, u64) {
+fn log_interval<const M: usize, const ONE_PLUS: bool>(ix: u64, up: bool, base: Base) -> (u64, u64) {
+    let log = if ONE_PLUS {
+        log1p_magnitude::<M>(f64::from_bits(ix))
+    } else {
+        log_magnitude::<M>(ix)
+    };
+    let log = match base {
+        Base::Two => log.mul(Fixed::from_log(&INV_LN2)),
+        Base::Natural => log,
+        Base::Ten => log.mul(Fixed::from_log(&INV_LN10)),
+    };
+
+    // |r| <= 1/3 limits propagation of Taylor-term truncation to a
+    // geometric series. The errors from ln(2) and the reciprocal base
+    // logarithm grow by factors at most 1074 and 745, respectively.
+    // The log1p correction contributes less than eight fixed-point units.
+    let error = Fixed::<M>::shifted(8192, 0);
+    (
+        log.sub(error).0.rounded_bits(0, up),
+        log.add(error).rounded_bits(0, up),
+    )
+}
+
+fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
+    let k = ((ix as i64) >> 52) as i32 - 1023;
+    let fraction = ix & ((1u64 << 52) - 1);
     // x = 2^k m, with 1 <= m < 2. ln(m) = 2 atanh((m-1)/(m+1)).
     let r =
         Fixed::<M>::shifted(fraction, Fixed::<M>::FRAC).div_word(u128::from((1 << 53) + fraction));
@@ -75,23 +116,62 @@ fn log_interval<const M: usize>(fraction: u64, k: i32, up: bool, base: Base) -> 
     let ln_m = series.add(series);
     let k_ln2 = Fixed::<M>::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC)
         .mul(Fixed::from_log(&LN2));
-    let log = if k < 0 {
+    if k < 0 {
         k_ln2.sub(ln_m).0
     } else {
         k_ln2.add(ln_m)
-    };
-    let log = match base {
-        Base::Two => log.mul(Fixed::from_log(&INV_LN2)),
-        Base::Natural => log,
-        Base::Ten => log.mul(Fixed::from_log(&INV_LN10)),
+    }
+}
+
+fn log1p_magnitude<const M: usize>(x: f64) -> Fixed<M> {
+    let h = if x < super::log1p::TWO_53 { 1.0 + x } else { x };
+    let ix = h.to_bits();
+    let log = log_magnitude(ix);
+    if x <= -0.5 {
+        return log; // 1 + x is exact by Sterbenz's lemma.
+    }
+
+    // Scale by 2^(52-k) so h is the integer significand. Form the
+    // residual of 1 + x, and divide by that significand to get l/h.
+    let k = (ix >> 52) as i32 - 1023;
+    let scale = 52 - k;
+    let significand = (ix & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let one = Fixed::<M>::from_scaled_float(1.0, scale);
+    let (delta, negative) = if x >= super::log1p::TWO_53 {
+        (one, false)
+    } else {
+        let scaled = Fixed::<M>::from_scaled_float(x, scale);
+        let exact = if x < 0.0 {
+            one.sub(scaled).0
+        } else {
+            one.add(scaled)
+        };
+        let rounded = Fixed::<M>::shifted(significand, Fixed::<M>::FRAC);
+        let (delta, negative) = exact.sub(rounded);
+        (
+            if negative {
+                rounded.sub(exact).0
+            } else {
+                delta
+            },
+            negative,
+        )
     };
 
-    // |r| <= 1/3 limits propagation of Taylor-term truncation to a
-    // geometric series. The errors from ln(2) and the reciprocal base
-    // logarithm grow by factors at most 1074 and 745, respectively.
-    let error = Fixed::<M>::shifted(8192, 0);
-    (
-        log.sub(error).0.rounded_bits(0, up),
-        log.add(error).rounded_bits(0, up),
-    )
+    // ln(1 + l/h) through the cubic term. |l/h| <= 2^-52 makes the
+    // omitted fourth and higher terms smaller than one fixed-point unit.
+    let r = delta.div_word(u128::from(significand));
+    let r2 = r.mul(r);
+    let even = r2.shr(1);
+    let odd = r.add(r2.mul(r).div_word(3));
+    let correction = if negative {
+        odd.add(even)
+    } else {
+        odd.sub(even).0
+    };
+    if negative == (x < 0.0) {
+        log.add(correction)
+    } else {
+        log.sub(correction).0
+    }
 }

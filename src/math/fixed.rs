@@ -36,16 +36,29 @@ impl<const M: usize> Fixed<M> {
         let bits = shift as usize % 64;
         words[word] = value << bits;
         if bits != 0 {
-            words[word + 1] = value >> (64 - bits);
+            let upper = value >> (64 - bits);
+            if upper != 0 {
+                words[word + 1] = upper;
+            }
         }
         Self(words)
     }
 
     pub(super) fn from_float(x: f64) -> Self {
+        Self::from_scaled_float(x, 0)
+    }
+
+    /// Magnitude of a normal float scaled by 2^scale, truncated if necessary.
+    pub(super) fn from_scaled_float(x: f64, scale: i32) -> Self {
         let abs = x.abs().to_bits();
         let exponent = (abs >> 52) as i32 - 1023;
         let mantissa = (abs & SIGNIFICAND_MASK) | (1 << 52);
-        Self::shifted(mantissa, Self::FRAC + exponent - 52)
+        let shift = Self::FRAC + exponent + scale - 52;
+        if shift >= 0 {
+            Self::shifted(mantissa, shift)
+        } else {
+            Self::shifted(mantissa.checked_shr(shift.unsigned_abs()).unwrap_or(0), 0)
+        }
     }
 
     pub(super) fn from_log(log: &[u64; 4]) -> Self {

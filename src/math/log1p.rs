@@ -2,16 +2,18 @@
 //!
 //! For |x| < 2^-4, ln's near-1 polynomial in x itself (x is the exact
 //! argument there); otherwise ln of the double-double 1 + x = h + l,
-//! ln(h) + l/h with ln(h) a double-double. Both keep the error before the
-//! final rounding below about 0.006 ULP, so the directed rounding modes stay
-//! within about 1.006 ULP (fdlibm's algorithm, used before, reached 1.22).
+//! ln(h) + l/h with ln(h) a double-double. A fixed-point fallback resolves
+//! directed rounding close to a representable value.
 
 use super::log::{ln_dd, ln_of_dd, ln1p_near1};
+use super::log_precision::{finish_log1p, log1p_directed};
+use super::utils::rounds_to_nearest;
 
 const TWO_M4: u64 = 0x3fb0_0000_0000_0000; // 2^-4
 const TWO_M35: u64 = 0x3dc0_0000_0000_0000; // 2^-35
+const TWO_M54: u64 = 0x3c90_0000_0000_0000; // 2^-54
 const TWO_M500: u64 = 0x20b0_0000_0000_0000; // 2^-500
-const TWO_53: f64 = f64::from_bits(0x4340_0000_0000_0000);
+pub(super) const TWO_53: f64 = f64::from_bits(0x4340_0000_0000_0000);
 
 /// ln(1 + x), accurate also for x near 0.
 #[inline]
@@ -33,14 +35,16 @@ fn log1p_impl<const HW: bool>(x: f64) -> f64 {
             return log1p_tiny::<HW>(x);
         }
         let (h, l) = ln1p_near1::<HW>(x);
-        return h + l;
+        return finish_log1p(x, h, l);
     }
     if x > -1.0 && x < TWO_53 {
-        // 1 + x = h + l exactly (two-sum; |l| <= ulp(h)/2), and
-        // ln(h + l) = ln(h) + l/h - (l/h)^2/2 with (l/h)^2 below 2^-106.
-        let (h, l) = super::two_sum(1.0, x);
+        // 1 + x = h + l. Sterbenz covers h - 1 for h in [0.5, 2].
+        // Below 0.5 the initial sum is exact, and above 2 the spacing
+        // through 2^53 allows exact subtraction of 1. Then |l/h| <= 2^-52.
+        let h = 1.0 + x;
+        let l = x - (h - 1.0);
         let (lh, ll) = ln_of_dd::<HW>(h, l);
-        return lh + ll;
+        return finish_log1p(x, lh, ll);
     }
     log1p_special::<HW>(x)
 }
@@ -53,7 +57,10 @@ fn log1p_tiny<const HW: bool>(x: f64) -> f64 {
         return log1p_tiniest(x);
     }
     // x^2 / 2 >= 2^-1001 stays normal: no spurious UNDERFLOW.
-    super::mla::<HW>(-0.5 * x, x, x)
+    if ax < TWO_M54 || rounds_to_nearest() {
+        return super::mla::<HW>(-0.5 * x, x, x);
+    }
+    log1p_directed(x, x, (-0.5 * x) * x)
 }
 
 /// |x| < 2^-500, where x^2 would underflow: log1p(x) is x less a tiny
@@ -91,7 +98,7 @@ fn log1p_special<const HW: bool>(x: f64) -> f64 {
         // (far below the rounding of ln(x)) so that it does not underflow.
         let (lh, ll) = ln_dd::<HW>(x);
         let inv = 1.0 / x.min(f64::from_bits(0x7e70_0000_0000_0000)); // 2^1000
-        return lh + (ll + inv);
+        return finish_log1p(x, lh, ll + inv);
     }
     if x == -1.0 {
         return f64::NEG_INFINITY;
