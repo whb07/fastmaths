@@ -622,18 +622,7 @@ unsafe fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn pow_exp_generic(x: f64, y: f64, negative: bool) -> f64 {
-    let mut ix = f64_to_bits(x);
-    if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
-        // Normalize the subnormal on the bits (an FP multiply here can be
-        // speculated for large x and raise a spurious OVERFLOW).
-        ix = super::subnormal_times_2p54_bits(ix);
-        ix &= 0x7fff_ffff_ffff_ffffu64;
-        ix = ix.wrapping_sub(54u64 << 52);
-    } else {
-        ix &= 0x7fff_ffff_ffff_ffffu64;
-    }
-
+fn pow_exp_generic(ix: u64, y: f64, negative: bool) -> f64 {
     let mut lo = 0.0;
     let hi = log_inline_generic(ix, &mut lo);
     let (ehi, elo) = mul_log_generic(y, hi, lo);
@@ -642,34 +631,35 @@ fn pow_exp_generic(x: f64, y: f64, negative: bool) -> f64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
-unsafe fn pow_exp_fma(x: f64, y: f64, negative: bool) -> f64 {
-    let mut ix = f64_to_bits(x);
-    if (ix & 0x7ff0_0000_0000_0000u64) == 0 {
-        // Normalize the subnormal on the bits (an FP multiply here can be
-        // speculated for large x and raise a spurious OVERFLOW).
-        ix = super::subnormal_times_2p54_bits(ix);
-        ix &= 0x7fff_ffff_ffff_ffffu64;
-        ix = ix.wrapping_sub(54u64 << 52);
-    } else {
-        ix &= 0x7fff_ffff_ffff_ffffu64;
-    }
-
+unsafe fn pow_exp_fma(ix: u64, y: f64, negative: bool) -> f64 {
     let mut lo = 0.0;
     let hi = unsafe { log_inline_fma(ix, &mut lo) };
     let (ehi, elo) = unsafe { mul_log_fma(y, hi, lo) };
     super::exp::exp_with_tail::<true>(ehi, elo, negative)
 }
 
-/// |x|^y (x > 0), negated if `negative`: the sign is applied inside exp so
-/// that the result rounds in the right direction.
+/// |x|^y for the positive, normalized encoding `ix`. Apply the result's
+/// sign inside exp so that it rounds in the right direction.
 #[inline]
-fn pow_exp(x: f64, y: f64, negative: bool) -> f64 {
+fn pow_exp(ix: u64, y: f64, negative: bool) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if super::fma_available() {
         // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { pow_exp_fma(x, y, negative) };
+        return unsafe { pow_exp_fma(ix, y, negative) };
     }
-    pow_exp_generic(x, y, negative)
+    pow_exp_generic(ix, y, negative)
+}
+
+/// Encode a positive finite nonzero base for the logarithm reduction,
+/// extending the exponent into the sign bit for subnormal inputs.
+fn normalized_bits(ax: f64) -> u64 {
+    let ix = ax.to_bits();
+    if ix < f64::MIN_POSITIVE.to_bits() {
+        // Normalize on the bits. A floating-point multiply could be
+        // speculated for large inputs and raise spurious OVERFLOW.
+        return super::subnormal_times_2p54_bits(ix).wrapping_sub(54u64 << 52);
+    }
+    ix
 }
 
 /// Write the magnitude of a finite nonzero binary64 as odd * 2^exponent.
@@ -768,6 +758,33 @@ fn pack_exact_power(odd: u64, scale: i128, sign: u64) -> Option<f64> {
 /// x^y (C99 Annex F special cases).
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
+    let ix = x.to_bits();
+    let iy = y.to_bits();
+    let y_exp = (iy >> 52) as u32 & 0x7ff;
+    const MIN_Y_EXP: u32 = (TWO_POW_M65.to_bits() >> 52) as u32;
+    const MAX_Y_EXP: u32 = (TWO_POW_63.to_bits() >> 52) as u32;
+    // Positive normal base, finite non-extreme exponent, and no candidate
+    // for an exact power. Inspect their encodings before doing arithmetic.
+    if ix.wrapping_sub(f64::MIN_POSITIVE.to_bits())
+        < f64::INFINITY.to_bits() - f64::MIN_POSITIVE.to_bits()
+        && ix != 1.0f64.to_bits()
+        && y_exp.wrapping_sub(MIN_Y_EXP) < MAX_Y_EXP - MIN_Y_EXP
+        && iy as u32 != 0
+    {
+        return pow_exp(ix, y, false);
+    }
+    pow_special(x, y)
+}
+
+#[cold]
+#[inline(never)]
+fn pow_special(x: f64, y: f64) -> f64 {
+    // One multiply handles every base for this exponent, including
+    // signaling NaNs and the sign of zero.
+    if y.to_bits() == 2.0f64.to_bits() {
+        return square(x);
+    }
+
     if y == 0.0 {
         return if super::is_snan(x) { x + x } else { 1.0 };
     }
@@ -855,17 +872,14 @@ pub fn pow(x: f64, y: f64) -> f64 {
 
     // An exact power of a non-unit base requires |y| <= 1074 with
     // at most ten fractional bits. Such y have 32 trailing zero bits.
-    if y.to_bits() as u32 == 0 {
-        if y == 2.0 {
-            return square(x);
-        }
-        if let Some(exact) = exact_power(x, y) {
-            return exact;
-        }
+    if y.to_bits() as u32 == 0
+        && let Some(exact) = exact_power(x, y)
+    {
+        return exact;
     }
 
     if x > 0.0 {
-        return pow_exp(x, y, false);
+        return pow_exp(normalized_bits(x), y, false);
     }
 
     let (y_is_int, y_is_odd) = classify_integer(y);
@@ -887,14 +901,14 @@ pub fn pow(x: f64, y: f64) -> f64 {
         let field = (ax.to_bits() >> 52) as i64;
         let e = if field == 0 { -1075 } else { field - 1023 };
         if yi.abs() > POWI_EXP_CUTOFF || (e.abs() + 1) * yi.abs() > 900 {
-            return pow_exp(ax, y, sign_neg);
+            return pow_exp(normalized_bits(ax), y, sign_neg);
         }
         // With x itself (not |x|) the sign is in every partial product, so
         // the final rounding goes the right way in directed modes.
         return powi(x, yi);
     }
 
-    pow_exp(ax, y, sign_neg)
+    pow_exp(normalized_bits(ax), y, sign_neg)
 }
 
 // Keep the multiplication on the selected path. For other exponents it
@@ -916,12 +930,17 @@ mod special_case_tests {
         use core::hint::black_box;
 
         let snan = f64::from_bits(0x7ff0_0000_0000_0123);
-        for (x, y) in [(snan, 0.0), (1.0, snan)] {
+        for (x, y) in [(snan, 0.0), (1.0, snan), (snan, 2.0)] {
             let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(y)));
             assert_eq!(got.to_bits(), 0x7ff8_0000_0000_0123);
             assert_eq!(flags, 1);
         }
-        for (x, want) in [(3.0, 9.0f64), (-3.0, 9.0), (-0.0, 0.0)] {
+        for (x, want) in [
+            (3.0, 9.0_f64),
+            (-3.0, 9.0),
+            (-0.0, 0.0),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ] {
             let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(2.0)));
             assert_eq!(got.to_bits(), want.to_bits());
             assert_eq!(flags, 0);
