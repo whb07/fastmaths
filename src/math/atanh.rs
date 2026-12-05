@@ -8,7 +8,7 @@
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
 use super::log_precision::atanh_directed;
-use super::utils::{div_by_zero, round_tiny_odd, rounds_to_nearest};
+use super::utils::{div_by_zero, round_tiny, rounds_to_nearest};
 use super::{asdouble, copysign, fasttwosum, mla, mul_err, residual};
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
@@ -147,7 +147,7 @@ fn atanh_impl<const HW: bool>(x: f64) -> f64 {
 
     if aix < SMALL_BITS {
         if aix < TINY_BITS {
-            return round_tiny_odd::<true>(x);
+            return round_tiny(x, x);
         }
         let x2 = x * x;
         let dx2 = mul_err::<HW>(x, x, x2);

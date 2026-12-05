@@ -8,7 +8,7 @@
 
 use super::log::{ln_dd, ln_of_dd, ln1p_near1, log1p_table_soft};
 use super::log_precision::{finish_log1p, log1p_directed};
-use super::utils::rounds_to_nearest;
+use super::utils::{round_tiny, rounds_to_nearest};
 
 const TWO_M4: u64 = 0x3fb0_0000_0000_0000; // 2^-4
 const TWO_M35: u64 = 0x3dc0_0000_0000_0000; // 2^-35
@@ -60,36 +60,14 @@ fn log1p_impl<const HW: bool>(x: f64) -> f64 {
 fn log1p_tiny<const HW: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     if ax < TWO_M500 {
-        return log1p_tiniest(x);
+        // The quadratic correction is below the midpoint toward -infinity.
+        return round_tiny(x, -x.abs());
     }
     // x^2 / 2 >= 2^-1001 stays normal: no spurious UNDERFLOW.
     if ax < TWO_M54 || rounds_to_nearest() {
         return super::mla::<HW>(-0.5 * x, x, x);
     }
     log1p_directed(x, x, (-0.5 * x) * x)
-}
-
-/// |x| < 2^-500, where x^2 would underflow: log1p(x) is x less a tiny
-/// positive amount (x^2/2 < 2^-500 ulp(x)), which only shows when rounding
-/// down (or toward zero for x > 0). Applied at x 2^200, so that it neither
-/// underflows nor vanishes, and scaled back exactly for normal results.
-#[cold]
-#[inline(never)]
-fn log1p_tiniest(x: f64) -> f64 {
-    if x == 0.0 {
-        return x; // log1p(+-0) = +-0, exact
-    }
-    const UP: f64 = f64::from_bits(0x4c70_0000_0000_0000); // 2^200
-    const DOWN: f64 = f64::from_bits(0x3370_0000_0000_0000); // 2^-200
-    const EPS: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
-    let t = x * UP;
-    let t = t - t.abs() * EPS;
-    if x.abs() < f64::MIN_POSITIVE {
-        // A subnormal result is tiny and inexact: raise UNDERFLOW (as glibc
-        // does) even when the scaling back happens to be exact.
-        super::utils::raise_underflow();
-    }
-    t * DOWN
 }
 
 /// x <= -1, x >= 2^53, NaN and infinities.

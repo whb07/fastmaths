@@ -13,7 +13,7 @@
 
 use super::arc_precision::finish;
 use super::invtrig_data::ASIN_G;
-use super::utils::{mul_err_approx, round_tiny_odd, rounds_to_nearest, split_26};
+use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, split_26};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
@@ -156,7 +156,7 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
     }
     if ix < 0x3e50_0000 {
         // |x| < 2^-26: the correction is smaller than half an ULP.
-        return round_tiny_odd::<true>(x);
+        return round_tiny(x, x);
     }
     if rounds_to_nearest() {
         asin_core::<HW, true>(x, ax, ux)

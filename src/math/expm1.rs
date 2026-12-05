@@ -12,7 +12,7 @@
 //! special path: there k = i = 0, S = 1, and the result is q itself.
 
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
-use super::utils::{mul_err_approx, square_err_approx};
+use super::utils::{mul_err_approx, round_tiny, square_err_approx};
 use super::{fasttwosum, mla, two_sum};
 
 static TINY: f64 = 1.0e-300;
@@ -98,26 +98,7 @@ fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
 fn expm1_special(x: f64) -> Option<f64> {
     let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     if ax < TINY_BITS {
-        if ax == 0 {
-            return Some(x);
-        }
-        use super::arch::{Rounding, rounding_mode};
-
-        // Subnormal inputs give tiny results even after rounding to full
-        // precision. At -MIN_POSITIVE, the exact result is tiny but its
-        // magnitude rounds below MIN_POSITIVE only toward +infinity.
-        if ax < f64::MIN_POSITIVE.to_bits()
-            || (x == -f64::MIN_POSITIVE
-                && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-                    || matches!(rounding_mode(), Rounding::Up | Rounding::TowardZero)))
-        {
-            super::utils::raise_underflow();
-        }
-        // The positive perturbation |x|*2^-64 and the true correction both
-        // lie below the midpoint above x. Adding in a scaled binade raises
-        // INEXACT. Nearest rounds the addition back to the scaled x, and
-        // rounding twice in the same directed mode preserves the result.
-        return Some((x * TWO64 + x.abs()) * (1.0 / TWO64));
+        return Some(round_tiny(x, x.abs()));
     }
     if ax >= 0x7ff0_0000_0000_0000 {
         if ax > 0x7ff0_0000_0000_0000 {

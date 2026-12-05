@@ -235,11 +235,11 @@ pub(super) fn raise_underflow() {
     unsafe { core::ptr::write_volatile(&mut sink, underflow(false)) };
 }
 
-/// Round a tiny odd-function result that differs from its input by less
-/// than half the distance to the adjacent float in that direction.
+/// Round a result less than half a step from x in the direction of `delta`.
+/// Callers pass a perturbation with magnitude |x|, scaled here by 2^-64.
 #[cold]
 #[inline(never)]
-pub(super) fn round_tiny_odd<const AWAY: bool>(x: f64) -> f64 {
+pub(super) fn round_tiny(x: f64, delta: f64) -> f64 {
     use super::arch::{Rounding, rounding_mode};
 
     let ax = x.to_bits() & !(1 << 63);
@@ -250,8 +250,8 @@ pub(super) fn round_tiny_odd<const AWAY: bool>(x: f64) -> f64 {
     // at the least normal input is tiny before rounding. On x86 it stays
     // tiny after full-precision rounding only in a mode that rounds inward.
     if ax < f64::MIN_POSITIVE.to_bits()
-        || (!AWAY
-            && ax == f64::MIN_POSITIVE.to_bits()
+        || (ax == f64::MIN_POSITIVE.to_bits()
+            && x.is_sign_negative() != delta.is_sign_negative()
             && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
                 || matches!(
                     (x.is_sign_negative(), rounding_mode()),
@@ -264,8 +264,7 @@ pub(super) fn round_tiny_odd<const AWAY: bool>(x: f64) -> f64 {
     // The scaled addition raises INEXACT and rounds x (1 ± 2^-64)
     // like the true result. If scaling back is inexact, rounding twice
     // in the same directed mode preserves the result.
-    let correction = if AWAY { x } else { -x };
-    (x * SCALE + correction) * (1.0 / SCALE)
+    (x * SCALE + delta) * (1.0 / SCALE)
 }
 
 /// Round a signed constant whose exact magnitude is between `hi.abs()`

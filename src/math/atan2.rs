@@ -6,7 +6,7 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::atan::atan_frac_dd;
-use super::utils::{raise_underflow, round_constant_away, round_tiny_odd, signed_sum};
+use super::utils::{raise_underflow, round_constant_away, round_tiny, signed_sum};
 use super::{PIO2_HI, fasttwosum};
 
 const PI: f64 = core::f64::consts::PI;
@@ -33,7 +33,8 @@ fn atan2_tiny_ratio(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
         let numerator_twos = significand.trailing_zeros();
         let exponent = ey.max(1) - ex + numerator_twos as i32 - denominator_twos as i32;
         if exponent >= -1074 {
-            return round_tiny_odd::<false>(y / x);
+            let quotient = y / x;
+            return round_tiny(quotient, -quotient);
         }
         if exponent == -1075 && rounding_mode() == Rounding::Nearest {
             // At a subnormal midpoint the correction breaks the tie toward

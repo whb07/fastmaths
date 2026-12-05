@@ -5491,6 +5491,70 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn log1p_and_expm1_round_at_the_tininess_boundary() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        let functions = [
+            (
+                "log1p",
+                fastmaths::log1p as fn(f64) -> f64,
+                Float::ln_1p as fn(Float) -> Float,
+            ),
+            ("expm1", fastmaths::expm1, Float::exp_m1),
+        ];
+        for magnitude in [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE.next_up(),
+        ] {
+            for x in [magnitude, -magnitude] {
+                for (name, f, mpfr) in functions {
+                    let reference = mpfr(Float::with_val(1200, x));
+                    for (mode, round) in [
+                        (FE_TONEAREST, Round::Nearest),
+                        (FE_DOWNWARD, Round::Down),
+                        (FE_UPWARD, Round::Up),
+                        (FE_TOWARDZERO, Round::Zero),
+                    ] {
+                        #[cfg(target_arch = "x86_64")]
+                        let tiny = Float::with_val_round(53, &reference, round).0.abs()
+                            < f64::MIN_POSITIVE;
+                        #[cfg(target_arch = "aarch64")]
+                        let tiny = reference.clone().abs() < f64::MIN_POSITIVE;
+                        let expected_flags = if x == 0.0 {
+                            0
+                        } else {
+                            inexact | if tiny { underflow } else { 0 }
+                        };
+                        let (actual, flags) =
+                            with_rounding_mode(mode, || with_ieee_flags(|| f(black_box(x))));
+                        assert_eq!(
+                            actual.to_bits(),
+                            reference.to_f64_round(round).to_bits(),
+                            "{name}({x:e}), mode {mode:#x}"
+                        );
+                        assert_eq!(flags, expected_flags, "{name}({x:e}), mode {mode:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn asinh_resolves_directed_rounding_boundaries() {
         use core::hint::black_box;
         use rug::float::Round;

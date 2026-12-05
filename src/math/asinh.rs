@@ -8,7 +8,7 @@
 //! near a rounding boundary with a fixed-point evaluation.
 
 use super::log::{ln_dd, ln_sum_with_sqrt_corr};
-use super::utils::{round_tiny_odd, rounds_to_nearest};
+use super::utils::{round_tiny, rounds_to_nearest};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
 /// Inverse hyperbolic sine.
@@ -56,7 +56,7 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
         }
     } else {
         // |x| < 2^-26: the correction is below the midpoint toward zero.
-        return round_tiny_odd::<false>(x);
+        return round_tiny(x, -x);
     };
     if rounds_to_nearest() {
         (h + l).copysign(x)

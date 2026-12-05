@@ -13,7 +13,7 @@ use super::arch::{Rounding, rounding_mode};
 use super::exp_precision::exp_series;
 use super::expm1::exp_add_dd;
 use super::fixed::Fixed;
-use super::utils::{mul_err_approx, round_tiny_odd, signed_sum, square_err_approx};
+use super::utils::{mul_err_approx, round_tiny, signed_sum, square_err_approx};
 use super::{copysign, fasttwosum, mla, residual};
 
 const TINY_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
@@ -60,7 +60,7 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
     if ax_bits.wrapping_sub(SMALL_BITS) >= SATURATION_BITS - SMALL_BITS {
         if ax_bits < SMALL_BITS {
             if ax_bits < TINY_BITS {
-                return round_tiny_odd::<false>(x);
+                return round_tiny(x, -x);
             }
             // At |x| <= 2^-13 the omitted O(x^7) term is below 2^-82 |x|, and
             // the correction is so small relative to x that a separate
