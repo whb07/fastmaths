@@ -1,6 +1,12 @@
 //! Coefficients for the erfc kernels, including glibc's accurate tables.
 #![allow(clippy::excessive_precision)]
 
+// Unscaled Taylor coefficients of erfc(x) on [1/16, 2), using the same
+// recurrence as ERFC_DIRECT. Evaluate at the midpoints of 1/128-wide
+// bins through degree eight. Round the constant and linear terms to
+// grids with spacings 2^-53 and 2^-27, and store their rounded residuals.
+pub(super) static ERFC_NEAR: [[f64; 11]; 248] = include!("erfc_near_data.rs");
+
 // Taylor coefficients of erfc(x) on [2, 8). The bins have widths 1/32
 // below 4 and 1/64 above it. For each midpoint c, MPFR gives a[0] =
 // erfc(c), a[1] = -2 exp(-c²) / sqrt(pi), and a[k+1] =
