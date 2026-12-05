@@ -773,6 +773,26 @@ mod tests {
 
     #[cfg(not(feature = "mpfr"))]
     fn log10_reference(x: f64) -> f64 {
+        if (0.5..=2.0).contains(&x) {
+            // Some platform log10 implementations miss by more than one
+            // step near 1. Use 2 * atanh((x - 1) / (x + 1)) / ln(10).
+            const HI: f64 = f64::from_bits(0x3feb_cb7b_1526_e50e);
+            const LO: f64 = f64::from_bits(0x3c79_5355_baaa_fad3);
+            let n = x - 1.0;
+            let d = x + 1.0;
+            let dl = (x.max(1.0) - d) + x.min(1.0);
+            let r = n / d;
+            let rl = ((-r).mul_add(d, n) - r * dl) / d;
+            let z = r * r;
+            // |r| <= 1/3. The first omitted term is r^41 / 41.
+            let mut s = 0.0;
+            for k in (3..40).step_by(2).rev() {
+                s = z.mul_add(s, 1.0 / f64::from(k));
+            }
+            let q = r * HI;
+            let e = r.mul_add(HI, -q) + r * LO;
+            return q + (e + (q * z * s + HI * (rl / (1.0 - z))));
+        }
         x.log10()
     }
 
@@ -3212,15 +3232,16 @@ mod tests {
 
     #[test]
     fn log10_regression_case_seed() {
-        let x = 1.017_091_338_276_825_4_f64;
-        let actual = fastmaths::log10(x);
-        let expected = log10_reference(x);
-        assert_ulp_eq(
-            actual,
-            expected,
-            DERIVED_ULP_TOL,
-            &format_case("log10", x, "seed"),
-        );
+        for x in [1.017_091_338_276_825_4, 0.749_999_999_999_997] {
+            let actual = fastmaths::log10(x);
+            let expected = log10_reference(x);
+            assert_ulp_eq(
+                actual,
+                expected,
+                DERIVED_ULP_TOL,
+                &format_case("log10", x, "seed"),
+            );
+        }
     }
 
     #[test]
