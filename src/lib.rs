@@ -2783,14 +2783,21 @@ mod tests {
     fn asin_acos_round_near_directed_boundaries() {
         use rug::float::Round;
 
-        for bits in [
+        let mut inputs = vec![
             0x3fdf_ffff_ffff_ffff,
             0x3fe0_0000_0000_0000,
             0x3fe1_e000_0000_001a,
             0x3fe2_6727_7dd9_4714,
             0x3fed_a04a_13fa_aad4,
             0x3fef_ffff_ffff_ffff,
-        ] {
+        ];
+        for j in 0..64 {
+            let midpoint = 1.0 - (f64::from(j) + 0.5) / 128.0;
+            let bits = midpoint.to_bits();
+            inputs.extend([bits - 1, bits, bits + 1]);
+        }
+
+        for bits in inputs {
             for x in [f64::from_bits(bits), -f64::from_bits(bits)] {
                 let a = Float::with_val(MPFR_PREC, x).asin();
                 let b = Float::with_val(MPFR_PREC, x).acos();

@@ -2,6 +2,7 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::fixed::Fixed;
+use super::utils::rounds_to_nearest;
 
 // floor(pi * 2^192), least significant word first.
 const PI: [u64; 4] = [
@@ -27,6 +28,17 @@ pub(super) fn finish<const ACOS: bool, const RN: bool>(x: f64, hi: f64, lo: f64)
         return lower;
     }
     round_slow::<ACOS>(x)
+}
+
+// The half-angle reduction finds the nearest table point with integer
+// arithmetic, so it can share the kernel across rounding modes.
+#[inline(always)]
+pub(super) fn finish_half_angle<const ACOS: bool>(x: f64, hi: f64, lo: f64) -> f64 {
+    if rounds_to_nearest() {
+        hi + lo
+    } else {
+        finish::<ACOS, false>(x, hi, lo)
+    }
 }
 
 #[cold]

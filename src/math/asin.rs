@@ -11,7 +11,7 @@
 //! once. Directed rounding uses fixed-point arithmetic when the table
 //! approximation straddles a rounding boundary.
 
-use super::arc_precision::finish;
+use super::arc_precision::{finish, finish_half_angle};
 use super::invtrig_data::ASIN_G;
 use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, split_26};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
@@ -53,8 +53,13 @@ fn asin_g_dd<const HW: bool, const RN: bool>(wh: f64, wl: f64, s: f64) -> (f64, 
         (c, j) = nearest_point(wh, c, j);
         d = wh - c;
     }
+    asin_g_at::<HW>(d, wl, j.min(64))
+}
+
+#[inline(always)]
+fn asin_g_at<const HW: bool>(d: f64, wl: f64, j: usize) -> (f64, f64) {
     let d2 = d * d;
-    let g = &ASIN_G[j.min(64)];
+    let g = &ASIN_G[j];
     // G2 + G3 d + ... + G6 d^4 (Estrin).
     let q = mla::<HW>(
         d2,
@@ -109,13 +114,14 @@ pub(super) fn asin_small_dd<const HW: bool, const RN: bool>(a: f64) -> (f64, f64
 /// asin(s) for s = sqrt((1 - a) / 2), 1/2 <= a < 1, as an unevaluated sum.
 /// asin(a) = pi/2 - 2 asin(s) and acos(a) = 2 asin(s).
 #[inline(always)]
-pub(super) fn asin_half_angle_dd<const HW: bool, const RN: bool>(a: f64) -> (f64, f64) {
-    // z = (1 - a) / 2 is exact (Sterbenz, then halving); z + 2^46 is formed
-    // from a directly (one rounding of the same exact value). sqrt(z) =
-    // sh + sl, recovering sl from the square-root residual. Then asin(s) =
-    // s g(z) in double-double.
+pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
+    // z = (1 - a) / 2 is exact in every rounding mode.
     let z = (1.0 - a) * 0.5;
-    let (gh, gl) = asin_g_dd::<HW, RN>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO44));
+    // In this binade, the encoding is spaced by 2^-53. Round
+    // z * 256 = distance * 2^-46 to the nearest index, ties upwards.
+    let distance = 1.0f64.to_bits() - a.to_bits();
+    let j = ((distance + (1 << 45)) >> 46) as usize;
+    let (gh, gl) = asin_g_at::<HW>(z - (j as f64) * (1.0 / 256.0), 0.0, j.min(64));
     let sh = sqrt(z);
     // Dividing by 2 sh after the square root: dividing by 2 z while it is in
     // flight (sl = (z - sh^2) sh / (2 z)) shortened the latency a little but
@@ -158,34 +164,39 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
         // |x| < 2^-26: the correction is smaller than half an ULP.
         return round_tiny(x, x);
     }
+    if ax >= 0.5 {
+        return asin_large::<HW>(x, ax, ux);
+    }
     if rounds_to_nearest() {
-        asin_core::<HW, true>(x, ax, ux)
+        asin_small::<HW, true>(x)
     } else {
-        asin_core::<HW, false>(x, ax, ux)
+        asin_small::<HW, false>(x)
     }
 }
 
 #[inline(always)]
-fn asin_core<const HW: bool, const RN: bool>(x: f64, ax: f64, ux: u64) -> f64 {
-    if ax < 0.5 {
-        if HW && RN {
-            let p = x * x;
-            let (gh, gl) =
-                asin_g_dd::<HW, RN>(p, mul_err_approx::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
-            return mla::<HW>(x, gh, x * gl);
-        }
-        let (h, l) = asin_small_dd::<HW, RN>(x);
-        finish::<false, RN>(x, h, l)
-    } else {
-        // Apply the sign before rounding pi/2 - 2 asin(s). Since
-        // 2 asin(s) <= pi/3 < pi/2, the fast two-sum is exact.
-        let (h, l) = asin_half_angle_dd::<HW, RN>(ax);
-        let sign = ux & SIGN;
-        let scale = f64::from_bits((-2.0f64).to_bits() ^ sign);
-        let pio2_hi = f64::from_bits(PIO2_HI.to_bits() ^ sign);
-        let pio2_lo = f64::from_bits(PIO2_LO.to_bits() ^ sign);
-        let mut e = 0.0;
-        let rh = fasttwosum(pio2_hi, scale * h, &mut e);
-        finish::<false, RN>(x, rh, mla::<HW>(scale, l, e + pio2_lo))
+fn asin_small<const HW: bool, const RN: bool>(x: f64) -> f64 {
+    if HW && RN {
+        let p = x * x;
+        let (gh, gl) =
+            asin_g_dd::<HW, RN>(p, mul_err_approx::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
+        return mla::<HW>(x, gh, x * gl);
     }
+    let (h, l) = asin_small_dd::<HW, RN>(x);
+    finish::<false, RN>(x, h, l)
+}
+
+#[inline(always)]
+fn asin_large<const HW: bool>(x: f64, ax: f64, ux: u64) -> f64 {
+    // Apply the sign before rounding pi/2 - 2 asin(s). Since
+    // 2 asin(s) <= pi/3 < pi/2, the fast two-sum is exact.
+    let (h, l) = asin_half_angle_dd::<HW>(ax);
+    let sign = ux & SIGN;
+    let scale = f64::from_bits((-2.0f64).to_bits() ^ sign);
+    let pio2_hi = f64::from_bits(PIO2_HI.to_bits() ^ sign);
+    let pio2_lo = f64::from_bits(PIO2_LO.to_bits() ^ sign);
+    let mut e = 0.0;
+    let rh = fasttwosum(pio2_hi, scale * h, &mut e);
+    let rl = mla::<HW>(scale, l, e + pio2_lo);
+    finish_half_angle::<false>(x, rh, rl)
 }
