@@ -40,6 +40,10 @@ The numerical review starts at `75dcfa8`.
 - `1a9f727` starts the portable square root from a compile-time table of secants and updates the integer residual without repeated wide squares. `83f0e59` uses the stable WebAssembly SIMD square-root intrinsic when `simd128` is enabled and exercises it in CI. [Rust core SIMD square root](https://doc.rust-lang.org/core/arch/wasm32/fn.f64x2_sqrt.html)
 - `d071f7d` raises division by zero at the logarithm, power, and gamma poles and raises invalid for the negative-integer and negative-infinity `tgamma` domain errors.
 - `dbca186` rounds the last two finite `lgamma` results at run time. The two subtractions had been constant-folded, which returned the wrong value under downward and toward-zero rounding and omitted `INEXACT` in every mode.
+- `8cc7a93` raises `DIVBYZERO` for `logb(±0)` and `INVALID` for `ilogb` on zero, infinity, and NaNs. Both routines classify ordinary inputs from the exponent field.
+- `ed9dace` starts the ordinary software-FMA `hypot` square root from the input squares and orders the squares when computing their sum residual. `e5bdfc5` keeps the ordered input kernel on scalar WebAssembly, where it benchmarked faster.
+- `59a2c5f` raises `UNDERFLOW` for widely separated subnormal `hypot` arguments. It also covers upward rounding to the least normal value.
+- `ca94a25` computes the exact squared norm near the least normal `hypot` result. The integer comparison detects tininess after full-precision rounding on x86 and before rounding on AArch64. The x86 result can be normal with `UNDERFLOW` set when the rounded value in an unbounded exponent range is tiny. [Berkeley SoftFloat, underflow and tininess](https://www.jhauser.us/arithmetic/SoftFloat-3/doc/SoftFloat-FAQ.html)
 
 ## Benchmark
 
@@ -172,6 +176,17 @@ WASI release measurements under Wasmtime 36.0.2 on CPU 2 used the same input arr
 
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the same statistic for both snapshots. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
+At `ed9dace`, the ordinary software-FMA `hypot` took 6.12 ns/call for throughput and 13.79 ns/call for latency. The preceding tree took 6.61 and 16.16 ns/call, respectively, and glibc took 5.42 and 15.23 ns/call. The software-FMA throughput time for inputs from ±10^300 rose from 11.24 to 11.73 ns/call. For inputs from ±10^-310, throughput changed from 36.05 to 36.61 ns/call. Native and generic timings stayed within 3% across the three ranges.
+
+The comparison of `ca94a25` against `75dcfa8` measured the following median ordinary `hypot` times in ns/call. Glibc is in parentheses.
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| Throughput | 4.32 → 4.37 (5.62) | 4.92 → 5.10 (5.34) | 6.66 → 5.81 (5.10) |
+| Latency | 13.71 → 12.12 (15.38) | 13.21 → 12.12 (15.11) | 16.09 → 13.16 (14.38) |
+
+The `logb` and `ilogb` benchmarks used ordinary inputs from ±100 with the same indirect-call harness and glibc. After the flag fix, throughput times ranged from 2.79 to 2.91 ns/call across all builds. Glibc took 4.88 ns/call for both. `ilogb` latency increased from 4.42 to 4.65 ns/call, matching glibc.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -187,6 +202,9 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The `asin` and `acos` changes passed 50 focused MPFR runs with 100,000 cases per test in generic and `soft-fma` builds. A survey of 338,652 inputs per function matched all directed modes bit for bit in native, generic, and `soft-fma` builds. The earlier `acos` kernel reached 1.0000134 ULP. Round-to-nearest errors in the final survey reached 0.5000234 ULP for `asin` and 0.4999970 ULP for `acos`.
 - The square-root suites passed on scalar and SIMD WASI, including bit comparisons against the scalar reference around the interpolation boundaries and across 200,000 generated bit patterns and squares. Fifty focused MPFR iterations passed in both x86-64 builds with the portable kernel selected for the test.
 - The logarithm, power, and gamma pole tests check result bits and flags in all four modes. An independent test against the system glibc checked the same cases in round-to-nearest. The `lgamma` overflow survey matched MPFR bit for bit and checked the flags on 16,385 inputs per build in all four modes, with native FMA, generic, and `soft-fma`. Both 50-run `lgamma` loops passed.
+- The `logb` and `ilogb` flag regression checks signed zeros, infinities, negative quiet and signaling NaNs, and finite exponents in all four modes. The two routines passed focused 50-run MPFR loops in the generic and `soft-fma` builds.
+- The ordinary software-FMA `hypot` change passed focused 50-run MPFR loops in both builds. Its survey matched MPFR result bits and preserved the previous kernel's flags for 512,615 input pairs in all four modes. Scalar and SIMD WASI and the emulated AArch64 suites also passed.
+- The two `hypot` underflow fixes passed another 50-run MPFR loop in each build. The separate survey matched all four MPFR results on 512,615 pairs and checked 257,612 mode and input combinations around the least normal result against the IEEE tininess rule in each x86-64 build. On this system, glibc can set `UNDERFLOW` when the approximation used in its final scaling is tiny even though the exact norm falls outside that mode's tininess range.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
