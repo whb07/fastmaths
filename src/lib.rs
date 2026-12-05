@@ -5611,7 +5611,7 @@ mod tests {
         use core::hint::black_box;
         use rug::float::Round;
 
-        for bits in [
+        let mut inputs = vec![
             0x3f8c_1565_2e3b_64fa,
             0x3fe2_8a4f_5d27_b0f7,
             0x3ff9_9907_9205_552b,
@@ -5623,7 +5623,12 @@ mod tests {
             (4_294_967_296.0f64).next_down().to_bits(),
             4_294_967_296.0f64.to_bits(),
             0x4570_1a67_eb0a_5be4,
-        ] {
+        ];
+        for k in 8..=128 {
+            let x = f64::from(k) * (1.0 / 32.0);
+            inputs.extend([x.next_down().to_bits(), x.to_bits(), x.next_up().to_bits()]);
+        }
+        for bits in inputs {
             let magnitude = f64::from_bits(bits);
             for x in [magnitude, -magnitude] {
                 let reference = Float::with_val(MPFR_PREC, x).asinh();
