@@ -3029,6 +3029,36 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn log1p_rounds_across_reduction_boundaries() {
+        use rug::float::Round;
+
+        for center in [-0.5f64, -0.3125, -0.0625, 0.0625, 0.375, 0.5, 1.0] {
+            for offset in -4..=4 {
+                let x = f64::from_bits(center.to_bits().wrapping_add_signed(offset));
+                let expected = Float::with_val(MPFR_PREC, x).ln_1p();
+                for (mode, round) in [
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let actual =
+                        with_rounding_mode(mode, || fastmaths::log1p(core::hint::black_box(x)));
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_f64_round(round).to_bits(),
+                        "log1p({x}) in rounding mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn rounding_special_cases() {
         assert!(fastmaths::floor(f64::NAN).is_nan());

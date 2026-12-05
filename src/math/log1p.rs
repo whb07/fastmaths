@@ -1,11 +1,12 @@
 //! log1p(x) implementation.
 //!
 //! For |x| < 2^-4, ln's near-1 polynomial in x itself (x is the exact
-//! argument there); otherwise ln of the double-double 1 + x = h + l,
-//! ln(h) + l/h with ln(h) a double-double. A fixed-point fallback resolves
-//! directed rounding close to a representable value.
+//! argument there). The software-FMA table reduces x directly when 1 + x
+//! is in [1/2, 2). The general kernel evaluates ln(h) + l/h for h + l =
+//! 1 + x. A fixed-point fallback resolves directed rounding close to a
+//! representable value.
 
-use super::log::{ln_dd, ln_of_dd, ln1p_near1};
+use super::log::{ln_dd, ln_of_dd, ln1p_near1, log1p_table_soft};
 use super::log_precision::{finish_log1p, log1p_directed};
 use super::utils::rounds_to_nearest;
 
@@ -38,10 +39,15 @@ fn log1p_impl<const HW: bool>(x: f64) -> f64 {
         return finish_log1p(x, h, l);
     }
     if x > -1.0 && x < TWO_53 {
+        let h = 1.0 + x;
+        if !HW {
+            if let Some((hi, lo)) = log1p_table_soft(x, h) {
+                return finish_log1p(x, hi, lo);
+            }
+        }
         // 1 + x = h + l. Sterbenz covers h - 1 for h in [0.5, 2].
         // Below 0.5 the initial sum is exact, and above 2 the spacing
         // through 2^53 allows exact subtraction of 1. Then |l/h| <= 2^-52.
-        let h = 1.0 + x;
         let l = x - (h - 1.0);
         let (lh, ll) = ln_of_dd::<HW>(h, l);
         return finish_log1p(x, lh, ll);

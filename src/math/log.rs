@@ -1928,6 +1928,69 @@ pub(crate) fn ln_of_dd<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
     (lh, ll + l / h)
 }
 
+// Two binades of the logarithm table, with each center and reciprocal
+// expressed in the original scale of x for log1p.
+const LOG1P_OFFSET: u64 = 0x3fe0_0000_0000_0000;
+
+#[derive(Clone, Copy)]
+struct Log1pEntry {
+    center: f64,
+    center_lo: f64,
+    invc: f64,
+    invc_hi: f64,
+    invc_lo: f64,
+    log_hi: f64,
+    log_lo: f64,
+}
+
+const fn log1p_entry(bin: usize) -> Log1pEntry {
+    let ix = LOG1P_OFFSET + ((bin as u64) << (52 - LOG_TABLE_BITS));
+    let tmp = ix.wrapping_sub(OFF);
+    let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
+    let k = ((tmp as i64) >> 52) as i32;
+    let to_x = f64::from_bits(((1023 + k) as u64) << 52);
+    let to_z = f64::from_bits(((1023 - k) as u64) << 52);
+    let invc = f64::from_bits(LOG_INVC_U64[i]);
+    let invc_hi = f64::from_bits(LOG_INVC_U64[i] & !((1u64 << 49) - 1));
+    let clo = f64::from_bits(LOG_CLO_U64[i]);
+    Log1pEntry {
+        center: f64::from_bits(LOG_CHI_U64[i]) * to_x - 1.0,
+        center_lo: clo * to_x,
+        invc: invc * to_z,
+        invc_hi: invc_hi * to_z,
+        invc_lo: (invc - invc_hi) * to_z,
+        log_hi: (k as f64) * LN2_HI + f64::from_bits(LOG_LOGC_U64[i]),
+        log_lo: (k as f64) * LN2_LO - clo * invc,
+    }
+}
+
+static LOG1P_TABLE: [Log1pEntry; (2 * N) as usize] = {
+    let mut table = [log1p_entry(0); (2 * N) as usize];
+    let mut bin = 1;
+    while bin < table.len() {
+        table[bin] = log1p_entry(bin);
+        bin += 1;
+    }
+    table
+};
+
+/// ln(1 + x) without FMA for |x| >= 2^-4 and a rounded sum h in [1/2, 2).
+/// Use h to pick the row and reduce x directly. Subtracting the scaled
+/// center is exact by Sterbenz, so the reduction includes the low bits of
+/// 1 + x. The difference is below 2^-7 and a multiple of 2^-56. Its product
+/// with the four-bit high reciprocal is therefore exact.
+#[inline(always)]
+pub(super) fn log1p_table_soft(x: f64, h: f64) -> Option<(f64, f64)> {
+    let bin = (h.to_bits().wrapping_sub(LOG1P_OFFSET) >> (52 - LOG_TABLE_BITS)) as usize;
+    let entry = LOG1P_TABLE.get(bin)?;
+    let d = x - entry.center;
+    let r = (d - entry.center_lo) * entry.invc;
+    let a = d * entry.invc_hi;
+    let hi = entry.log_hi + a;
+    let lo = (entry.log_hi - hi + a) + (d * entry.invc_lo + entry.log_lo);
+    Some((hi, lo + eval_poly::<false>(r, r * r)))
+}
+
 /// ln(a + s + err / (2 s)) as a double-double, where s = sqrt(w) rounded,
 /// err = w - s^2 (exact via fma, plus w's low part), and `a + s` is exact as
 /// `ah + ae` (from two_sum). This is ln of a double-double whose low part is
