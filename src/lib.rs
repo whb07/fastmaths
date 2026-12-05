@@ -5425,8 +5425,12 @@ mod tests {
         for center in [
             0x3ffb_59ff_b450_828cu64, // accurate asymptotic threshold
             0x4007_1378_6d9c_7c09,    // fast asymptotic threshold
+            0x4007_8d47_fabd_22a7,    // midpoint in the exp reduction grid
+            0x400a_a449_9161_cd47,    // wrap of the exp table index
             0x4024_a42b_163f_7a7d,    // hard rounding case
+            0x4032_d6b0_99f5_5ea1,    // midpoint for a large negative exp argument
             25.0f64.to_bits(),        // separate-product cutoff
+            0x4039_d975_52aa_68fa,    // wrap near the upper end of the fast path
             0x4039_db1b_b14e_15ca,    // upper end of the fast asymptotic path
             0x403a_8b12_fc6e_4892,    // normal to subnormal
             0x403a_8f7b_fbd1_5495,    // hard subnormal rounding case

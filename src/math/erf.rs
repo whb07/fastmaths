@@ -4,6 +4,7 @@
 //! double-double arithmetic for correctly rounded results (<= 1 ULP).
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
+use super::exp::{EXP_TAB_U64, EXP_TABLE_BITS, INV_LN2_N, N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
 use super::utils::mul_err_approx;
 use super::{
     asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
@@ -50,21 +51,15 @@ fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, 
 /// FMA. The no-FMA forms (`mla`) round the polynomial terms' products
 /// separately, which adds below 2^-81 relative to the result in
 /// cr_erf_fast (the largest, C0[5] z^2 in c5, is damped by z^4 <= 2^-16)
-/// and below 2^-95 in erfc_asympt_fast (~2^-106 per cross term), against
-/// bounds of ~2^-69 and ~2^-68. The margin also covers the masked split
-/// products and the separately rounded err * |h| of erf's rounding test.
+/// and below 2^-95 in erfc's asymptotic polynomial (~2^-106 per cross
+/// term), against bounds of ~2^-69 and ~2^-67. The margin also covers
+/// the masked split products and the separately rounded err * |h| of
+/// erf's rounding test.
 /// (Every extra 1/64 sends more inputs to the accurate paths, which can
 /// use fully fused operations near rounding boundaries.)
 #[inline(always)]
 fn fast_bound<const HW: bool>(err: f64) -> f64 {
     if HW { err } else { err * (1.0 + 1.0 / 64.0) }
-}
-
-// Add a + (bh + bl), assuming |a| >= |bh|.
-#[inline(always)]
-fn fast_sum(hi: &mut f64, lo: &mut f64, a: f64, bh: f64, bl: f64) {
-    *hi = fasttwosum(a, bh, lo);
-    *lo += bl;
 }
 
 // Assuming 0 <= z <= f64::from_bits(0x4017afb48dc96626), put in h+l an approximation of erf(z).
@@ -284,44 +279,55 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
     if x >= 0.0 { h + l } else { (-h) + (-l) }
 }
 
-// Approximation for exp(x) with x = xh + xl, small magnitude.
-#[inline(always)]
-fn q_1<const HW: bool>(hi: &mut f64, lo: &mut f64, zh: f64, zl: f64) {
-    let z = zh + zl;
-    let mut q = mla::<HW>(erf_data::Q_1[4], zh, erf_data::Q_1[3]);
-    q = mla::<HW>(q, z, erf_data::Q_1[2]);
-    *hi = fasttwosum(erf_data::Q_1[1], q * z, lo);
-    d_mul::<HW>(hi, lo, zh, zl, *hi, *lo);
-    fast_sum(hi, lo, erf_data::Q_1[0], *hi, *lo);
-}
-
 // Approximate exp(xh + xl) as (hi + lo) times the returned power of two.
 #[inline(always)]
-fn exp_1<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -> f64 {
-    const INVLOG2: f64 = f64::from_bits(0x40b71547652b82fe);
-    let k = roundeven_finite(xh * INVLOG2);
-    const LOG2H: f64 = f64::from_bits(0x3f262e42fefa39ef);
-    const LOG2L: f64 = f64::from_bits(0x3bbabc9e3b39803f);
-    let mut kh = 0.0;
-    let mut kl = 0.0;
-    s_mul::<HW>(&mut kh, &mut kl, k, LOG2H, LOG2L);
-    let mut yl = 0.0;
-    let yh = fasttwosum(xh - kh, xl, &mut yl);
-    yl -= kl;
-    let k_i = k as i64;
-    let m = (k_i >> 12) + 0x3ff;
-    let i2 = ((k_i >> 6) & 0x3f) as usize;
-    let i1 = (k_i & 0x3f) as usize;
-    let t1h = erf_data::T1[i2][0];
-    let t1l = erf_data::T1[i2][1];
-    let t2h = erf_data::T2[i1][0];
-    let t2l = erf_data::T2[i1][1];
-    d_mul::<HW>(hi, lo, t2h, t2l, t1h, t1l);
-    let mut qh = 0.0;
-    let mut ql = 0.0;
-    q_1::<HW>(&mut qh, &mut ql, yh, yl);
-    d_mul::<HW>(hi, lo, *hi, *lo, qh, ql);
-    asdouble((m as u64) << 52)
+fn erfc_exp_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -> f64 {
+    // SHIFT gives t unit spacing and has zero low bits. These bits of t
+    // encode k modulo a power of two, including in directed modes.
+    let t = xh * INV_LN2_N + SHIFT;
+    let k = t - SHIFT;
+    let ki = t.to_bits();
+    let j = ki & (N - 1);
+
+    // k has at most 17 bits, so k * NEG_LN2_HI_N and its sum with xh
+    // are exact. The low term stays below 2^-29 in magnitude. When it
+    // exceeds |zh|, the sum and residual still have absolute error < 2^-79.
+    let zh = xh + k * NEG_LN2_HI_N;
+    let zl = mla::<HW>(k, NEG_LN2_LO_N, xl);
+    let mut re = 0.0;
+    let r = fasttwosum(zh, zl, &mut re);
+
+    // |r| < 0.005416, allowing one full grid step in directed modes.
+    // Keep the residuals of the linear and quadratic terms of exp(r)-1.
+    // The Taylor remainder after degree seven is below 2^-75. Rounding
+    // in the cubic and higher terms adds less than 2^-74, even when
+    // separately rounded, for total relative error below 2^-73.
+    let r2 = r * r;
+    let r2e = mul_err_approx::<HW>(r, r, r2);
+    let c5 = mla::<HW>(r, 1.0 / 5040.0, 1.0 / 720.0);
+    let c3 = mla::<HW>(r, 1.0 / 24.0, 1.0 / 6.0);
+    let rest = (r * r2) * mla::<HW>(r2, mla::<HW>(r, c5, 1.0 / 120.0), c3);
+    let mut de = 0.0;
+    let d = fasttwosum(r, 0.5 * r2, &mut de);
+    de += re + mla::<HW>(r, re, 0.5 * r2e) + rest;
+
+    let tail = asdouble(EXP_TAB_U64[2 * j as usize]);
+    // Restore the table entry's significand. Its tail is relative to scale.
+    let scale = asdouble(EXP_TAB_U64[2 * j as usize + 1] + (j << (52 - EXP_TABLE_BITS)));
+    de += mla::<HW>(tail, d, tail);
+    let residual = if HW {
+        *hi = mla::<HW>(scale, d, scale);
+        mla::<HW>(scale, d, scale - *hi)
+    } else {
+        let mut ph = 0.0;
+        let mut pl = 0.0;
+        a_mul_fast::<HW>(&mut ph, &mut pl, scale, d);
+        let mut e = 0.0;
+        *hi = fasttwosum(scale, ph, &mut e);
+        e + pl
+    };
+    *lo = mla::<HW>(scale, de, residual);
+    asdouble(((ki >> EXP_TABLE_BITS) + 0x3ff) << 52)
 }
 
 // Retain fused cross terms when a rounding-boundary check needs their
@@ -395,7 +401,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     let mut uh = 0.0;
     let mut ul = 0.0;
     a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
-    let scale = exp_1::<HW>(&mut eh, &mut el, -uh, -ul);
+    let scale = erfc_exp_fast::<HW>(&mut eh, &mut el, -uh, -ul);
     let yh = 1.0 / x;
     let yl = yh * residual::<HW>(x, yh, 1.0);
     const THRESHOLD: [f64; 6] = [
@@ -448,8 +454,11 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
     zl += *l + p[1];
     d_mul::<HW>(&mut uh, &mut ul, zh, zl, yh, yl);
     d_mul::<HW>(h, l, uh, ul, eh, el);
+    // Add 2^-71 to the previous bound to cover the change in the
+    // exponential approximation. Both use compensated table products
+    // and have relative error below 2^-72.
     (
-        fast_bound::<HW>(f64::from_bits(0x3bbd900000000000)) * *h,
+        fast_bound::<HW>(f64::from_bits(0x3bbf900000000000)) * *h,
         scale,
     )
 }
