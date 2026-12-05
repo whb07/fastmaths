@@ -3274,9 +3274,8 @@ mod tests {
 
     /// Reported trig inputs in the directed rounding modes (huge arguments,
     /// near multiples of pi/2, a panic report): sin, cos, tan and both
-    /// halves of sincos within 1.05 ULP of the exact value (MPFR), and at
-    /// most one step from the round-to-nearest result (which any result
-    /// within 1.05 ULP is).
+    /// halves of sincos within 0.6 ULP of the exact value (MPFR), and at
+    /// most one step from the round-to-nearest result.
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
