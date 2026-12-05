@@ -40,14 +40,9 @@ fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, 
     *lo = mla::<HW>(al, bh, *lo);
 }
 
-/// A fast path's error bound, enlarged by 1/64 (2^-75 relative) without
-/// FMA. The no-FMA forms (`mla`) round the polynomial terms' products
-/// separately, which adds below 2^-81 relative to the result in
-/// cr_erf_fast (the largest, C0[5] z^2 in c5, is damped by z^4 <= 2^-16)
-/// against a bound of ~2^-69. The margin also covers the masked split
-/// products and the separately rounded err * |h| of erf's rounding test.
-/// (Every extra 1/64 sends more inputs to the accurate paths, which can
-/// use fully fused operations near rounding boundaries.)
+/// Bound the small-argument polynomial's error. Without FMA, the
+/// separately rounded products add less than 2^-81 relative to erf.
+/// The extra 1/64 also covers the split products and scaling the bound.
 #[inline(always)]
 fn fast_bound<const HW: bool>(err: f64) -> f64 {
     if HW { err } else { err * (1.0 + 1.0 / 64.0) }
@@ -55,7 +50,7 @@ fn fast_bound<const HW: bool>(err: f64) -> f64 {
 
 // Assuming 0 <= z <= f64::from_bits(0x4017afb48dc96626), put in h+l an approximation of erf(z).
 // Return an absolute error bound for h + l.
-fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
+fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, z: f64) -> f64 {
     if z < 0.0625 {
         let mut z2h = 0.0;
         let mut z2l = 0.0;
@@ -79,45 +74,7 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000)) * *h;
     }
 
-    if !HW {
-        return erf_table_soft(h, l, z);
-    }
-
-    // z >= 0, so truncation gives the index. The subtraction leaves an exact
-    // offset from the center of the bin, with |z| <= 1/32.
-    let i = (16.0 * z) as usize;
-    let v = i as f64;
-    z = (z - 0.03125) - 0.0625 * v;
-    let c = &erf_data::C[i - 1];
-    let z2 = z * z;
-    let z4 = z2 * z2;
-    let c9 = mla::<HW>(c[12], z, c[11]);
-    let c7 = mla::<HW>(c[10], z, c[9]);
-    let c5 = mla::<HW>(c[8], z, c[7]);
-    let mut c3l = 0.0;
-    let mut c3h = fasttwosum(c[5], z * c[6], &mut c3l);
-    let c7 = mla::<HW>(c9, z2, c7);
-    let mut tl = 0.0;
-    let c3h0 = c3h;
-    c3h = fasttwosum(c3h0, c5 * z2, &mut tl);
-    c3l += tl;
-    let c3h1 = c3h;
-    c3h = fasttwosum(c3h1, c7 * z4, &mut tl);
-    c3l += tl;
-    let mut th = 0.0;
-    let mut tl2 = 0.0;
-    a_mul_fast::<HW>(&mut th, &mut tl2, z, c3h);
-    let mut c2l = 0.0;
-    let c2h = fasttwosum(c[4], th, &mut c2l);
-    c2l += mla::<HW>(z, c3l, tl2);
-    a_mul_fast::<HW>(&mut th, &mut tl2, z, c2h);
-    *h = fasttwosum(c[2], th, l);
-    *l += tl2 + mla::<HW>(z, c2l, c[3]);
-    a_mul_fast::<HW>(&mut th, &mut tl2, z, *h);
-    tl2 = mla::<HW>(z, *l, tl2);
-    *h = fasttwosum(c[0], th, l);
-    *l += tl2 + c[1];
-    fast_bound::<HW>(f64::from_bits(0x3ba1100000000000)) * *h
+    erf_table::<HW>(h, l, z)
 }
 
 // For |z| < 1/8, assuming z >= 2^-61, thus no underflow can occur.
@@ -274,7 +231,7 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
 }
 
 #[inline(always)]
-fn erf_table_soft(h: &mut f64, l: &mut f64, x: f64) -> f64 {
+fn erf_table<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     let i = (16.0 * x) as u32;
     let center = 0.03125 + 0.0625 * f64::from(i);
     let z = x - center;
@@ -284,18 +241,27 @@ fn erf_table_soft(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     let xh = f64::from_bits(x.to_bits() & (!0u64 << 27));
     let zh = xh - center;
     let zl = x - xh;
-    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] = erf_data::C_SOFT[i as usize - 1];
+    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] = erf_data::C_GRID[i as usize - 1];
     let z2 = z * z;
     let z4 = z2 * z2;
-    let p2 = c2 + z * c3;
-    let p4 = c4 + z * c5;
-    let p6 = c6 + z * c7;
-    let p8 = c8 + z * c9;
-    let lower = p2 + z2 * p4;
-    let upper = p6 + (z2 * p8 + z4 * c10);
-    let tail = z2 * (lower + z4 * upper);
+    let p2 = mla::<HW>(z, c3, c2);
+    let p4 = mla::<HW>(z, c5, c4);
+    let p6 = mla::<HW>(z, c7, c6);
+    let p8 = mla::<HW>(z, c9, c8);
+    let lower = mla::<HW>(z2, p4, p2);
+    let upper = if HW {
+        mla::<HW>(z4, c10, mla::<HW>(z2, p8, p6))
+    } else {
+        p6 + (z2 * p8 + z4 * c10)
+    };
+    let tail = z2 * mla::<HW>(z4, upper, lower);
     *h = c0 + c1 * zh;
-    *l = (c0l + (c1 * zl + c1l * z)) + tail;
+    let linear_low = if HW {
+        mla::<HW>(c1, zl, mla::<HW>(c1l, z, c0l))
+    } else {
+        c0l + (c1 * zl + c1l * z)
+    };
+    *l = linear_low + tail;
 
     // The terms after the quadratic total less than 0.14*|c2*z²|.
     // The terms of degree 2 through 10 pass through at most 5, 6, 7, 8,
@@ -579,8 +545,8 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
 // Return the absolute error bound in the working scale and the factor
 // that restores the result's magnitude.
 fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
-    if !HW && x <= ERFCX_START && x.abs() >= 0.0625 {
-        let err = erf_table_soft(h, l, x.abs());
+    if (!HW || x < 0.0) && x <= ERFCX_START && x.abs() >= 0.0625 {
+        let err = erf_table::<HW>(h, l, x.abs());
         // 1 ± h is exact on the same grid as h.
         if x < 0.0 {
             *h += 1.0;

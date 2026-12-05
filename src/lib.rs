@@ -5939,8 +5939,14 @@ mod tests {
     ))]
     #[test]
     fn erf_erfc_round_at_polynomial_bins() {
+        use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;
         use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let inexact = 1 << 5;
+        #[cfg(target_arch = "aarch64")]
+        let inexact = 1 << 4;
 
         let modes = [
             (FE_TONEAREST, Round::Nearest),
@@ -5959,9 +5965,15 @@ mod tests {
                     let erf = exact.clone().erf();
                     let erfc = exact.erfc();
                     for (mode, round) in modes {
-                        let (got_erf, got_erfc) = with_rounding_mode(mode, || {
-                            (fastmaths::erf(black_box(x)), fastmaths::erfc(black_box(x)))
-                        });
+                        let ((got_erf, erf_flags), (got_erfc, erfc_flags)) =
+                            with_rounding_mode(mode, || {
+                                (
+                                    with_ieee_flags(|| fastmaths::erf(black_box(x))),
+                                    with_ieee_flags(|| fastmaths::erfc(black_box(x))),
+                                )
+                            });
+                        assert_eq!(erf_flags, inexact, "erf({x}) in mode {mode:#x}");
+                        assert_eq!(erfc_flags, inexact, "erfc({x}) in mode {mode:#x}");
                         assert_eq!(
                             got_erf.to_bits(),
                             erf.to_f64_round(round).to_bits(),

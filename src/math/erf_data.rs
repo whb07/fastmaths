@@ -1427,7 +1427,7 @@ pub const C: &[[f64; 13]] = &[
 
 // Keep the polynomial in C and move the first two high coefficients to
 // multiples of 2^-51 and 2^-22. Their residuals retain the discarded bits.
-pub(super) static C_SOFT: [[f64; 13]; C.len()] = {
+pub(super) static C_GRID: [[f64; 13]; C.len()] = {
     const CONSTANT_SCALE: f64 = (1u64 << 51) as f64;
     const LINEAR_SCALE: f64 = (1u32 << 22) as f64;
     let mut table = [[0.0; 13]; C.len()];
