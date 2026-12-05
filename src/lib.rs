@@ -6859,6 +6859,39 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn exact_decimal_powers_in_every_mode() {
+        use core::hint::black_box;
+        for n in 0..=22 {
+            let power = 10u128.pow(n) as f64;
+            let n = f64::from(n);
+            for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                with_rounding_mode(mode, || {
+                    for (name, f, arg, expected) in [
+                        ("exp10", fastmaths::exp10 as fn(f64) -> f64, n, power),
+                        ("log10", fastmaths::log10, power, n),
+                    ] {
+                        #[cfg(target_arch = "x86_64")]
+                        let (got, flags) =
+                            crate::math::test_fenv::with_ieee_flags(|| f(black_box(arg)));
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let (got, flags) = (f(black_box(arg)), 0);
+                        assert_eq!(
+                            got.to_bits(),
+                            expected.to_bits(),
+                            "{name}({arg:e}) in {mode:#x}"
+                        );
+                        assert_eq!(flags, 0, "{name}({arg:e}) in {mode:#x}");
+                    }
+                });
+            }
+        }
+    }
+
     /// Results beyond the range round in the current mode: an overflow to
     /// ±DBL_MAX where the mode rounds toward zero, else ±inf; a nonzero
     /// result below the subnormals to ±2^-1074 where it rounds away from

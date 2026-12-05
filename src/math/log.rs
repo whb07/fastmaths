@@ -1612,6 +1612,21 @@ const LOG10_2_LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
 const K1_LO: u64 = 0x3fd6_0000_0000_0000;
 const K1_HI: u64 = 0x4006_0000_0000_0000;
 
+// Each exact power of ten lands in a different row of the log table.
+// log10(1) is handled separately in the near-one path.
+const LOG10_EXACT: [u64; N as usize] = {
+    let mut table = [0; N as usize];
+    let mut n = 1;
+    while n < super::exp10::POWERS_OF_TEN.len() {
+        let ix = super::exp10::POWERS_OF_TEN[n].to_bits();
+        let i = ((ix.wrapping_sub(OFF) >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
+        assert!(table[i] == 0);
+        table[i] = ix;
+        n += 1;
+    }
+    table
+};
+
 /// Marks the enclosing branch as the less likely one, so that the common
 /// path (|k| >= 2) is laid out first.
 #[cold]
@@ -1670,6 +1685,12 @@ fn log_b_table<const HW: bool, const TEN: bool, const ACC: bool>(ix: u64) -> f64
     let tmp = ix.wrapping_sub(OFF);
     let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
+    if TEN && !ACC && ix == LOG10_EXACT[i] {
+        // For x = 10^n, e = floor(n * log2(10)). Over these 22 binades,
+        // the inverse map is n = floor(e * 77 / 256) + 1.
+        let e = (ix >> 52) as u32 - 1023;
+        return f64::from(((e * 77) >> 8) + 1);
+    }
     if !TEN && ix << 12 == 0 {
         return k as f64; // log2(2^k), exact (and without INEXACT)
     }

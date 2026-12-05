@@ -28,12 +28,30 @@ const OFLOW_BOUND: f64 = f64::from_bits(0x4073_4413_509f_79ff);
 const UFLOW_BOUND: f64 = -350.0;
 const TINY_BOUND: f64 = f64::from_bits(0x3c70_0000_0000_0000);
 
+// 10^n = 5^n * 2^n is exactly representable through n = 22 because 5^22
+// fits in 53 bits. Every larger nonnegative integer power needs more bits.
+pub(super) const POWERS_OF_TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+#[cold]
+#[inline(never)]
+fn exact_power(x: f64) -> Option<f64> {
+    if !(1.0..=22.0).contains(&x) {
+        return None;
+    }
+    let n = x as i32;
+    (f64::from(n) == x).then_some(POWERS_OF_TEN[n as usize])
+}
+
 /// 10^x.
 #[inline(always)]
 pub fn exp10(x: f64) -> f64 {
     // One test for everything unusual: |x| < 2^-56, |x| >= 256, inf or NaN
     // (the over/underflow bounds ~308.25 and -350 both lie beyond 256).
-    let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;
+    let ix = f64_to_bits(x);
+    let abstop = ((ix >> 52) & 0x7ff) as u32;
     if abstop.wrapping_sub(0x3c7) >= 0x407 - 0x3c7 {
         if !x.is_finite() {
             return if x.is_nan() {
@@ -52,6 +70,14 @@ pub fn exp10(x: f64) -> f64 {
         }
         if x < UFLOW_BOUND {
             return super::underflow(false);
+        }
+    }
+
+    // Every integer from 1 to 22 has at least 48 trailing zero bits. Check
+    // for an exact result before the reduction so it cannot raise INEXACT.
+    if ix << 16 == 0 {
+        if let Some(power) = exact_power(x) {
+            return power;
         }
     }
 
