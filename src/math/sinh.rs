@@ -114,7 +114,21 @@ fn sinh_tiny(x: f64) -> f64 {
 
 #[inline(always)]
 fn signed_sum(hi: f64, lo: f64, sign: u64) -> f64 {
-    f64::from_bits(hi.to_bits() ^ sign) + f64::from_bits(lo.to_bits() ^ sign)
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_xor_pd};
+        // SAFETY: SSE2 is part of the x86_64 baseline. Keep the low part
+        // in an FP register while applying the sign before the addition.
+        unsafe {
+            let sign = _mm_set_sd(f64::from_bits(sign));
+            _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(hi), sign))
+                + _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(lo), sign))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        f64::from_bits(hi.to_bits() ^ sign) + f64::from_bits(lo.to_bits() ^ sign)
+    }
 }
 
 /// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows
