@@ -24,9 +24,6 @@ const POW_LOG_A: [f64; 7] = [
     f64::from_bits(0x3ff0_002b_8b26_3fc3),
 ];
 
-#[cfg(target_arch = "x86_64")]
-use super::fma_hw as fma_f64;
-
 const POW_LOG_INVC: [u64; 128] = [
     0x3ff6a00000000000u64,
     0x3ff6800000000000u64,
@@ -563,9 +560,8 @@ fn log_inline_generic(ix: u64, tail: &mut f64) -> f64 {
     y
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn log_inline_fma(ix: u64, tail: &mut f64) -> f64 {
+#[inline(always)]
+fn log_inline_fma(ix: u64, tail: &mut f64) -> f64 {
     let tmp = ix.wrapping_sub(POW_LOG_OFF);
     let i = ((tmp >> (52 - POW_LOG_TABLE_BITS)) & (POW_LOG_N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
@@ -577,7 +573,7 @@ unsafe fn log_inline_fma(ix: u64, tail: &mut f64) -> f64 {
     let logc = f64_from_bits(POW_LOG_LOGC[i]);
     let logctail = f64_from_bits(POW_LOG_LOGCTAIL[i]);
 
-    let r = unsafe { fma_f64(z, invc, -1.0) };
+    let r = super::fma_t::<true>(z, invc, -1.0);
 
     let t1 = kd * LN2_HI + logc;
     let t2 = t1 + r;
@@ -589,7 +585,7 @@ unsafe fn log_inline_fma(ix: u64, tail: &mut f64) -> f64 {
     let ar3 = r * ar2;
 
     let hi = t2 + ar2;
-    let lo3 = unsafe { fma_f64(ar, r, -ar2) };
+    let lo3 = super::mul_err::<true>(ar, r, ar2);
     let lo4 = t2 - hi + ar2;
 
     let p = ar3
@@ -613,41 +609,37 @@ fn mul_log_generic(y: f64, hi: f64, lo: f64) -> (f64, f64) {
     (ehi, elo)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fma")]
-unsafe fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
+#[inline(always)]
+fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
     let ehi = y * hi;
-    let elo = y * lo + unsafe { fma_f64(y, hi, -ehi) };
+    let elo = y * lo + super::mul_err::<true>(y, hi, ehi);
     (ehi, elo)
 }
 
-#[inline]
-fn pow_exp_generic(ix: u64, y: f64, negative: bool) -> f64 {
-    let mut lo = 0.0;
-    let hi = log_inline_generic(ix, &mut lo);
-    let (ehi, elo) = mul_log_generic(y, hi, lo);
-    super::exp::exp_with_tail::<false>(ehi, elo, negative)
-}
-
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "fma")]
 unsafe fn pow_exp_fma(ix: u64, y: f64, negative: bool) -> f64 {
+    pow_exp_impl::<true>(ix, y, negative)
+}
+
+#[inline(always)]
+fn pow_exp_impl<const HW: bool>(ix: u64, y: f64, negative: bool) -> f64 {
     let mut lo = 0.0;
-    let hi = unsafe { log_inline_fma(ix, &mut lo) };
-    let (ehi, elo) = unsafe { mul_log_fma(y, hi, lo) };
-    super::exp::exp_with_tail::<true>(ehi, elo, negative)
+    let (ehi, elo) = if HW {
+        let hi = log_inline_fma(ix, &mut lo);
+        mul_log_fma(y, hi, lo)
+    } else {
+        let hi = log_inline_generic(ix, &mut lo);
+        mul_log_generic(y, hi, lo)
+    };
+    super::exp::exp_with_tail::<HW>(ehi, elo, negative)
 }
 
 /// |x|^y for the positive, normalized encoding `ix`. Apply the result's
 /// sign inside exp so that it rounds in the right direction.
 #[inline]
 fn pow_exp(ix: u64, y: f64, negative: bool) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    if super::fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { pow_exp_fma(ix, y, negative) };
-    }
-    pow_exp_generic(ix, y, negative)
+    dispatch_fma!(pow_exp_impl, pow_exp_fma, ix, y, negative)
 }
 
 /// Encode a positive finite nonzero base for the logarithm reduction,
