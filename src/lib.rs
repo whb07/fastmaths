@@ -5352,6 +5352,7 @@ mod tests {
             0x4007_1378_6d9c_7c09,    // fast asymptotic threshold
             0x4024_a42b_163f_7a7d,    // hard rounding case
             25.0f64.to_bits(),        // separate-product cutoff
+            0x4039_db1b_b14e_15ca,    // upper end of the fast asymptotic path
             0x403a_8b12_fc6e_4892,    // normal to subnormal
             0x403a_8f7b_fbd1_5495,    // hard subnormal rounding case
             0x403b_39dc_41e4_8bfd,    // round-to-nearest underflow to zero
@@ -5379,15 +5380,21 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn erfc_hard_subnormal_raises_underflow() {
+    fn erfc_raises_underflow_only_for_tiny_results() {
         use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;
 
-        let x = f64::from_bits(0x403a_8f7b_fbd1_5495);
-        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
-            let (_, flags) =
-                with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::erfc(black_box(x))));
-            assert_eq!(flags, 0x30, "erfc({x}) in rounding mode {mode:#x}");
+        for (bits, expected) in [
+            (0x4039_d995_1ddf_7fb3, 0x20),
+            (0x4039_db13_d61f_33f8, 0x20),
+            (0x403a_8f7b_fbd1_5495, 0x30),
+        ] {
+            let x = f64::from_bits(bits);
+            for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                let (_, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::erfc(black_box(x))));
+                assert_eq!(flags, expected, "erfc({x}) in rounding mode {mode:#x}");
+            }
         }
     }
 

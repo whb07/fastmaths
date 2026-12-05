@@ -16,9 +16,7 @@ const INF_BITS: u64 = f64::INFINITY.to_bits();
 // Multiply exactly a and b, such that *hi + *lo = a * b. Without FMA this is
 // Dekker's product, exact for every call here: no operand reaches 2^995, and
 // the products are far enough from underflow (ulp(a) ulp(b) >= 2^-1074) that
-// the split halves' products are exact too, except in erfc's last products
-// for results below ~2^-969, where the low parts underflow (and raise
-// UNDERFLOW) with or without FMA anyway.
+// the split halves' products are exact too.
 #[inline(always)]
 fn a_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
     *hi = a * b;
@@ -55,17 +53,6 @@ fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, 
     a_mul_fast::<HW>(hi, lo, ah, bh);
     *lo = mla::<HW>(ah, bl, *lo);
     *lo = mla::<HW>(al, bh, *lo);
-}
-
-// d_mul with every operation fused (the software fma without FMA), for
-// operands so small that Dekker's product would underflow.
-#[cold]
-#[inline(never)]
-fn d_mul_fused<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, bl: f64) {
-    *hi = ah * bh;
-    *lo = fma_t::<HW>(ah, bh, -*hi);
-    *lo = fma_t::<HW>(ah, bl, *lo);
-    *lo = fma_t::<HW>(al, bh, *lo);
 }
 
 /// A fast path's error bound, enlarged by 1/64 (2^-75 relative) without
@@ -317,9 +304,9 @@ fn q_1<const HW: bool>(hi: &mut f64, lo: &mut f64, zh: f64, zl: f64) {
     fast_sum(hi, lo, erf_data::Q_1[0], *hi, *lo);
 }
 
-// Approximation of exp(x) where x = xh + xl.
+// Approximate exp(xh + xl) as (hi + lo) times the returned power of two.
 #[inline(always)]
-fn exp_1<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) {
+fn exp_1<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) -> f64 {
     const INVLOG2: f64 = f64::from_bits(0x40b71547652b82fe);
     let k = roundeven_finite(xh * INVLOG2);
     const LOG2H: f64 = f64::from_bits(0x3f262e42fefa39ef);
@@ -343,9 +330,7 @@ fn exp_1<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) {
     let mut ql = 0.0;
     q_1::<HW>(&mut qh, &mut ql, yh, yl);
     d_mul::<HW>(hi, lo, *hi, *lo, qh, ql);
-    let df = asdouble((m as u64) << 52);
-    *hi *= df;
-    *lo *= df;
+    asdouble((m as u64) << 52)
 }
 
 // Retain fused cross terms when a rounding-boundary check needs their
@@ -405,20 +390,21 @@ fn exp_accurate<const HW: bool, const FUSED: bool>(
     *e = k;
 }
 
-// Fast asymptotic erfc for large x.
+// Fast asymptotic erfc for large x. Defer the exponential's power-of-two
+// scaling so low terms stay normal through the rounding check.
 #[inline(always)]
-fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
+fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     if x >= f64::from_bits(0x4039db1bb14e15ca) {
         *h = 0.0;
         *l = 0.0;
-        return 1.0;
+        return (1.0, 1.0);
     }
     let mut eh = 0.0;
     let mut el = 0.0;
     let mut uh = 0.0;
     let mut ul = 0.0;
     a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
-    exp_1::<HW>(&mut eh, &mut el, -uh, -ul);
+    let scale = exp_1::<HW>(&mut eh, &mut el, -uh, -ul);
     let yh = 1.0 / x;
     let yl = yh * residual::<HW>(x, yh, 1.0);
     const THRESHOLD: [f64; 6] = [
@@ -470,29 +456,23 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     zh = fasttwosum(p[0], *h, &mut zl);
     zl += *l + p[1];
     d_mul::<HW>(&mut uh, &mut ul, zh, zl, yh, yl);
-    if !HW && eh < f64::from_bits(0x07b0_0000_0000_0000) {
-        // e^-x^2 < 2^-900 (x > ~25): the split products and the cross terms
-        // of the last product would underflow and raise UNDERFLOW for still
-        // normal results, so keep it fused (as glibc's core-math does).
-        d_mul_fused::<HW>(h, l, uh, ul, eh, el);
-    } else {
-        d_mul::<HW>(h, l, uh, ul, eh, el);
-    }
-    if *h >= f64::from_bits(0x044151b9a3fdd5c9) {
-        return fast_bound::<HW>(f64::from_bits(0x3bbd900000000000)) * *h;
-    }
-    f64::from_bits(0x0010000000000000)
+    d_mul::<HW>(h, l, uh, ul, eh, el);
+    (
+        fast_bound::<HW>(f64::from_bits(0x3bbd900000000000)) * *h,
+        scale,
+    )
 }
 
-// Fast path for erfc, returning absolute error bound.
-fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
+// Return the absolute error bound in the working scale and the factor
+// that restores the result's magnitude.
+fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     if x < 0.0 {
         let mut err = cr_erf_fast::<HW>(h, l, -x);
         err *= *h;
         let mut t = 0.0;
         *h = fasttwosum(1.0, *h, &mut t);
         *l += t;
-        return err + f64::from_bits(0x3994000000000000);
+        return (err + f64::from_bits(0x3994000000000000), 1.0);
     }
     const THRESHOLD1: f64 = f64::from_bits(0x400713786d9c7c09);
     if x <= THRESHOLD1 {
@@ -502,9 +482,9 @@ fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
         *h = fasttwosum(1.0, -*h, &mut t);
         *l = t - *l;
         if x >= f64::from_bits(0x3fde861fbb24c00a) {
-            return err;
+            return (err, 1.0);
         }
-        return err + f64::from_bits(0x3974000000000000);
+        return (err + f64::from_bits(0x3974000000000000), 1.0);
     }
     erfc_asympt_fast::<HW>(h, l, x)
 }
@@ -720,11 +700,12 @@ fn erfc_impl<const HW: bool>(x: f64) -> f64 {
     }
     let mut h = 0.0;
     let mut l = 0.0;
-    let err = cr_erfc_fast::<HW>(&mut h, &mut l, x);
+    let (err, scale) = cr_erfc_fast::<HW>(&mut h, &mut l, x);
     let left = h + (l - err);
     let right = h + (l + err);
     if left == right {
-        return left;
+        // The fast path's cutoff keeps the final result normal.
+        return left * scale;
     }
     cr_erfc_accurate::<HW>(x)
 }
