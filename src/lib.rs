@@ -6970,6 +6970,33 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn directed_rounding_preserves_hyperbolic_signs_and_tiny_results() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        let tiny = pow2(-60);
+        for (mode, round) in [
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ] {
+            for x in [-710.0, -25.0, -2.0, -tiny, tiny] {
+                let want = Float::with_val(MPFR_PREC, x).sinh().to_f64_round(round);
+                let got = with_rounding_mode(mode, || fastmaths::sinh(black_box(x)));
+                assert_eq!(got.to_bits(), want.to_bits(), "sinh({x:e}) in {mode:#x}");
+            }
+            let want = Float::with_val(MPFR_PREC, tiny).cosh().to_f64_round(round);
+            let got = with_rounding_mode(mode, || fastmaths::cosh(black_box(tiny)));
+            assert_eq!(got.to_bits(), want.to_bits(), "cosh({tiny:e}) in {mode:#x}");
+        }
+    }
+
     /// Results beyond the range round in the current mode: an overflow to
     /// ±DBL_MAX where the mode rounds toward zero, else ±inf; a nonzero
     /// result below the subnormals to ±2^-1074 where it rounds away from

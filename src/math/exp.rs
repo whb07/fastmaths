@@ -435,11 +435,6 @@ fn exp_impl<const HW: bool>(x: f64) -> f64 {
     exp_core::<HW, true, false>(x, 0.0, false)
 }
 
-#[inline(always)]
-fn exp_nontiny_impl<const HW: bool>(x: f64) -> f64 {
-    exp_core::<HW, false, false>(x, 0.0, false)
-}
-
 /// e^(x + xtail), negated if `negative`, for pow: |xtail| is tiny relative
 /// to x, and the caller has handled |x| < 2^-54.
 #[inline(always)]
@@ -451,12 +446,6 @@ pub(crate) fn exp_with_tail<const HW: bool>(x: f64, xtail: f64, negative: bool) 
 #[target_feature(enable = "fma")]
 unsafe fn exp_fma(x: f64) -> f64 {
     exp_impl::<true>(x)
-}
-
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[target_feature(enable = "fma")]
-unsafe fn exp_nontiny_fma(x: f64) -> f64 {
-    exp_nontiny_impl::<true>(x)
 }
 
 /// e^x as a double-double `hi + lo` (relative error ~2^-60), for
@@ -529,13 +518,12 @@ pub fn exp(x: f64) -> f64 {
     dispatch_fma!(exp_impl, exp_fma, x)
 }
 
-/// `exp` for internal callers that never pass |x| < 2^-54 (which would
-/// raise a spurious UNDERFLOW here): skips the tiny-x test, which otherwise
-/// keeps LLVM from simplifying the range checks in the caller's context.
+/// Signed exp for callers that have screened inputs with |x| < 2^-54.
+/// Apply the sign before rounding so negative outputs use the caller's mode.
 #[inline(always)]
-pub(crate) fn exp_nontiny(x: f64) -> f64 {
+pub(super) fn exp_nontiny<const HW: bool>(x: f64, negative: bool) -> f64 {
     debug_assert!(x.is_nan() || x.abs() >= f64::from_bits(0x3c90_0000_0000_0000));
-    dispatch_fma!(exp_nontiny_impl, exp_nontiny_fma, x)
+    exp_with_tail::<HW>(x, -0.0, negative)
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 //! double-double; up to the overflow threshold: e^|x| / 2, computed without
 //! overflowing near the threshold.
 
-use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny as exp};
+use super::arch::{Rounding, rounding_mode};
+use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny};
 use super::{fasttwosum, mla, mul_err, residual, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -53,7 +54,7 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
     }
     let ax = f64::from_bits(ax_bits);
     if ax < TINY {
-        return x;
+        return sinh_tiny(x);
     }
     if ax < 1.0 {
         // Odd Taylor series x + x^3 P(x^2), truncated after x^21/21! (next
@@ -86,19 +87,34 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         let inv = 1.0 / eh;
         let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
         let (dh, dl) = two_sum(eh, -inv);
-        let s = 0.5 * (dh + (dl + (el - inv_lo)));
-        return if x.is_sign_negative() { -s } else { s };
+        return 0.5 * signed_sum(dh, dl + (el - inv_lo), ux & SIGN_MASK);
     }
     if ax <= EXP_HI {
-        let e = exp(ax);
-        let s = 0.5 * e;
-        return if x.is_sign_negative() { -s } else { s };
+        return 0.5 * exp_nontiny::<HW>(ax, x.is_sign_negative());
     }
     if ax <= SINH_OVERFLOW {
-        let s = half_exp_near_overflow::<HW>(ax);
-        return if x.is_sign_negative() { -s } else { s };
+        return half_exp_near_overflow::<HW>(ax, ux & SIGN_MASK);
     }
     super::overflow(x.is_sign_negative())
+}
+
+#[cold]
+#[inline(never)]
+fn sinh_tiny(x: f64) -> f64 {
+    if x == 0.0 {
+        return x;
+    }
+    // The exact result is less than half an ULP farther from zero than x.
+    let away = matches!(
+        (x.is_sign_negative(), rounding_mode()),
+        (false, Rounding::Up) | (true, Rounding::Down)
+    );
+    f64::from_bits(x.to_bits() + u64::from(away))
+}
+
+#[inline(always)]
+fn signed_sum(hi: f64, lo: f64, sign: u64) -> f64 {
+    f64::from_bits(hi.to_bits() ^ sign) + f64::from_bits(lo.to_bits() ^ sign)
 }
 
 /// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows
@@ -109,7 +125,7 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
 /// ~0.5 ULP).
 #[cold]
 #[inline(never)]
-pub(super) fn half_exp_near_overflow<const HW: bool>(ax: f64) -> f64 {
+pub(super) fn half_exp_near_overflow<const HW: bool>(ax: f64, sign: u64) -> f64 {
     let (h, l) = exp_dd_scaled::<HW>(ax, -2);
-    2.0 * (h + l)
+    2.0 * signed_sum(h, l, sign)
 }

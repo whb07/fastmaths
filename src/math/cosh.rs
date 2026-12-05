@@ -3,9 +3,10 @@
 //! |x| < 22: (e^x + e^-x) / 2 with e^x as a double-double; beyond that e^|x| / 2,
 //! shared with sinh near the overflow threshold. Even: cosh(-x) = cosh(x).
 
-use super::exp::{exp_dd, exp_nontiny as exp};
+use super::arch::{Rounding, rounding_mode};
+use super::exp::{exp_dd, exp_nontiny};
 use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
-use super::{residual, two_sum};
+use super::{fasttwosum, residual};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
 const EXP_HI: f64 = 709.782_712_893_384;
@@ -35,10 +36,11 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
         return if ux > EXP_MASK { x + x } else { f64::INFINITY };
     }
     if ux < TINY_BITS {
-        // x*x/2 < 2^-111 below 2^-55: return 1 directly (as glibc does) so
-        // x * x cannot raise a spurious UNDERFLOW.
+        // x*x/2 < 2^-111 below 2^-55. Select the rounded result directly
+        // so x * x cannot raise a spurious UNDERFLOW.
         if ux < TINY_SQ_SAFE_BITS {
-            return 1.0;
+            let up = ux != 0 && rounding_mode() == Rounding::Up;
+            return f64::from_bits(1.0f64.to_bits() + u64::from(up));
         }
         return 1.0 + x * x * 0.5;
     }
@@ -50,16 +52,17 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
         let (eh, el) = exp_dd::<HW>(ax);
         let inv = 1.0 / eh;
         let inv_lo = (residual::<HW>(inv, eh, 1.0) - inv * el) * inv;
-        let (sh, sl) = two_sum(eh, inv);
+        let mut sl = 0.0;
+        let sh = fasttwosum(eh, inv, &mut sl);
         return 0.5 * (sh + (sl + (el + inv_lo)));
     }
     if ax < EXP_HI {
-        return 0.5 * exp(ax);
+        return 0.5 * exp_nontiny::<HW>(ax, false);
     }
     // e^ax overflows from EXP_HI on, but 0.5 * e^ax stays finite up to
     // SINH_OVERFLOW (~710.4759); there cosh(x) == |sinh(x)| in double precision.
     if ax <= SINH_OVERFLOW {
-        return half_exp_near_overflow::<HW>(ax);
+        return half_exp_near_overflow::<HW>(ax, 0);
     }
     super::overflow(false)
 }
