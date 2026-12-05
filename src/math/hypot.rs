@@ -1,7 +1,7 @@
 //! hypot(x,y) implementation.
 //!
-//! Scales inputs to avoid overflow/underflow, orders by magnitude, then computes
-//! sqrt(x^2+y^2) with a correction for the rounding of the sum of squares,
+//! Scales inputs to avoid overflow and underflow, then computes sqrt(x^2+y^2)
+//! with a correction for the rounding of the sum of squares,
 //! which is formed exactly (double-double) with or without FMA.
 
 use super::utils::split_26;
@@ -22,30 +22,32 @@ fn sq_err(a: f64, p: f64) -> f64 {
     ((hi * hi - p) + (hi + hi) * lo) + lo * lo
 }
 
-/// sqrt(ax^2 + ay^2) as h + n / (2h) with h = sqrt(sh) rounded and n the
-/// residual ax^2 + ay^2 - h^2, returned as (h, n), for ax >= ay with the
-/// squares far from overflow and underflow.
+/// sqrt(x^2 + y^2) as h + n / (2h) with h = sqrt(sh) rounded and n the
+/// residual x^2 + y^2 - h^2, returned as (h, n). The squares must be far
+/// from overflow and underflow. `ORDERED` means |x| >= |y|.
 ///
-/// ax^2 + ay^2 is formed exactly as sh + sl (FMA, or a masked split,
+/// x^2 + y^2 is formed exactly as sh + sl (FMA, or a masked split,
 /// recovers the products' errors) and n to ~2^-104 h^2 (exactly with FMA),
 /// so h + n / (2h) is within ~2^-100 of the true value. (sqrt(fma(ax, ax,
 /// ay * ay)) alone misrounded ~13% of inputs; glibc's non-FMA correction
 /// terms reached 0.56 ULP rounding to nearest and 1.05 in the directed
 /// modes.)
 #[inline(always)]
-fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
-    let p = ax * ax;
-    let q = ay * ay;
+fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f64) {
+    let p = x * x;
+    let q = y * y;
     let sh = p + q;
-    // p >= q >= 0, so sh - p is exact by Sterbenz. The additional
-    // compensation in TwoSum is zero, including under directed rounding.
-    let se = q - (sh - p);
+    // Only the sum residual needs the larger square first. The
+    // square root and the square residuals are independent of this order.
+    let (hi, lo) = if ORDERED || p >= q { (p, q) } else { (q, p) };
+    // sh - hi is exact by Sterbenz in every rounding mode.
+    let se = lo - (sh - hi);
     let h = sqrt(sh);
     if HW {
-        let sl = se + (mul_err::<HW>(ax, ax, p) + mul_err::<HW>(ay, ay, q));
+        let sl = se + (mul_err::<HW>(x, x, p) + mul_err::<HW>(y, y, q));
         return (h, residual::<HW>(h, h, sh) + sl);
     }
-    let sl = se + (sq_err(ax, p) + sq_err(ay, q));
+    let sl = se + (sq_err(x, p) + sq_err(y, q));
     // sh - h^2 = ((sh - hh^2) - 2 hh hl) - hl^2: the first two steps are
     // exact (Sterbenz, then a multiple of ulp(hh hl) below 2^26 of them);
     // hl^2 joins sl off the critical path. (Written hl (hh - h) = -hl^2 so
@@ -55,7 +57,7 @@ fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
     (h, ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)))
 }
 
-/// sqrt(ax^2 + ay^2) = h + n / (2h), rounded once (one FMA when `HW`).
+/// sqrt(x^2 + y^2) = h + n / (2h), rounded once (one FMA when `HW`).
 ///
 /// n times 1 / (2h) rather than n / (2h): the division then runs alongside
 /// the residual instead of after it (hypot's latency 10% lower with FMA;
@@ -74,8 +76,8 @@ fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
 /// off, in 70-80% of such cases when rounding down or up. Elsewhere 2^-47
 /// of the correction is far below the distance to a rounding boundary.
 #[inline(always)]
-fn kernel<const HW: bool>(ax: f64, ay: f64) -> f64 {
-    let (h, n) = kernel_parts::<HW>(ax, ay);
+fn kernel<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> f64 {
+    let (h, n) = kernel_parts::<HW, ORDERED>(x, y);
     if n == 0.0 {
         return exact(h);
     }
@@ -154,7 +156,7 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     if let Some(norm) = exact_scaled_norm(ax, ay) {
         return norm * SCALE;
     }
-    let (h, n) = kernel_parts::<HW>(ax, ay);
+    let (h, n) = kernel_parts::<HW, true>(ax, ay);
     if n == 0.0 {
         return exact(h) * SCALE; // h * SCALE is the result, rounded once
     }
@@ -202,6 +204,11 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         let iy = ay.to_bits();
         let hi = ix.max(iy);
         let lo = ix.min(iy);
+        // Subtracting 27 exponent steps is exact in these normal binades.
+        // The magnitude encodings therefore also test ay > ax * 2^-27.
+        if (hi <= LARGE_VAL.to_bits()) & (lo >= TINY_VAL.to_bits()) & (hi - lo < (27u64 << 52)) {
+            return kernel::<HW, false>(x, y);
+        }
         if hi >= f64::INFINITY.to_bits() {
             return hypot_nonfinite(x, y);
         }
@@ -223,7 +230,7 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         if let Some(norm) = exact_scaled_norm(ax, ay) {
             return norm / SCALE;
         }
-        return kernel::<HW>(ax, ay) / SCALE;
+        return kernel::<HW, true>(ax, ay) / SCALE;
     }
     if ay < TINY_VAL {
         if ax > TINY_VAL * TWO29 {
@@ -238,10 +245,10 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         }
         return kernel_tiny::<HW>(axs, ays);
     }
-    if ay <= ax * R27 {
-        return ax + f64::min(ay, ax * EPS60);
+    if HW && ay > ax * R27 {
+        return kernel::<HW, true>(ax, ay);
     }
-    kernel::<HW>(ax, ay)
+    ax + f64::min(ay, ax * EPS60)
 }
 
 #[cold]
@@ -323,6 +330,12 @@ mod directed_tests {
                 let r = (m * m + k * k) as f64 * s;
                 for mode in MODES {
                     assert_eq!(in_mode(mode, x, y), r, "hypot({x:e}, {y:e}) mode {mode:#x}");
+                    assert_eq!(
+                        in_mode(mode, -y, x),
+                        r,
+                        "hypot({:e}, {x:e}) mode {mode:#x}",
+                        -y
+                    );
                 }
             }
         }
