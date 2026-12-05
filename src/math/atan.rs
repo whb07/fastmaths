@@ -12,7 +12,8 @@
 //! - |x| > 128: atan(|x|) = pi/2 - atan(1/|x|) with c = 0.
 
 use super::invtrig_data::{ACOT_I64, ATAN_GRID, ATAN_I64};
-use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, two_sum};
+use super::utils::{round_angle, signed_sum};
+use super::{PIO2_HI, fasttwosum, mla, mul_err, residual, two_sum};
 
 const C3: f64 = 1.0 / 3.0;
 const C5: f64 = 1.0 / 5.0;
@@ -117,8 +118,7 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
         if ax.is_nan() {
             return x + x;
         }
-        let r = PIO2_HI + PIO2_LO;
-        return if ux >> 63 != 0 { -r } else { r };
+        return round_angle(PIO2_HI.copysign(x));
     }
     if ix < 0x3e40_0000 {
         // |x| < 2^-27: atan(x) = x - x^3/3 rounds to x.
@@ -139,7 +139,5 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
         // atan(|x|) = pi/2 - atan(1/|x|), with 1/|x| < 1/128 used directly.
         atan_frac_dd::<HW>(1.0, 0.0, ax, 0.0, 0.0, true)
     };
-    // Apply the sign of x on the bits: a branch here mispredicts on mixed
-    // signs.
-    f64::from_bits((h + l).to_bits() | (ux & 0x8000_0000_0000_0000))
+    signed_sum(h, l, ux & (1 << 63))
 }

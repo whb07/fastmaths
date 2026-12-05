@@ -214,6 +214,38 @@ pub(super) fn round_tiny_away(x: f64) -> f64 {
     f64::from_bits(x.to_bits() + u64::from(away))
 }
 
+/// Round a signed angle whose exact magnitude is between `hi.abs()`
+/// and the next midpoint, such as pi and its quarter turns.
+#[cold]
+#[inline(never)]
+pub(super) fn round_angle(hi: f64) -> f64 {
+    static TINY: f64 = f64::from_bits(0x3870_0000_0000_0000); // 2^-120
+    // SAFETY: reading a valid static. The volatile load keeps the add
+    // from folding so it uses the active rounding mode and raises INEXACT.
+    let offset = unsafe { core::ptr::read_volatile(&TINY) };
+    hi + offset.copysign(hi)
+}
+
+/// Add a double-double after applying a sign bit to both parts.
+#[inline(always)]
+pub(super) fn signed_sum(hi: f64, lo: f64, sign: u64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_xor_pd};
+        // SAFETY: SSE2 is part of the x86_64 baseline. Keep the parts
+        // in FP registers while applying the sign before the addition.
+        unsafe {
+            let sign = _mm_set_sd(f64::from_bits(sign));
+            _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(hi), sign))
+                + _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(lo), sign))
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        f64::from_bits(hi.to_bits() ^ sign) + f64::from_bits(lo.to_bits() ^ sign)
+    }
+}
+
 /// Exact fused multiply-add for code specialised on `HW` (see `mla`): the
 /// hardware instruction when `HW`, else the exact software fma (unlike
 /// `mla`, never a separately rounded multiply and add).

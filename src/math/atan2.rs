@@ -5,6 +5,7 @@
 //! behavior.
 
 use super::atan::atan_frac_dd;
+use super::utils::{round_angle, signed_sum};
 use super::{PIO2_HI, atan, fasttwosum, fma_internal};
 
 const PI: f64 = core::f64::consts::PI;
@@ -75,50 +76,39 @@ pub fn atan2(y: f64, x: f64) -> f64 {
 
     if x.is_infinite() {
         if y.is_infinite() {
-            return if x.is_sign_positive() {
-                if y.is_sign_negative() { -PIO4 } else { PIO4 }
-            } else if y.is_sign_negative() {
-                -3.0 * PIO4
+            let angle = if x.is_sign_positive() {
+                PIO4
             } else {
                 3.0 * PIO4
             };
+            return round_angle(angle.copysign(y));
         }
         return if x.is_sign_positive() {
             0.0_f64.copysign(y)
-        } else if y.is_sign_negative() {
-            -PI
         } else {
-            PI
+            round_angle(PI.copysign(y))
         };
     }
 
     if y.is_infinite() {
-        return if y.is_sign_negative() {
-            -PIO2_HI
-        } else {
-            PIO2_HI
-        };
+        return round_angle(PIO2_HI.copysign(y));
     }
 
     if x == 0.0 {
         if y == 0.0 {
             if x.is_sign_negative() {
-                return if y.is_sign_negative() { -PI } else { PI };
+                return round_angle(PI.copysign(y));
             }
             return y;
         }
-        return if y.is_sign_negative() {
-            -PIO2_HI
-        } else {
-            PIO2_HI
-        };
+        return round_angle(PIO2_HI.copysign(y));
     }
 
     if y == 0.0 {
         if x.is_sign_positive() {
             return y;
         }
-        return if y.is_sign_negative() { -PI } else { PI };
+        return round_angle(PI.copysign(y));
     }
 
     // Common case: exponents within 64 of each other and |y| >= 2^-900. Then
@@ -159,14 +149,14 @@ fn atan2_common<const HW: bool>(y: f64, x: f64, ex: i32) -> f64 {
     };
     // pi - theta for x < 0. (A branch-free select of 0 or pi measured
     // slower here, even with random signs.)
-    let r = if x.is_sign_positive() {
-        h + l
+    let sign = y.to_bits() & (1 << 63);
+    if x.is_sign_positive() {
+        signed_sum(h, l, sign)
     } else {
         let mut e = 0.0;
         let sh = fasttwosum(PI, -h, &mut e);
-        sh + (e + (PI_LO - l))
-    };
-    if y.is_sign_negative() { -r } else { r }
+        signed_sum(sh, e + (PI_LO - l), sign)
+    }
 }
 
 /// atan2 for far-apart exponents or tiny y, avoiding intermediate overflow
@@ -177,16 +167,13 @@ fn atan2_common<const HW: bool>(y: f64, x: f64, ex: i32) -> f64 {
 fn atan2_unusual(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
     // With |y/x| > 2^62 the result is +-pi/2, and with |y/x| < 2^-62 and
     // x < 0 it is +-pi: the neglected terms (about |x/y| or |y/x|, plus the
-    // ~6e-17 / ~1.2e-16 tails of pi/2 and pi) stay below half an ULP.
+    // ~6e-17 / ~1.2e-16 tails of pi/2 and pi) leave the magnitude above
+    // the nearest double and below the next midpoint.
     if ey - ex > 64 {
-        return if y.is_sign_negative() {
-            -PIO2_HI
-        } else {
-            PIO2_HI
-        };
+        return round_angle(PIO2_HI.copysign(y));
     }
     if ex - ey > 64 && x.is_sign_negative() {
-        return if y.is_sign_negative() { -PI } else { PI };
+        return round_angle(PI.copysign(y));
     }
 
     if ex - ey > 64 {

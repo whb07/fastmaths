@@ -5,7 +5,7 @@
 //! overflowing near the threshold.
 
 use super::exp::{exp_dd, exp_dd_scaled, exp_nontiny};
-use super::utils::round_tiny_away;
+use super::utils::{round_tiny_away, signed_sum};
 use super::{fasttwosum, mla, mul_err, residual, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -96,25 +96,6 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         return half_exp_near_overflow::<HW>(ax, ux & SIGN_MASK);
     }
     super::overflow(x.is_sign_negative())
-}
-
-#[inline(always)]
-fn signed_sum(hi: f64, lo: f64, sign: u64) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_xor_pd};
-        // SAFETY: SSE2 is part of the x86_64 baseline. Keep the low part
-        // in an FP register while applying the sign before the addition.
-        unsafe {
-            let sign = _mm_set_sd(f64::from_bits(sign));
-            _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(hi), sign))
-                + _mm_cvtsd_f64(_mm_xor_pd(_mm_set_sd(lo), sign))
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        f64::from_bits(hi.to_bits() ^ sign) + f64::from_bits(lo.to_bits() ^ sign)
-    }
 }
 
 /// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows

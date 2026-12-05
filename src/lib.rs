@@ -3851,6 +3851,54 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn atan_and_atan2_round_signed_angles() {
+        use core::f64::consts::FRAC_PI_4;
+        use core::hint::black_box;
+
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for (sign, away) in [(1.0, mode == FE_UPWARD), (-1.0, mode == FE_DOWNWARD)] {
+                let want = |lo: f64| (if away { lo.next_up() } else { lo }).copysign(sign);
+                for (x, lo) in [
+                    (1.0, FRAC_PI_4),
+                    (f64::MAX, FRAC_PI_2),
+                    (f64::INFINITY, FRAC_PI_2),
+                ] {
+                    let x = x.copysign(sign);
+                    let got = with_rounding_mode(mode, || fastmaths::atan(black_box(x)));
+                    assert_eq!(
+                        got.to_bits(),
+                        want(lo).to_bits(),
+                        "atan({x:e}) mode {mode:#x}"
+                    );
+                }
+                for (y, x, lo) in [
+                    (1.0, 1.0, FRAC_PI_4),
+                    (f64::INFINITY, f64::INFINITY, FRAC_PI_4),
+                    (f64::INFINITY, f64::NEG_INFINITY, 3.0 * FRAC_PI_4),
+                    (1.0, 0.0, FRAC_PI_2),
+                    (1e60, 1.0, FRAC_PI_2),
+                    (0.0, -0.0, PI),
+                    (0.0, -1.0, PI),
+                    (1e-60, -1.0, PI),
+                ] {
+                    let y = y.copysign(sign);
+                    let got =
+                        with_rounding_mode(mode, || fastmaths::atan2(black_box(y), black_box(x)));
+                    assert_eq!(
+                        got.to_bits(),
+                        want(lo).to_bits(),
+                        "atan2({y:e}, {x:e}) mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Functions whose result depends on the rounding mode by definition, or
     /// must not: rint, nearbyint, lrint and llrint round in the current
     /// direction (nearbyint without raising INEXACT); sqrt and fma are
