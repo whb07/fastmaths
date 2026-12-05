@@ -762,9 +762,10 @@ pub fn erfc(x: f64) -> f64 {
 /// Direct Taylor evaluation for 1/16 <= x < 2.
 #[inline(always)]
 fn erfc_near(x: f64) -> (f64, f64, f64) {
-    let i = (128.0 * x) as u32;
-    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8] = erfc_data::ERFC_NEAR[i as usize - 8];
-    let center = (f64::from(i) + 0.5) * (1.0 / 128.0);
+    // SAFETY: the caller restricts x to [1/16, 2), so 128x fits in i32.
+    let i = unsafe { (128.0 * x).to_int_unchecked::<i32>() };
+    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7] = erfc_data::ERFC_NEAR[i as usize - 8];
+    let center = f64::from(2 * i + 1) * (1.0 / 256.0);
     let z = x - center;
     let xh = f64::from_bits(x.to_bits() & (!0u64 << 30));
     let zh = xh - center;
@@ -774,16 +775,18 @@ fn erfc_near(x: f64) -> (f64, f64, f64) {
     let p2 = c2 + z * c3;
     let p4 = c4 + z * c5;
     let p6 = c6 + z * c7;
-    let tail = z2 * ((p2 + z2 * p4) + z4 * (p6 + z2 * c8));
+    let tail = z2 * ((p2 + z2 * p4) + z4 * p6);
     // zh is a multiple of 2^-26, so c1 * zh and its sum with c0
     // are exact on the 2^-53 grid.
     let h = c0 + c1 * zh;
     let l = (c0l + (c1 * zl + c1l * z)) + tail;
-    // Integrate the majorant exp(2*center*|z| + z²) of the normalized
-    // derivative series. With 2*center*|z| <= 1/64 and z² <= 2^-16,
-    // the remainder is below 2^-66*c0. The evaluated terms after the
-    // linear one total less than 0.000136*c0, with at most 13 rounding
-    // factors each. The bound also covers the final interval additions.
+    // Integrate the derivative majorant exp(2*center*|z| + z²).
+    // With |c1/c0| <= 4.5, 2*center*|z| <= 1/64 and z² <= 2^-16,
+    // the terms beyond degree seven total less than 5.5e-19*c0.
+    // The quadratic contributes at most 0.000138*c0, with at most
+    // eight rounding factors including the interval endpoints. Higher
+    // evaluated terms total less than 8.1e-7*c0 with at most 13 factors.
+    // The 2^-60 relative bound also covers the linear correction.
     (h, l, h * f64::from_bits(0x3c30_0000_0000_0000))
 }
 

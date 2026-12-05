@@ -3,9 +3,9 @@
 
 // Unscaled Taylor coefficients of erfc(x) on [1/16, 2), using the same
 // recurrence as ERFC_DIRECT. Evaluate at the midpoints of 1/128-wide
-// bins through degree eight. Round the constant and linear terms to
+// bins through degree seven. Round the constant and linear terms to
 // grids with spacings 2^-53 and 2^-27, and store their rounded residuals.
-pub(super) static ERFC_NEAR: [[f64; 11]; 248] = include!("erfc_near_data.rs");
+pub(super) static ERFC_NEAR: [[f64; 10]; 248] = include!("erfc_near_data.rs");
 
 // Taylor coefficients of erfc(x) on [2, 8). The bins have widths 1/32
 // below 4 and 1/64 above it. For each midpoint c, MPFR gives a[0] =
