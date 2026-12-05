@@ -778,9 +778,6 @@ pub fn pow(x: f64, y: f64) -> f64 {
         // A NaN argument, quieted.
         return x + y;
     }
-    if y == 2.0 {
-        return square(x);
-    }
     if y.is_infinite() {
         let ax = x.abs();
         if ax == 1.0 {
@@ -859,6 +856,9 @@ pub fn pow(x: f64, y: f64) -> f64 {
     // An exact power of a non-unit base requires |y| <= 1074 with
     // at most ten fractional bits. Such y have 32 trailing zero bits.
     if y.to_bits() as u32 == 0 {
+        if y == 2.0 {
+            return square(x);
+        }
         if let Some(exact) = exact_power(x, y) {
             return exact;
         }
