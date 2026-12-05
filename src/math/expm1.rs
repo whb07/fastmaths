@@ -11,8 +11,11 @@
 //! (correctly rounded except in rare hard cases). Small |x| needs no
 //! special path: there k = i = 0, S = 1, and the result is q itself.
 
+use super::arch::{Rounding, rounding_mode};
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
-use super::utils::{mul_err_approx, round_tiny, square_err_approx};
+use super::exp_precision::exp_series;
+use super::fixed::Fixed;
+use super::utils::{mul_err_approx, round_tiny, split_26, square_err_approx};
 use super::{fasttwosum, mla, two_sum};
 
 static TINY: f64 = 1.0e-300;
@@ -25,6 +28,14 @@ const BIG_BITS: u64 = 0x4043_687a_0000_0000;
 const SMALL_BITS: u64 = 0x3f60_0000_0000_0000;
 const TWO64: f64 = 18_446_744_073_709_551_616.0;
 
+const DYADIC_SHIFT: f64 = SHIFT / 256.0;
+const DYADIC_MIN: u64 = (2.0f64 / 256.0).to_bits();
+const DYADIC_MAX: u64 = 1.0f64.to_bits();
+// For c = k / 256 and k = -256 through 256, MPFR gives a = expm1(c)
+// and s = exp(c). Store a rounded to binary64, its residual, the high
+// 26 bits of s, and the residual of s after truncation.
+static DYADIC: [[f64; 4]; 513] = include!("expm1_dyadic_data.rs");
+
 // Taylor coefficients of e^r - 1 beyond r + r^2/2; with |r| <= 2^-8.5 the
 // first omitted term, r^8/8!, is below 2^-74 relative to r.
 const E3: f64 = 1.0 / 6.0;
@@ -36,6 +47,10 @@ const E7: f64 = 1.0 / 5040.0;
 /// e^x - 1, accurate also for x near 0.
 #[inline(always)]
 pub fn expm1(x: f64) -> f64 {
+    let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    if ax.wrapping_sub(DYADIC_MIN) <= DYADIC_MAX - DYADIC_MIN {
+        return expm1_dyadic(x);
+    }
     dispatch_fma!(expm1_impl, expm1_fma, x)
 }
 
@@ -123,6 +138,92 @@ fn expm1_special(x: f64) -> Option<f64> {
 fn expm1_main<const HW: bool>(x: f64) -> f64 {
     let (h, l) = exp_add_dd::<HW, 64>(x, -1.0 / TWO64);
     (h + l) * TWO64
+}
+
+/// expm1(c + r) = expm1(c) + exp(c) * expm1(r) for c on the dyadic grid.
+#[inline(always)]
+fn expm1_dyadic(x: f64) -> f64 {
+    // The offset's ulp is 1/256, so one addition selects c in any
+    // rounding mode. The subtractions forming c and r are exact.
+    let z = x + DYADIC_SHIFT;
+    let index = ((z.to_bits() as i32) + 256) as usize;
+    // SAFETY: rounding x within [-1, 1] keeps c in that range. The low
+    // word of z is 256*c as a signed integer, so index is in 0..513.
+    let [a, a_tail, scale, scale_tail] = unsafe { *DYADIC.get_unchecked(index) };
+    let r = x - (z - DYADIC_SHIFT);
+    let (rh, rl) = split_26(r);
+    let r2 = r * r;
+    let left = E3 + r * E4;
+    let right = E5 + r * (E6 + r * E7);
+    let poly = 0.5 + r * (left + r2 * right);
+    // scale * rh is exact. Since |c| >= 2/256 and |r| <= 1/256,
+    // |a| exceeds |scale * rh|, so we can use the fast two-sum.
+    let p = scale * rh;
+    let q = (scale + scale_tail) * (r2 * poly);
+    let correction = scale * rl + (a_tail + scale_tail * r);
+    let mut add_tail = 0.0;
+    let h = fasttwosum(a, p, &mut add_tail);
+    let l = (correction + add_tail) + q;
+
+    // Over |r| <= 2^-8, the nonlinear terms are below 2^-16 times
+    // the scale. Allow 2^-65 times the scale for their roundoff,
+    // the Taylor remainder, and rounding the interval endpoints.
+    const ERROR: f64 = f64::from_bits(0x3be0_0000_0000_0000);
+    let error = scale * ERROR;
+    let lower = h + (l - error);
+    if lower == h + (l + error) {
+        return lower;
+    }
+    expm1_dyadic_accurate(x)
+}
+
+#[cold]
+#[inline(never)]
+fn expm1_dyadic_accurate(x: f64) -> f64 {
+    let mode = rounding_mode();
+    let negative = x.is_sign_negative();
+    let up = matches!(
+        (negative, mode),
+        (true, Rounding::Down) | (false, Rounding::Up)
+    );
+    let nearest = mode == Rounding::Nearest;
+    let (lo, hi) = expm1_dyadic_interval::<3>(x, nearest, up);
+    let bits = if lo == hi {
+        lo
+    } else {
+        let (lo, hi) = expm1_dyadic_interval::<4>(x, nearest, up);
+        // If a directed boundary still intersects the interval, the
+        // boundary is the faithful result.
+        if up { lo } else { hi }
+    };
+    f64::from_bits(bits | (x.to_bits() & (1 << 63)))
+}
+
+fn expm1_dyadic_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64, u64) {
+    let one = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);
+    let negative = x.is_sign_negative();
+    let ex = exp_series(Fixed::from_float(x.abs()), negative);
+    let magnitude = if negative {
+        one.sub(ex).0
+    } else {
+        ex.sub(one).0
+    };
+    // For |x| <= 1 each Taylor term costs fewer than four units of
+    // truncation, including propagation. The remainder after 80 terms
+    // is below one unit at 192 fractional bits.
+    let error = Fixed::<M>::shifted(512, 0);
+    let round = |value: Fixed<M>| {
+        let lo = value.rounded_bits(0, up);
+        if !nearest {
+            return lo;
+        }
+        let midpoint = Fixed::from_float(f64::from_bits(lo))
+            .add(Fixed::from_float(f64::from_bits(lo + 1)))
+            .shr(1);
+        let (delta, below) = value.sub(midpoint);
+        lo + u64::from(!below && (delta.0 != [0; M] || lo & 1 != 0))
+    };
+    (round(magnitude.sub(error).0), round(magnitude.add(error)))
 }
 
 /// e^x * 2^-SCALE + addend as a high part and a lower-order correction.

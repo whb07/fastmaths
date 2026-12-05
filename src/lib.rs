@@ -3321,6 +3321,50 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn expm1_rounds_across_dyadic_reduction_boundaries() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        #[cfg(target_arch = "x86_64")]
+        let inexact = 1 << 5;
+        #[cfg(target_arch = "aarch64")]
+        let inexact = 1 << 4;
+        let boundaries = (2..=256)
+            .flat_map(|k| [f64::from(k) / 256.0, (f64::from(k) - 0.5) / 256.0])
+            .flat_map(|x| [x.next_down(), x, x.next_up()])
+            .flat_map(|x| [x, -x]);
+        // These inputs rounded to the wrong adjacent value in a directed
+        // mode with the previous compensated exponential.
+        let hard_cases = [
+            0x3f90_9cea_4445_c337,
+            0xbfdb_1783_4273_0794,
+            0xbfa0_dd12_7efb_70ca,
+        ]
+        .map(f64::from_bits);
+        for x in boundaries.chain(hard_cases) {
+            let reference = Float::with_val(MPFR_PREC, x).exp_m1();
+            for (mode, round) in [
+                (FE_TONEAREST, Round::Nearest),
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let (actual, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::expm1(black_box(x))));
+                let expected = reference.to_f64_round(round);
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{x:e}, {mode:#x}");
+                assert_eq!(flags, inexact, "{x:e}, {mode:#x}");
+            }
+        }
+    }
+
     #[test]
     fn expm1_matches_reference_ulps() {
         for &x in &expm1_inputs() {
