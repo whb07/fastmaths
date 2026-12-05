@@ -220,6 +220,8 @@ The full benchmark at `e81b11f` used `75dcfa8` as the baseline. These are the me
 
 With glibc's FMA, FMA4, and AVX2 dispatch disabled via `GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-FMA4,-AVX2`, its `erf` and `erfc` throughput times were 11.91 and 13.06 ns/call, compared with 11.80 and 18.34 ns/call for the crate's `soft-fma` build in the same runs.
 
+The largest throughput increases relative to `75dcfa8` in the full benchmark were generic `sinh` at 6.03 → 7.39 ns/call, native `sinh` at 5.70 → 6.58, software-FMA `ln` at 4.14 → 4.76, and generic `cbrt` at 10.16 → 11.66. Glibc measured 12.18, 12.18, 4.29, and 10.12 ns/call, respectively. Both `sinh` configurations improved latency.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -261,6 +263,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 - `asin` and `acos` still have a dependent square-root and residual division. An x86 reciprocal square-root seed with one Newton correction shortened the latency by 0.3–0.7 ns/call in a prototype. Throughput time increased by up to 5%.
 - An x86 prototype using the reciprocal square-root seed directly shortened `asin` and `acos` latency by 0.3–0.8 ns/call. It enlarged the directed rounding interval to 2^-62 relative. The software-FMA survey matched all directed results on 338,652 inputs per function and measured at most 0.500005 ULP rounding to nearest. The generic `acos` throughput time increased from 6.58 to 6.74 ns/call.
 - Software-FMA `erfc` still trails glibc in throughput.
+- Software-FMA `expm1` still takes 11.41 ns/call for throughput and 21.83 ns/call for latency. Glibc measured 4.70 and 14.10 ns/call. Both times are close to the software-FMA measurements at `75dcfa8`.
 - Some exact `hypot` cases in the unscaled kernel still raise `INEXACT` when intermediate squares round. A prototype that saved the status register before arithmetic and used the final correction to screen for exactness passed a sweep of 96,000 unscaled input pairs in four modes with the default exception masks. Native throughput time increased from 4.55 to 6.26 ns/call. Glibc measured 5.88 ns/call in that comparison.
 - An integer prefilter using the exponent, the trailing significand zeros, and divisibility by three passed the same `hypot` sweep in native and software-FMA builds. The added work increased native throughput time from 5.38 to 10.80 ns/call. Glibc measured 7.09 ns/call.
 - Reading MXCSR before the unscaled `hypot` kernel and checking exactness when the inexact flag was clear or the trap enabled passed 96,000 exact pairs in all modes with clear flags, a sticky inexact flag, and inexact traps enabled. Native throughput time increased from 4.53 to 7.46 ns/call. Glibc measured 5.91 ns/call.
