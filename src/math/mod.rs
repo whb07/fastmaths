@@ -46,6 +46,7 @@ mod erfc_data;
 mod exp;
 mod exp10;
 mod exp2;
+mod exp_precision;
 mod expm1;
 mod fdim;
 mod fma;

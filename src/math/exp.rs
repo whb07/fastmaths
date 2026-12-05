@@ -341,6 +341,7 @@ fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
 /// are ignored. `CHECK_TINY`: return 1 + x for |x| < 2^-54 (where the reduction
 /// would raise a spurious UNDERFLOW); internal callers that never pass tiny
 /// x skip it, which lets LLVM drop the range tests given the caller's range.
+/// The public exp also selects a more accurate kernel for directed rounding.
 #[inline(always)]
 fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     x: f64,
@@ -382,6 +383,16 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
         }
     }
 
+    let checks_mode = CHECK_TINY
+        && cfg!(any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2"),
+            target_arch = "aarch64"
+        ));
+    if checks_mode && !super::utils::rounds_to_nearest() {
+        return exp_directed::<HW>(x);
+    }
+
     // As glibc, k ignores the tail (|xtail| <= 2^-60 |x|): r just grows
     // by xtail, which the polynomial covers.
     let z = x * INV_LN2_N;
@@ -390,7 +401,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let kd = kd - SHIFT;
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
-    if r.abs() > R_MAX {
+    if !checks_mode && r.abs() > R_MAX {
         (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
     // The shift has zero low bits, so ki's low word is the signed k.
@@ -422,6 +433,23 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
         return specialcase::<HW>(tmp, sbits, k as i64);
     }
     mla::<HW>(scale, tmp, scale)
+}
+
+#[cold]
+#[inline(never)]
+fn exp_directed<const HW: bool>(x: f64) -> f64 {
+    if x.abs() < 600.0 {
+        // exp_dd's error is below 2^-58 relative, including in directed
+        // modes. Widen its interval by that amount before rounding.
+        let (hi, lo) = exp_dd::<HW>(x);
+        let error = hi * f64::from_bits(0x3c50_0000_0000_0000); // 2^-58
+        let lower = hi + (lo - error);
+        let upper = hi + (lo + error);
+        if lower == upper {
+            return lower;
+        }
+    }
+    super::exp_precision::exp_precise(x)
 }
 
 #[inline(always)]

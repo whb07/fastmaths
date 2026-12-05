@@ -201,3 +201,48 @@ pub(crate) fn fma_t<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
     }
     super::fma::fma_soft(a, b, c)
 }
+
+/// Whether the current rounding mode is round-to-nearest, tested with two
+/// additions: 1 + 3/4 ULP and 1 + 1/4 ULP round to different neighbours
+/// only when rounding to nearest. Raises INEXACT, so only for paths whose
+/// result is inexact anyway. Targets without directed rounding (or whose
+/// mode the crate cannot read, see `arch::rounding_mode`) report true.
+#[inline(always)]
+pub(super) fn rounds_to_nearest() -> bool {
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
+    {
+        // An opaque 1.0, so that the additions are not folded (at compile
+        // time they would round to nearest).
+        let mut one = 1.0f64;
+        // SAFETY: an empty asm block: it only makes `one` opaque.
+        unsafe {
+            #[cfg(not(target_arch = "aarch64"))]
+            core::arch::asm!(
+                "/* {0} */",
+                inout(xmm_reg) one,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!(
+                "/* {0:d} */",
+                inout(vreg) one,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        const QUARTER_ULP: f64 = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+        const THREE_QUARTER_ULP: f64 = f64::from_bits(0x3ca8_0000_0000_0000); // 3 * 2^-54
+        one + THREE_QUARTER_ULP > one + QUARTER_ULP
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    )))]
+    {
+        true
+    }
+}

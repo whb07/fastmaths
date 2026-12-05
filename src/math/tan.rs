@@ -14,11 +14,9 @@
 )))]
 use super::floor_f64;
 use super::mla;
-use super::trig::{
-    add_nearest, kernel_cos, kernel_sin, mla_nearest, reduce_for_sincos, rem_pio2,
-    rounds_to_nearest,
-};
+use super::trig::{add_nearest, kernel_cos, kernel_sin, mla_nearest, reduce_for_sincos, rem_pio2};
 use super::utan_tables::*;
+use super::utils::rounds_to_nearest;
 use super::{PIO2_HI, PIO2_LO, SPLIT};
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
