@@ -310,6 +310,12 @@ fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
         let hi = one + y;
         let lo = one - hi + y + lo;
         y = (hi + lo) - one;
+        if y.abs() < 1.0 {
+            // The grid rounding above makes the final scaling exact. Its
+            // subnormal result is still inexact for exp and for pow inputs
+            // that reach this kernel after the exact-power check.
+            super::utils::raise_underflow();
+        }
         if y == 0.0 {
             y = f64_from_bits(sbits & SIGN_BIT);
         }

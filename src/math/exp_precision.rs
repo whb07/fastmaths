@@ -249,18 +249,24 @@ fn pow_interval<const M: usize>(
     // for the additional errors, with exp(|r|) < 2.01.
     let y_exponent = ((y.abs().to_bits() >> 52) as i32 - 1023).max(0);
     let error = Fixed::shifted(1, y_exponent + 17);
-    (
-        pow_round(sum.sub(error).0, k, up),
-        pow_round(sum.add(error), k, up),
-        pow_round(sum, k, up),
-    )
-}
+    let lo = sum.sub(error).0.rounded_bits(k, up);
+    let hi = sum.add(error).rounded_bits(k, up);
+    let mid = sum.rounded_bits(k, up);
+    if k < 1023 {
+        return ((lo, false), (hi, false), (mid, false));
+    }
 
-fn pow_round<const M: usize>(scaled: Fixed<M>, k: i32, up: bool) -> PowerRounding {
-    let bits = scaled.rounded_bits(k, up);
-    let overflow = bits == f64::INFINITY.to_bits()
-        || (bits == f64::MAX.to_bits()
-            && k >= 1023
-            && !scaled.sub(Fixed::shifted(1, Fixed::<M>::FRAC + 1024 - k)).1);
-    (bits, overflow)
+    // For a finite overflow result, compare the logarithmic argument to
+    // 1024 ln(2). For an exact power such as 2^1024, the truncated ln(2)
+    // cancels on both sides. Comparing exp's series to 2^1024 could miss
+    // the flag because the series itself truncates.
+    let threshold = ln2.mul(Fixed::shifted(1024, Fixed::<M>::FRAC));
+    let overflows = |bits: u64, argument: Fixed<M>| {
+        bits == f64::INFINITY.to_bits() || !argument.sub(threshold).1
+    };
+    (
+        (lo, overflows(lo, abs_x.sub(error).0)),
+        (hi, overflows(hi, abs_x.add(error))),
+        (mid, overflows(mid, abs_x)),
+    )
 }

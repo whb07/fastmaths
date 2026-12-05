@@ -7497,6 +7497,39 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn pow_raises_range_flags_in_every_mode() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        let modes = [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+        let tiny = f64::from_bits(1);
+        let max = f64::MAX;
+        let inf = f64::INFINITY;
+        let overflow = 8 | 32;
+        let underflow = 16 | 32;
+        for (x, y, expected, flags) in [
+            (2.0, 1024.0, [inf, max, inf, max], overflow),
+            (-2.0, 1025.0, [-inf, -inf, -max, -max], overflow),
+            (2.0, -1075.0, [0.0, 0.0, tiny, 0.0], underflow),
+            (-2.0, -1075.0, [-0.0, -tiny, -0.0, -0.0], underflow),
+            (2.0, -1074.0, [tiny; 4], 0),
+        ] {
+            for (mode, want) in modes.into_iter().zip(expected) {
+                let (got, observed) = with_rounding_mode(mode, || {
+                    with_ieee_flags(|| fastmaths::pow(black_box(x), black_box(y)))
+                });
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "pow({x}, {y}) mode {mode:#x}"
+                );
+                assert_eq!(observed, flags, "pow({x}, {y}) mode {mode:#x}");
+            }
+        }
+    }
+
     /// tgamma just below its overflow threshold: within 0.51 ULP of MPFR
     /// (round-to-nearest) and no INVALID (x86_64).
     #[cfg(feature = "mpfr")]
