@@ -331,10 +331,27 @@ fn exp_1<const HW: bool>(hi: &mut f64, lo: &mut f64, xh: f64, xl: f64) {
     *lo *= df;
 }
 
+// Retain fused cross terms when a rounding-boundary check needs their
+// full precision. The fast soft-FMA pass uses separate products and sums.
+#[inline(always)]
+fn erfc_cross<const HW: bool, const FUSED: bool>(a: f64, b: f64, c: f64) -> f64 {
+    if FUSED {
+        fma_t::<HW>(a, b, c)
+    } else {
+        mla::<HW>(a, b, c)
+    }
+}
+
 // Put in 2^e*(h+l) an approximation of exp(xh+xl) for -742 <= xh+xl <= -2.92.
 #[cold]
 #[inline(never)]
-fn exp_accurate<const HW: bool>(h: &mut f64, l: &mut f64, e: &mut i32, xh: f64, xl: f64) {
+fn exp_accurate<const HW: bool, const FUSED: bool>(
+    h: &mut f64,
+    l: &mut f64,
+    e: &mut i32,
+    xh: f64,
+    xl: f64,
+) {
     const INVLOG2: f64 = f64::from_bits(0x3ff71547652b82fe);
     let k = roundeven_finite(xh * INVLOG2) as i32;
     const LOG2H: f64 = f64::from_bits(0x3fe62e42fefa39ef);
@@ -345,26 +362,26 @@ fn exp_accurate<const HW: bool>(h: &mut f64, l: &mut f64, e: &mut i32, xh: f64, 
     let mut yl = 0.0;
     let yh0 = yh;
     yh = fasttwosum(yh0, th, &mut yl);
-    yl = fma_t::<HW>(-(k as f64), LOG2T, yl + tl);
+    yl = erfc_cross::<HW, FUSED>(-(k as f64), LOG2T, yl + tl);
     *h = erfc_data::E2[19 + 8];
     for i in (16..=18).rev() {
-        *h = fma_t::<HW>(*h, yh, erfc_data::E2[i + 8]);
+        *h = erfc_cross::<HW, FUSED>(*h, yh, erfc_data::E2[i + 8]);
     }
     a_mul::<HW>(&mut th, &mut tl, *h, yh);
-    tl = fma_t::<HW>(*h, yl, tl);
+    tl = erfc_cross::<HW, FUSED>(*h, yl, tl);
     *h = fasttwosum(erfc_data::E2[15 + 8], th, l);
     *l += tl;
     for i in (8..=14).rev() {
         a_mul::<HW>(&mut th, &mut tl, *h, yh);
-        tl = fma_t::<HW>(*h, yl, tl);
-        tl = fma_t::<HW>(*l, yh, tl);
+        tl = erfc_cross::<HW, FUSED>(*h, yl, tl);
+        tl = erfc_cross::<HW, FUSED>(*l, yh, tl);
         *h = fasttwosum(erfc_data::E2[i + 8], th, l);
         *l += tl;
     }
     for i in (0..=7).rev() {
         a_mul::<HW>(&mut th, &mut tl, *h, yh);
-        tl = fma_t::<HW>(*h, yl, tl);
-        tl = fma_t::<HW>(*l, yh, tl);
+        tl = erfc_cross::<HW, FUSED>(*h, yl, tl);
+        tl = erfc_cross::<HW, FUSED>(*l, yh, tl);
         *h = fasttwosum(erfc_data::E2[2 * i], th, l);
         *l += tl + erfc_data::E2[2 * i + 1];
     }
@@ -491,6 +508,34 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
         let hi = unsafe { core::ptr::read_volatile(&SUBNORMAL) };
         return fma_t::<HW>(f64::from_bits(0x0000000000000001), -0.25, hi);
     }
+    if !HW && x < 25.0 {
+        let (h, l, e) = erfc_asympt_scaled::<HW, false>(x);
+        // Same leading exponential reduction as the fused evaluation. The
+        // separately rounded cross terms contribute second-order errors.
+        // In the exponential polynomial the three high-degree terms'
+        // roundoff is further reduced by |yh|^16. Allow 2^-80 relative
+        // error and use the fused evaluation at rounding boundaries.
+        // The power-of-two scaling is exact in this normal-result range.
+        let error = h * f64::from_bits(0x3af0_0000_0000_0000); // 2^-80
+        let lower = h + (l - error);
+        let upper = h + (l + error);
+        if lower == upper {
+            return ldexp(lower, e);
+        }
+    }
+    let (h, l, e) = erfc_asympt_scaled::<HW, true>(x);
+    let mut res = ldexp(h + l, e);
+    if res < f64::from_bits(0x0010000000000000) {
+        let mut corr = h - ldexp(res, -e);
+        corr += l;
+        res += ldexp(corr, e);
+    }
+    res
+}
+
+/// The accurate asymptotic approximation before the power-of-two scaling.
+#[inline]
+fn erfc_asympt_scaled<const HW: bool, const FUSED: bool>(x: f64) -> (f64, f64, i32) {
     let mut h = 0.0;
     let mut l = 0.0;
     let mut eh = 0.0;
@@ -499,7 +544,7 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
     let mut ul = 0.0;
     a_mul::<HW>(&mut uh, &mut ul, x, x);
     let mut e = 0i32;
-    exp_accurate::<HW>(&mut eh, &mut el, &mut e, -uh, -ul);
+    exp_accurate::<HW, FUSED>(&mut eh, &mut el, &mut e, -uh, -ul);
     let yh = 1.0 / x;
     let yl = yh * residual::<HW>(x, yh, 1.0);
     const THRESHOLD: [f64; 10] = [
@@ -520,7 +565,7 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
     }
     let p = &erfc_data::TACC[i];
     a_mul::<HW>(&mut uh, &mut ul, yh, yh);
-    ul = fma_t::<HW>(2.0 * yh, yl, ul);
+    ul = erfc_cross::<HW, FUSED>(2.0 * yh, yl, ul);
     let mut zh = p[14 + 6 + i];
     let mut zl = 0.0;
     let mut th = 0.0;
@@ -529,8 +574,8 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
     let mut j = top as i32;
     while j >= 13 {
         a_mul::<HW>(&mut th, &mut tl, zh, uh);
-        tl = fma_t::<HW>(zh, ul, tl);
-        tl = fma_t::<HW>(zl, uh, tl);
+        tl = erfc_cross::<HW, FUSED>(zh, ul, tl);
+        tl = erfc_cross::<HW, FUSED>(zl, uh, tl);
         let (sum, err) = two_sum(p[((j - 1) / 2) as usize + 6], th);
         zh = sum;
         zl = err;
@@ -540,8 +585,8 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
     let mut j2 = 11;
     while j2 >= 1 {
         a_mul::<HW>(&mut th, &mut tl, zh, uh);
-        tl = fma_t::<HW>(zh, ul, tl);
-        tl = fma_t::<HW>(zl, uh, tl);
+        tl = erfc_cross::<HW, FUSED>(zh, ul, tl);
+        tl = erfc_cross::<HW, FUSED>(zl, uh, tl);
         let (sum, err) = two_sum(p[(j2 - 1) as usize], th);
         zh = sum;
         zl = err;
@@ -549,21 +594,15 @@ fn erfc_asympt_accurate<const HW: bool>(x: f64) -> f64 {
         j2 -= 2;
     }
     a_mul::<HW>(&mut uh, &mut ul, zh, yh);
-    ul = fma_t::<HW>(zh, yl, ul);
-    ul = fma_t::<HW>(zl, yh, ul);
+    ul = erfc_cross::<HW, FUSED>(zh, yl, ul);
+    ul = erfc_cross::<HW, FUSED>(zl, yh, ul);
     let uh0 = uh;
     let ul0 = ul;
     uh = fasttwosum(uh0, ul0, &mut ul);
     a_mul::<HW>(&mut h, &mut l, uh, eh);
-    l = fma_t::<HW>(uh, el, l);
-    l = fma_t::<HW>(ul, eh, l);
-    let mut res = ldexp(h + l, e);
-    if res < f64::from_bits(0x0010000000000000) {
-        let mut corr = h - ldexp(res, -e);
-        corr += l;
-        res += ldexp(corr, e);
-    }
-    res
+    l = erfc_cross::<HW, FUSED>(uh, el, l);
+    l = erfc_cross::<HW, FUSED>(ul, eh, l);
+    (h, l, e)
 }
 
 #[cold]
