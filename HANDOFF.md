@@ -327,6 +327,17 @@ The inverse hyperbolic comparison at `ac40a5f` used four interleaved rounds pinn
 
 From magnitude 4 through 2^32, both functions evaluate a shorter correction alongside the normal logarithm table. For magnitudes from 1/4 to 4, `asinh` uses degree-nine polynomials on intervals of width 1/32. The checked-in generator prints the coefficients to standard output.
 
+The `expm1` comparison at `c20030c` used four interleaved rounds pinned to CPU 14. Each row shows the median ns/call at `75dcfa8` → `c8454cc` → `c20030c` (glibc).
+
+| Input range and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| [-1, 1] throughput | 6.17 → 4.69 → 4.22 (4.93) | 6.61 → 5.77 → 4.81 (4.96) | 11.92 → 5.76 → 4.62 (4.91) |
+| [-1, 1] latency | 15.27 → 11.96 → 10.67 (14.79) | 15.23 → 13.57 → 12.23 (14.81) | 22.81 → 13.55 → 12.23 (14.77) |
+| [-38, 40] throughput | 6.21 → 6.13 → 6.21 (8.59) | 6.66 → 6.58 → 6.61 (8.65) | 11.89 → 9.43 → 6.19 (8.64) |
+| [-38, 40] latency | 15.27 → 15.02 → 15.07 (24.16) | 15.23 → 15.21 → 15.24 (24.16) | 22.87 → 17.71 → 14.82 (24.17) |
+
+The dyadic kernel sums the leading terms exactly on a 2^-52 grid. The software-FMA path outside the dyadic range evaluates a shorter approximation and checks its rounding interval before falling back to the compensated kernel.
+
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
@@ -363,6 +374,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The direct `erfc` table regenerated identically at 256 and 512 bits of MPFR precision. The software-FMA sweep matched MPFR result bits and expected IEEE flags in all four modes on 502,002 inputs. The bin edges and midpoints passed the release regression, and the generic and `soft-fma` proptests passed 50 iterations each.
 - The unscaled `hypot` changes passed 50 focused MPFR runs in both generic and `soft-fma` builds, along with the native, opt-in glibc, emulated AArch64, and scalar and SIMD WASI suites. In all three x86-64 builds, a separate survey matched MPFR rounding on 512,615 pairs per rounding mode. A sweep of 96,000 exact norms per mode checked the result bits with clear flags, a sticky `INEXACT` flag, and inexact traps enabled.
 - The `expm1` table regenerated identically at 256 and 512 bits of MPFR precision. The final code matched MPFR result bits and expected flags in all four modes in generic, native, and software-FMA surveys. The surveys used 1,446,860 inputs around the dyadic range, 1,250,000 smaller and larger inputs, and 407,780 inputs around the original exponential reduction, overflow, and tiny boundaries per mode. The `expm1` and `tanh` properties each passed 50 focused runs in generic and `soft-fma` builds. The x86-64 release suites, MPFR-backed glibc comparisons, emulated AArch64, and scalar and SIMD WASI passed.
+- At `c20030c`, the dyadic and wide `expm1` surveys matched MPFR result bits and the expected flags in all four modes. They tested 1,507,312 dyadic-range and 1,449,485 wide-range inputs per mode and build in native, generic, and software-FMA builds. The `expm1` and `tanh` properties each passed 50 focused runs in generic and `soft-fma` builds. The full cross-target matrix and MPFR-backed glibc checks passed.
 - Both changed `erfc` tables regenerated identically at 256 and 512 bits of MPFR precision. The `erf` and `erfc` result bits and flags matched MPFR on 692,568 inputs per function and rounding mode in all three x86-64 builds. Additional `erfc` surveys matched the result bits and flags on 902,002 inputs around [2, 8] and 496,383 tail inputs per mode with software FMA, including the normal-to-subnormal transition. The direct [1/16, 2) path passed a 915,921-input survey in all four modes and all three x86-64 builds. The relevant properties each passed 50 focused runs in generic and software-FMA builds. Debug, native, opt-in glibc, emulated AArch64, scalar and SIMD WASI, Clippy, and documentation checks passed.
 - The final `log1p` passed 50 focused MPFR runs in generic and `soft-fma` builds. A survey matched all directed results on 618,830 inputs per build, including samples around every bin of the new table. Its largest round-to-nearest error in the table's range was 0.5051156 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
@@ -381,7 +393,6 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 - Software-FMA `asin` and `acos` still trail glibc. The difference is largest in throughput. Generic throughput and latency for both functions also trail glibc on [-1, 1].
 - Software-FMA `erfc` still trails glibc in throughput on [8, 10] and in latency on [0, 2]. Generic negative-argument throughput for `erfc` also trails glibc. Native and generic `erf` latency remains higher than glibc.
-- Generic and software-FMA `expm1` still trail glibc in throughput on [-1, 1]. Software-FMA throughput is also slower on [-38, 40].
 - Generic and software-FMA `hypot` still trail glibc in throughput. Earlier prototypes used unconditional MXCSR reads, residue checks before the floating-point kernel, or a fully integer Newton kernel. Their timings are in `git show dc4bcb6:HANDOFF.md`.
 - Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
 
