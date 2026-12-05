@@ -3365,7 +3365,17 @@ mod tests {
             0xbfa0_dd12_7efb_70ca,
         ]
         .map(f64::from_bits);
-        for x in boundaries.chain(hard_cases) {
+        let wide_boundaries = [
+            -54.0 * core::f64::consts::LN_2,
+            -16.0,
+            -1.0,
+            1.0,
+            53.0 * core::f64::consts::LN_2,
+            709.78,
+        ]
+        .into_iter()
+        .flat_map(|x| [x.next_down(), x, x.next_up()]);
+        for x in boundaries.chain(hard_cases).chain(wide_boundaries) {
             let reference = Float::with_val(MPFR_PREC, x).exp_m1();
             for (mode, round) in [
                 (FE_TONEAREST, Round::Nearest),

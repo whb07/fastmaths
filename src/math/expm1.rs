@@ -6,11 +6,10 @@
 //!
 //!   e^x - 1 = (S - 1) + S w.
 //!
-//! r, q, S w and the final sum are double-double and S - 1 is exact or
-//! recovered by a two-sum, so the result is rounded essentially once
-//! (correctly rounded except in rare hard cases). For |x| <= 1, use a
-//! Taylor series directly or around an exact multiple of 1/256. Check
-//! its rounding interval and evaluate in fixed point near a boundary.
+//! For large inputs without FMA, a rounding interval allows the correction
+//! to use single doubles for most inputs. Near a rounding boundary, use the
+//! compensated evaluation. For |x| <= 1, use a Taylor series directly or
+//! around an exact multiple of 1/256 and refine in fixed point as needed.
 
 use super::arch::{Rounding, rounding_mode};
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
@@ -130,6 +129,11 @@ fn expm1_quadratic(r: f64, r2: f64) -> f64 {
     0.5 + r * (left + r2 * right)
 }
 
+#[inline(always)]
+fn expm1_quadratic_short(r: f64, r2: f64) -> f64 {
+    0.5 + r * ((E3 + r * E4) + r2 * (E5 + r * E6))
+}
+
 /// q = e^r - 1 for r = rh + rl, |r| <= 2^-7, as qh + ql with qh =
 /// rh + rh^2/2 rounded.
 #[inline(always)]
@@ -178,7 +182,47 @@ fn expm1_special(x: f64) -> Option<f64> {
 /// expm1 for |x| > 1 with a finite, nonsaturated result.
 #[inline(always)]
 fn expm1_main<const HW: bool>(x: f64) -> f64 {
-    let (h, l) = exp_add_dd::<HW, 64>(x, -1.0 / TWO64);
+    const ADDEND: f64 = -1.0 / TWO64;
+    if HW {
+        let (h, l) = exp_add_dd::<HW, 64>(x, ADDEND);
+        return (h + l) * TWO64;
+    }
+
+    let (r1, p, s, tail) = exp_add_reduce::<HW, 64>(x);
+    let r = r1 + p;
+    let r2 = r * r;
+    let w = r + (tail + r2 * expm1_quadratic_short(r, r2));
+    let correction = s * w;
+    let (hi, lo, error) = if x < -16.0 {
+        // Here exp(x) is below 2^-23. Round the scaled exponential
+        // as one double before subtracting one. Its interval covers
+        // that rounding as well as the endpoints of the subtraction.
+        let error = s * f64::from_bits(0x3cd0_0000_0000_0000); // 2^-50
+        (ADDEND, s + correction, error)
+    } else {
+        let (hi, low) = two_sum(s, ADDEND);
+        // |r| < 0.00542 and |w| < 0.0055. The errors in r and w are
+        // each below 2^-60, as is the omitted tail * expm1(r). Scaling
+        // w, adding the two low parts, and forming the endpoints each
+        // cost at most 0.0055 * 2^-52 relative to s, plus any roundoff
+        // due to the low part of s + ADDEND. The absolute term covers
+        // the latter when the addend is larger than s.
+        let error = s * f64::from_bits(0x3c60_0000_0000_0000) // 2^-57
+            + f64::from_bits(0x3590_0000_0000_0000); // 2^-166
+        (hi, low + correction, error)
+    };
+    let lower = hi + (lo - error);
+    if lower == hi + (lo + error) {
+        return lower * TWO64;
+    }
+    expm1_main_refine(r1, p, s, tail)
+}
+
+#[cold]
+#[inline(never)]
+fn expm1_main_refine(r1: f64, p: f64, s: f64, tail: f64) -> f64 {
+    let (ah, al) = two_sum(s, -1.0 / TWO64);
+    let (h, l) = exp_add_compensated::<false>(r1, p, s, tail, ah, al);
     (h + l) * TWO64
 }
 
@@ -203,8 +247,7 @@ fn expm1_dyadic(x: f64) -> f64 {
     let h = a + scale * rh;
     // At |r| <= 2^-8 the terms beyond r^6 contribute less than 2^-68
     // before scaling, within the interval bound below.
-    let poly = (E3 + r * E4) + r2 * (E5 + r * E6);
-    let q = (scale + scale_tail) * (r2 * (0.5 + r * poly));
+    let q = (scale + scale_tail) * (r2 * expm1_quadratic_short(r, r2));
     let correction = scale * rl + (a_tail + scale_tail * r);
     let l = correction + q;
 
@@ -291,6 +334,13 @@ fn expm1_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64, u64)
 /// Callers use |x| >= 1/2 and an addend of ±2^-SCALE.
 #[inline(always)]
 pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) -> (f64, f64) {
+    let (r1, p, s, tail) = exp_add_reduce::<HW, SCALE>(x);
+    let (ah, al) = two_sum(s, addend);
+    exp_add_compensated::<HW>(r1, p, s, tail, ah, al)
+}
+
+#[inline(always)]
+fn exp_add_reduce<const HW: bool, const SCALE: u64>(x: f64) -> (f64, f64, f64, f64) {
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
     let ki = kd.to_bits();
@@ -305,7 +355,6 @@ pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) 
     // product contributes less than 2^-81 absolute error over the whole
     // input range, or less than 2^-88 |x| for small x where expm1 cancels.
     let p = kd * NEG_LN2_LO_N;
-    let (rh, rl) = two_sum(r1, p);
 
     // S = 2^k H_i. expm1 scales it by 2^-64 to keep both it and Dekker's
     // split finite up to the overflow threshold. Bounded callers can use 0.
@@ -317,12 +366,24 @@ pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) 
             .wrapping_sub(SCALE << 52),
     );
 
+    (r1, p, s, tail)
+}
+
+#[inline(always)]
+fn exp_add_compensated<const HW: bool>(
+    r1: f64,
+    p: f64,
+    s: f64,
+    tail: f64,
+    ah: f64,
+    al: f64,
+) -> (f64, f64) {
+    let (rh, rl) = two_sum(r1, p);
     let (qh, ql) = expm1_q::<HW>(rh, rl);
     // w = T + q + T q, with w's high part qh.
     let wl = ql + mla::<HW>(tail, qh, tail);
 
     // (S + addend) + S w.
-    let (ah, al) = two_sum(s, addend);
     let bh = s * qh;
     let bl = mla::<HW>(s, wl, mul_err_approx::<HW>(s, qh, bh));
     // For a negative addend, |S + addend| / S exceeds 2^-8 except when
