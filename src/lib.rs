@@ -1262,6 +1262,21 @@ mod tests {
 
     #[cfg(not(feature = "mpfr"))]
     fn sinh_reference(x: f64) -> f64 {
+        let ax = x.abs();
+        if (EXP_OVERFLOW..=SINH_OVERFLOW).contains(&ax) {
+            // The platform sinh can miss by two steps here. Its reciprocal
+            // exponential term is negligible, so use exp(710.125) / 2^1024
+            // as a split constant and evaluate only the small displacement.
+            const HI: f64 = f64::from_bits(0x3ff6_87d7_887e_aba6);
+            const LO: f64 = f64::from_bits(0xbc76_1cef_c3f2_2196);
+            const SCALE: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
+            let r = (ax - 710.125).exp_m1();
+            let p = HI * r;
+            let e = HI.mul_add(r, -p) + LO * (1.0 + r);
+            let hi = HI + p;
+            let lo = (HI - hi) + p;
+            return ((hi + (lo + e)) * SCALE).copysign(x);
+        }
         x.sinh()
     }
 
@@ -2130,6 +2145,7 @@ mod tests {
     fn sinh_inputs() -> Vec<f64> {
         let mut inputs = Vec::new();
         let specials = [
+            -710.475_860_073_934,
             -700.0,
             -100.0,
             -50.0,
@@ -2151,6 +2167,7 @@ mod tests {
             50.0,
             100.0,
             700.0,
+            710.475_860_073_934,
         ];
         for &x in &specials {
             push_unique(&mut inputs, x);
