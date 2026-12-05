@@ -54,7 +54,7 @@ fn fast_bound<const HW: bool>(err: f64) -> f64 {
 }
 
 // Assuming 0 <= z <= f64::from_bits(0x4017afb48dc96626), put in h+l an approximation of erf(z).
-// Return err: |(h + l)/erf(z) - 1| < err*|h+l|.
+// Return an absolute error bound for h + l.
 fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     if z < 0.0625 {
         let mut z2h = 0.0;
@@ -76,15 +76,43 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         *l += mla::<HW>(z2l, h_copy, tl);
         a_mul_fast::<HW>(h, &mut tl, *h, z);
         *l = mla::<HW>(*l, z, tl);
-        return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000));
+        return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000)) * *h;
     }
 
-    // z >= 0, so truncation is floor: reuse the index instead of calling floor.
+    // z >= 0, so truncation gives the index. The subtraction leaves an exact
+    // offset from the center of the bin, with |z| <= 1/32.
     let i = (16.0 * z) as usize;
     let v = i as f64;
     z = (z - 0.03125) - 0.0625 * v;
     let c = &erf_data::C[i - 1];
     let z2 = z * z;
+    if !HW {
+        let z4 = z2 * z2;
+        let p2 = c[4] + z * c[5];
+        let p4 = c[6] + z * c[7];
+        let p6 = c[8] + z * c[9];
+        let p8 = c[10] + z * c[11];
+        let lower = p2 + z2 * p4;
+        let upper = p6 + (z2 * p8 + z4 * c[12]);
+        let tail = z2 * (lower + z4 * upper);
+        let mut ph = 0.0;
+        let mut pl = 0.0;
+        a_mul_fast::<false>(&mut ph, &mut pl, c[2], z);
+        let mut e = 0.0;
+        let p = fasttwosum(c[0], ph, &mut e);
+        *h = fasttwosum(p, tail, l);
+        *l += (e + (pl + c[3] * z)) + c[1];
+
+        // At |z| <= 1/32 the terms after the quadratic total less than
+        // 0.14*|c[4]*z²| in every row. The terms of degree 2 through 10
+        // pass through at most 5, 6, 7, 8, 9, 10, 12, 13 and 14 rounding
+        // factors, respectively. Their weighted magnitudes total less
+        // than 5.9*|c[4]*z²|, so 2^-49*|tail| covers their roundoff in
+        // every mode. The separate 2^-68 term covers the polynomial's
+        // approximation error and the compensated leading terms.
+        return tail.abs() * f64::from_bits(0x3ce0_0000_0000_0000)
+            + *h * f64::from_bits(0x3bb0_0000_0000_0000);
+    }
     let z4 = z2 * z2;
     let c9 = mla::<HW>(c[12], z, c[11]);
     let c7 = mla::<HW>(c[10], z, c[9]);
@@ -112,7 +140,7 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     tl2 = mla::<HW>(z, *l, tl2);
     *h = fasttwosum(c[0], th, l);
     *l += tl2 + c[1];
-    fast_bound::<HW>(f64::from_bits(0x3ba1100000000000))
+    fast_bound::<HW>(f64::from_bits(0x3ba1100000000000)) * *h
 }
 
 // For |z| < 1/8, assuming z >= 2^-61, thus no underflow can occur.
@@ -259,10 +287,8 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
     v ^= t & SIGN_MASK;
     let uf = asdouble(u);
     let vf = asdouble(v);
-    // Without FMA err * uf is rounded separately; err carries the margin of
-    // fast_bound, so the interval still contains the fused one.
-    let left = uf + mla::<HW>(err, -uf, vf);
-    let right = uf + mla::<HW>(err, uf, vf);
+    let left = uf + (vf - err);
+    let right = uf + (vf + err);
     if left == right {
         return left;
     }
@@ -433,16 +459,14 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
 // that restores the result's magnitude.
 fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
     if x < 0.0 {
-        let mut err = cr_erf_fast::<HW>(h, l, -x);
-        err *= *h;
+        let err = cr_erf_fast::<HW>(h, l, -x);
         let mut t = 0.0;
         *h = fasttwosum(1.0, *h, &mut t);
         *l += t;
         return (err + f64::from_bits(0x3994000000000000), 1.0);
     }
     if x <= ERFCX_START {
-        let mut err = cr_erf_fast::<HW>(h, l, x);
-        err *= *h;
+        let err = cr_erf_fast::<HW>(h, l, x);
         let mut t = 0.0;
         *h = fasttwosum(1.0, -*h, &mut t);
         *l = t - *l;

@@ -5419,6 +5419,52 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    fn erf_erfc_round_at_polynomial_bins() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        let modes = [
+            (FE_TONEAREST, Round::Nearest),
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ];
+        // The polynomial uses 1/16-wide bins starting at 1/16. The
+        // uncompensated tail is zero at the center and largest at the edges.
+        for i in 2..=189 {
+            let center = (f64::from(i) / 32.0).to_bits();
+            for offset in -2..=2 {
+                let x = f64::from_bits(center.wrapping_add_signed(offset));
+                for x in [x, -x] {
+                    let exact = Float::with_val(MPFR_PREC, x);
+                    let erf = exact.clone().erf();
+                    let erfc = exact.erfc();
+                    for (mode, round) in modes {
+                        let (got_erf, got_erfc) = with_rounding_mode(mode, || {
+                            (fastmaths::erf(black_box(x)), fastmaths::erfc(black_box(x)))
+                        });
+                        assert_eq!(
+                            got_erf.to_bits(),
+                            erf.to_f64_round(round).to_bits(),
+                            "erf({x}) in rounding mode {mode:#x}"
+                        );
+                        assert_eq!(
+                            got_erfc.to_bits(),
+                            erfc.to_f64_round(round).to_bits(),
+                            "erfc({x}) in rounding mode {mode:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
     fn erfc_rounds_near_asymptotic_boundaries() {
         use rug::float::Round;
 
