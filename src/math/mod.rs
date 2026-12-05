@@ -386,6 +386,29 @@ pub(crate) mod test_fenv {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn hardware_exceptions_are_observable_with_unused_results() {
+        use core::hint::black_box;
+        use test_fenv::with_ieee_flags;
+
+        let ((), flags) = with_ieee_flags(|| {
+            let _ = sqrt(black_box(-1.0));
+        });
+        assert_eq!(flags, 1, "sqrt must raise INVALID");
+
+        if fma_available() {
+            let ((), flags) = with_ieee_flags(|| {
+                let _ = fma(black_box(f64::MAX), 2.0, 0.0);
+            });
+            #[cfg(target_arch = "x86_64")]
+            let expected = 8 | 32;
+            #[cfg(target_arch = "aarch64")]
+            let expected = 4 | 16;
+            assert_eq!(flags, expected, "fma must raise OVERFLOW and INEXACT");
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn atanh_and_erfc_extreme_inputs_raise_expected_flags() {

@@ -10,14 +10,24 @@
     all(target_arch = "x86", target_feature = "sse2")
 ))]
 #[inline(always)]
-fn sqrt_hw(x: f64) -> f64 {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
-    // SAFETY: SSE2 is part of the x86_64 baseline, and required by the cfg
-    // on x86.
-    unsafe { _mm_cvtsd_f64(_mm_sqrt_sd(_mm_set_sd(0.0), _mm_set_sd(x))) }
+fn sqrt_hw(mut x: f64) -> f64 {
+    // SAFETY: scalar square root is available with SSE2. AVX builds use
+    // its VEX encoding. Neither form suppresses the exception flags.
+    unsafe {
+        #[cfg(target_feature = "avx")]
+        core::arch::asm!(
+            "vsqrtsd {x}, {x}, {x}",
+            x = inout(xmm_reg) x,
+            options(nomem, nostack),
+        );
+        #[cfg(not(target_feature = "avx"))]
+        core::arch::asm!(
+            "sqrtsd {x}, {x}",
+            x = inout(xmm_reg) x,
+            options(nomem, nostack),
+        );
+    }
+    x
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -30,7 +40,7 @@ fn sqrt_hw(x: f64) -> f64 {
             "fsqrt {r:d}, {x:d}",
             r = lateout(vreg) r,
             x = in(vreg) x,
-            options(pure, nomem, nostack)
+            options(nomem, nostack)
         );
     }
     r

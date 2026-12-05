@@ -16,17 +16,13 @@ pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
     unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
 }
 
-/// Hardware fused multiply-add for builds without the `fma` feature, which
-/// reach it only after detecting FMA at run time. Inline assembly, unlike a
-/// `#[target_feature(enable = "fma")]` function, inlines into any caller:
-/// the code specialised on `HW` keeps helpers out of line (accurate paths,
-/// gamma's kernels), and there each fma would otherwise be a call.
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    not(target_feature = "fma")
-))]
+#[cfg(not(target_feature = "fma"))]
+pub(crate) use self::fma_hw_with_flags as fma_hw;
+
+/// Hardware FMA with observable exception flags. Inline assembly also lets
+/// generic builds inline FMA into callers after detecting support at run time.
 #[inline(always)]
-pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
+pub(crate) unsafe fn fma_hw_with_flags(a: f64, b: f64, c: f64) -> f64 {
     let mut r = a;
     // SAFETY (caller): the CPU supports FMA. vfmadd213sd r, b, c computes
     // r = b * r + c with a single rounding.
@@ -36,7 +32,7 @@ pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
             r = inout(xmm_reg) r,
             b = in(xmm_reg) b,
             c = in(xmm_reg) c,
-            options(pure, nomem, nostack, preserves_flags)
+            options(nomem, nostack)
         );
     }
     r

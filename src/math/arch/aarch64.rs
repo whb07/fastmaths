@@ -4,11 +4,11 @@ pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
     unsafe {
         core::arch::asm!(
             "fmadd {out:d}, {a:d}, {b:d}, {c:d}",
-            out = out(vreg) out,
+            out = lateout(vreg) out,
             a = in(vreg) a,
             b = in(vreg) b,
             c = in(vreg) c,
-            options(pure, nomem, nostack)
+            options(nomem, nostack)
         );
     }
     out
@@ -28,7 +28,7 @@ pub(crate) fn mul_sub_hw(a: f64, b: f64, c: f64) -> f64 {
             a = in(vreg) a,
             b = in(vreg) b,
             c = in(vreg) c,
-            options(pure, nomem, nostack, preserves_flags)
+            options(nomem, nostack)
         );
     }
     out
@@ -47,7 +47,7 @@ pub(crate) fn sub_mul_hw(a: f64, b: f64, c: f64) -> f64 {
             a = in(vreg) a,
             b = in(vreg) b,
             c = in(vreg) c,
-            options(pure, nomem, nostack, preserves_flags)
+            options(nomem, nostack)
         );
     }
     out
