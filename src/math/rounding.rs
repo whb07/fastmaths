@@ -13,6 +13,10 @@ use super::floor_f64;
 use super::{copysign, f64_from_bits, f64_to_bits};
 
 const TOINT: f64 = 4503599627370496.0; // 2^52
+#[cfg(any(
+    all(test, target_arch = "aarch64"),
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 const TWO63: f64 = 9_223_372_036_854_775_808.0;
 
 #[inline(always)]
@@ -269,118 +273,141 @@ pub(crate) fn nearbyint_bits(x: f64) -> f64 {
     copysign((q + up as u64) as f64, x)
 }
 
+#[cfg(any(
+    all(test, target_arch = "aarch64"),
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[inline(always)]
 fn clamp_i64(x: f64) -> i64 {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    if (-TWO63..TWO63).contains(&x) {
+        return x as i64;
+    }
+    super::utils::raise_invalid();
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
     {
-        if x.is_nan() {
-            return 0;
-        }
-        if x.is_infinite() {
-            return if x.is_sign_negative() {
-                i64::MIN
-            } else {
-                i64::MAX
-            };
-        }
-        if x >= TWO63 {
-            return i64::MAX;
-        }
-        if x < -TWO63 {
-            return i64::MIN;
-        }
         x as i64
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
     {
-        if !x.is_finite() {
-            return i64::MIN;
-        }
-        // i64::MAX as f64 is 2^63, itself out of range.
-        if x >= TWO63 || x < -TWO63 {
-            i64::MIN
-        } else {
-            x as i64
-        }
+        i64::MIN
     }
 }
 
 /// x rounded to an integer in the current rounding mode, as i64 (C `long` on LP64).
 #[inline(always)]
 pub fn lrint(x: f64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: i64;
+        // SAFETY: SSE2 is part of x86-64. CVTSD2SI uses the current mode
+        // and raises INEXACT or INVALID as appropriate.
+        unsafe {
+            core::arch::asm!(
+                "cvtsd2si {result}, {x}",
+                result = lateout(reg) result,
+                x = in(xmm_reg) x,
+                options(nomem, nostack),
+            );
+        }
+        result
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let result: i64;
+        // SAFETY: FRINTX rounds in the current mode and signals INEXACT.
+        // FCVTZS signals INVALID for NaNs, infinities and overflow.
+        unsafe {
+            core::arch::asm!(
+                "frintx {rounded:d}, {x:d}",
+                "fcvtzs {result}, {rounded:d}",
+                result = lateout(reg) result,
+                rounded = lateout(vreg) _,
+                x = in(vreg) x,
+                options(nomem, nostack),
+            );
+        }
+        result
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     clamp_i64(rint(x))
 }
 
 /// x rounded to an integer in the current rounding mode, as i64.
 #[inline(always)]
 pub fn llrint(x: f64) -> i64 {
-    clamp_i64(rint(x))
+    lrint(x)
 }
 
-/// Round half away from zero to an integer.
-///
-/// Rounds with the exact [`round`] first and only then converts, so an
-/// integral value is converted (no INEXACT), and inputs just below a half,
-/// such as 0.49999999999999994, are not rounded up by an `x + 0.5` step.
+/// Convert an integral float in the i64 range, or raise INVALID and return
+/// the x86 integer-indefinite value.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn trunc_i64(x: f64) -> i64 {
+    let result: i64;
+    // SAFETY: CVTTSD2SI is available with SSE2 on every x86-64 CPU.
+    unsafe {
+        core::arch::asm!(
+            "cvttsd2si {result}, {x}",
+            result = lateout(reg) result,
+            x = in(xmm_reg) x,
+            options(nomem, nostack),
+        );
+    }
+    result
+}
+
+/// x rounded to the nearest integer, with halfway cases away from zero.
 #[inline(always)]
 pub fn lround(x: f64) -> i64 {
-    #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    ))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // 2^63 as f64; the representable range of i64 is [-2^63, 2^63).
-        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-        // Truncate (no INEXACT), convert the integral value exactly, then
-        // step away from zero in integer arithmetic if the exact remainder is
-        // at least one half. The step only happens for |x| < 2^52, so it
-        // cannot overflow; NaN and out-of-range values give the x86 "integer
-        // indefinite" i64::MIN, as glibc does.
-        let t = roundsd::<{ ROUND_TO_ZERO | ROUND_NO_EXC }>(x);
-        // Also catches NaN, which no range contains.
-        if !(-TWO_POW_63..TWO_POW_63).contains(&t) {
-            return i64::MIN;
+        let bits = x.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+        // Left-align the significand, then keep the integer part and the
+        // leading fractional bit. Adding one rounds the magnitude at a tie.
+        let shift = 62 - exponent;
+        if (11..=63).contains(&shift) {
+            let mantissa = (bits << 11) | (1 << 63);
+            let magnitude = (((mantissa >> shift) + 1) >> 1) as i64;
+            let sign = (bits as i64) >> 63;
+            return (magnitude ^ sign) - sign;
         }
-        let d = x - t; // exact
-        (t as i64) + (d >= 0.5) as i64 - (d <= -0.5) as i64
+        // |x| < 1/2 gives zero without exceptions. The remaining inputs
+        // are integral, infinite, or NaN.
+        if shift > 63 { 0 } else { trunc_i64(x) }
     }
-    #[cfg(not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    )))]
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let result: i64;
+        // SAFETY: FCVTAS rounds ties away and has the AArch64 glibc
+        // exception and saturation behavior.
+        unsafe {
+            core::arch::asm!(
+                "fcvtas {result}, {x:d}",
+                result = lateout(reg) result,
+                x = in(vreg) x,
+                options(nomem, nostack),
+            );
+        }
+        result
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     lround_via_round(x)
 }
 
-#[cfg_attr(
-    all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    ),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[inline(always)]
 fn lround_via_round(x: f64) -> i64 {
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-    if x.is_nan() {
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        return 0;
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        return i64::MIN;
+    // The exact floating-point rounding step suppresses INEXACT.
+    #[cfg(target_arch = "x86_64")]
+    {
+        trunc_i64(round(x))
     }
-    let r = round(x);
-    if r >= TWO_POW_63 || r < -TWO_POW_63 {
-        // Out of range (including +-inf): glibc returns the saturated value
-        // on Arm and the x86 "integer indefinite" value i64::MIN otherwise.
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        return if r.is_sign_negative() {
-            i64::MIN
-        } else {
-            i64::MAX
-        };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        return i64::MIN;
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        clamp_i64(round(x))
     }
-    r as i64
 }
 
 /// x rounded to the nearest integer (halfway away from zero), as i64.

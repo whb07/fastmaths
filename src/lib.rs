@@ -7276,6 +7276,72 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn integer_rounding_raises_expected_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        const INVALID: u32 = 1;
+        #[cfg(target_arch = "x86_64")]
+        const INEXACT: u32 = 32;
+        #[cfg(target_arch = "aarch64")]
+        const INEXACT: u32 = 16;
+        type ToInt = fn(f64) -> i64;
+        let fns: [(&str, ToInt, bool); 4] = [
+            ("lrint", fastmaths::lrint, false),
+            ("llrint", fastmaths::llrint, false),
+            ("lround", fastmaths::lround, true),
+            ("llround", fastmaths::llround, true),
+        ];
+        let two63 = pow2(63);
+        for (i, mode) in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO]
+            .into_iter()
+            .enumerate()
+        {
+            for (name, f, ties_away) in fns {
+                let run = |x| with_rounding_mode(mode, || with_ieee_flags(|| f(black_box(x))));
+                for (x, rounded, away) in [
+                    (f64::from_bits(1), [0, 0, 1, 0], 0),
+                    (-f64::from_bits(1), [0, -1, 0, 0], 0),
+                    (0.5f64.next_down(), [0, 0, 1, 0], 0),
+                    (-0.5, [0, -1, 0, 0], -1),
+                    (2.5, [2, 2, 3, 2], 3),
+                    (-2.5, [-2, -3, -2, -2], -3),
+                ] {
+                    let expected = if ties_away { away } else { rounded[i] };
+                    let flags = if ties_away && cfg!(target_arch = "x86_64") {
+                        0
+                    } else {
+                        INEXACT
+                    };
+                    assert_eq!(run(x), (expected, flags), "{name}({x:e}) in mode {mode:#x}");
+                }
+                for x in [0.0, -0.0, -two63, two63.next_down()] {
+                    assert_eq!(run(x), (x as i64, 0), "{name}({x:e}) in mode {mode:#x}");
+                }
+                for x in [
+                    two63,
+                    (-two63).next_down(),
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                    f64::from_bits(0x7ff0_0000_0000_0042),
+                ] {
+                    let expected = clamp_f64_to_i64(x);
+                    assert_eq!(
+                        run(x),
+                        (expected, INVALID),
+                        "{name}({x:e}) in mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     /// cbrt of an exact cube n^3 2^3k is exactly n 2^k in every rounding
     /// mode, with no IEEE exceptions (checked on x86_64).
     #[cfg(all(

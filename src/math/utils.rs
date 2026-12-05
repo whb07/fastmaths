@@ -202,6 +202,19 @@ pub(crate) fn underflow(negative: bool) -> f64 {
     (if negative { -t } else { t }) * UNDERFLOW_SCALE
 }
 
+/// Raise INVALID when returning a result determined without FP arithmetic.
+#[cold]
+#[inline(never)]
+pub(super) fn raise_invalid() {
+    let mut sink = 0.0;
+    // SAFETY: the load and store access valid initialized storage.
+    // Volatile accesses keep the division that raises INVALID at run time.
+    unsafe {
+        let zero = core::ptr::read_volatile(&ZERO);
+        core::ptr::write_volatile(&mut sink, domain_nan(zero));
+    }
+}
+
 /// Raise UNDERFLOW and INEXACT when the result was rounded separately.
 #[cold]
 #[inline(never)]

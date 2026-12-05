@@ -36,14 +36,7 @@ pub fn ilogb(x: f64) -> i32 {
 #[cold]
 #[inline(never)]
 fn ilogb_exception(magnitude: u64) -> i32 {
-    static ZERO: f64 = 0.0;
-    let mut sink = 0.0;
-    // SAFETY: the load and store access valid initialized storage.
-    // Volatile accesses keep the division that raises INVALID at run time.
-    unsafe {
-        let zero = core::ptr::read_volatile(&ZERO);
-        core::ptr::write_volatile(&mut sink, super::domain_nan(zero));
-    }
+    super::utils::raise_invalid();
     match magnitude {
         0 => FP_ILOGB0,
         EXP_MASK => i32::MAX,
