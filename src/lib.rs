@@ -5677,6 +5677,46 @@ mod tests {
         assert_eq!(fastmaths::ilogb(f64::NAN), ilogbnan);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn logb_ilogb_raise_expected_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        const INVALID: u32 = 1;
+        const DIVBYZERO: u32 = 4;
+        let inf = f64::INFINITY;
+        let qnan = f64::from_bits(0xfff8_0000_0000_0123);
+        let snan = f64::from_bits(0xfff0_0000_0000_0123);
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for (x, log, log_flags, ilog, ilog_flags) in [
+                (0.0, -inf, DIVBYZERO, i32::MIN, INVALID),
+                (-0.0, -inf, DIVBYZERO, i32::MIN, INVALID),
+                (inf, inf, 0, i32::MAX, INVALID),
+                (-inf, inf, 0, i32::MAX, INVALID),
+                (qnan, qnan, 0, i32::MIN, INVALID),
+                (snan, qnan, INVALID, i32::MIN, INVALID),
+                (f64::from_bits(1), -1074.0, 0, -1074, 0),
+                (-f64::MIN_POSITIVE, -1022.0, 0, -1022, 0),
+                (1.0, 0.0, 0, 0, 0),
+                (f64::MAX, 1023.0, 0, 1023, 0),
+            ] {
+                let (got, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::logb(black_box(x))));
+                assert_eq!(
+                    got.to_bits(),
+                    log.to_bits(),
+                    "logb({x:e}) in mode {mode:#x}"
+                );
+                assert_eq!(flags, log_flags, "logb({x:e}) in mode {mode:#x}");
+                let (got, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::ilogb(black_box(x))));
+                assert_eq!(got, ilog, "ilogb({x:e}) in mode {mode:#x}");
+                assert_eq!(flags, ilog_flags, "ilogb({x:e}) in mode {mode:#x}");
+            }
+        }
+    }
+
     #[test]
     fn logb_ilogb_matches_reference_ulps() {
         for &x in &logb_inputs() {

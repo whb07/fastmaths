@@ -5,7 +5,6 @@
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
-const MANT_MASK: u64 = 0x000f_ffff_ffff_ffffu64;
 
 // glibc's FP_ILOGB0 / FP_ILOGBNAN: both INT_MIN on x86 (sysdeps/x86/bits/
 // fp-logb.h), and -INT_MAX / INT_MAX elsewhere (bits/fp-logb.h). Infinity is
@@ -24,21 +23,30 @@ pub(crate) const FP_ILOGBNAN: i32 = i32::MAX;
 #[inline(always)]
 pub fn ilogb(x: f64) -> i32 {
     let ux = x.to_bits() & !SIGN_MASK;
-    if ux == 0 {
-        return FP_ILOGB0;
+    let exp = (ux >> 52) as i32;
+    if (1..0x7ff).contains(&exp) {
+        return exp - 1023;
     }
-    if (ux & EXP_MASK) == EXP_MASK {
-        return if ux == EXP_MASK {
-            i32::MAX
-        } else {
-            FP_ILOGBNAN
-        };
+    if exp == 0 && ux != 0 {
+        return 63 - ux.leading_zeros() as i32 - 1074;
     }
-    let exp = ((ux >> 52) & 0x7ff) as i32;
-    if exp == 0 {
-        let mant = ux & MANT_MASK;
-        let k = 63 - mant.leading_zeros();
-        return k as i32 - 1074;
+    ilogb_exception(ux)
+}
+
+#[cold]
+#[inline(never)]
+fn ilogb_exception(magnitude: u64) -> i32 {
+    static ZERO: f64 = 0.0;
+    let mut sink = 0.0;
+    // SAFETY: the load and store access valid initialized storage.
+    // Volatile accesses keep the division that raises INVALID at run time.
+    unsafe {
+        let zero = core::ptr::read_volatile(&ZERO);
+        core::ptr::write_volatile(&mut sink, super::domain_nan(zero));
     }
-    exp - 1023
+    match magnitude {
+        0 => FP_ILOGB0,
+        EXP_MASK => i32::MAX,
+        _ => FP_ILOGBNAN,
+    }
 }
