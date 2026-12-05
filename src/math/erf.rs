@@ -4,6 +4,7 @@
 //! double-double arithmetic for correctly rounded results (<= 1 ULP).
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
+use super::utils::split_26;
 use super::{
     asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
 };
@@ -24,19 +25,34 @@ fn a_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
     *lo = mul_err::<HW>(a, b, *hi);
 }
 
+// The masked split leaves up to 27 bits in each low half. Adding the cross
+// terms in this order cancels the leading product before adding low * low.
+// Roundoff in the low product and final sum is covered by fast_bound.
+#[inline(always)]
+fn a_mul_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
+    if HW {
+        a_mul::<HW>(hi, lo, a, b);
+        return;
+    }
+    let (ah, al) = split_26(a);
+    let (bh, bl) = split_26(b);
+    *hi = a * b;
+    *lo = ((ah * bh - *hi) + ah * bl + al * bh) + al * bl;
+}
+
 // Multiply a double with a double-double: a * (bh + bl). (s_mul and d_mul
 // serve only fast paths; the cross terms are ~2^-53 of the product, so a
 // separately rounded multiply adds ~2^-106 relative, far below their bounds.)
 #[inline(always)]
 fn s_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, bh: f64, bl: f64) {
-    a_mul::<HW>(hi, lo, a, bh);
+    a_mul_fast::<HW>(hi, lo, a, bh);
     *lo = mla::<HW>(a, bl, *lo);
 }
 
 // Returns (ah + al) * (bh + bl) - (al * bl).
 #[inline(always)]
 fn d_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh: f64, bl: f64) {
-    a_mul::<HW>(hi, lo, ah, bh);
+    a_mul_fast::<HW>(hi, lo, ah, bh);
     *lo = mla::<HW>(ah, bl, *lo);
     *lo = mla::<HW>(al, bh, *lo);
 }
@@ -57,9 +73,10 @@ fn d_mul_fused<const HW: bool>(hi: &mut f64, lo: &mut f64, ah: f64, al: f64, bh:
 /// separately, which adds below 2^-81 relative to the result in
 /// cr_erf_fast (the largest, C0[5] z^2 in c5, is damped by z^4 <= 2^-16)
 /// and below 2^-95 in erfc_asympt_fast (~2^-106 per cross term), against
-/// bounds of ~2^-69 and ~2^-68; the margin also covers the separately
-/// rounded err * |h| of erf's rounding test. (Every extra 1/64 sends more
-/// inputs to the slow accurate paths, which keep exact fused operations.)
+/// bounds of ~2^-69 and ~2^-68. The margin also covers the masked split
+/// products and the separately rounded err * |h| of erf's rounding test.
+/// (Every extra 1/64 sends more inputs to the accurate paths, which can
+/// use fully fused operations near rounding boundaries.)
 #[inline(always)]
 fn fast_bound<const HW: bool>(err: f64) -> f64 {
     if HW { err } else { err * (1.0 + 1.0 / 64.0) }
@@ -78,22 +95,22 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     if z < 0.0625 {
         let mut z2h = 0.0;
         let mut z2l = 0.0;
-        a_mul::<HW>(&mut z2h, &mut z2l, z, z);
+        a_mul_fast::<HW>(&mut z2h, &mut z2l, z, z);
         let z4 = z2h * z2h;
         let c9 = mla::<HW>(erf_data::C0[7], z2h, erf_data::C0[6]);
         let c5 = mla::<HW>(erf_data::C0[5], z2h, erf_data::C0[4]);
         let c5 = mla::<HW>(c9, z4, c5);
         let mut th = 0.0;
         let mut tl = 0.0;
-        a_mul::<HW>(&mut th, &mut tl, z2h, c5);
+        a_mul_fast::<HW>(&mut th, &mut tl, z2h, c5);
         *h = fasttwosum(erf_data::C0[2], th, l);
         *l += tl + erf_data::C0[3];
         let h_copy = *h;
-        a_mul::<HW>(&mut th, &mut tl, z2h, *h);
+        a_mul_fast::<HW>(&mut th, &mut tl, z2h, *h);
         tl += mla::<HW>(z2h, *l, erf_data::C0[1]);
         *h = fasttwosum(erf_data::C0[0], th, l);
         *l += mla::<HW>(z2l, h_copy, tl);
-        a_mul::<HW>(h, &mut tl, *h, z);
+        a_mul_fast::<HW>(h, &mut tl, *h, z);
         *l = mla::<HW>(*l, z, tl);
         return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000));
     }
@@ -120,14 +137,14 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     c3l += tl;
     let mut th = 0.0;
     let mut tl2 = 0.0;
-    a_mul::<HW>(&mut th, &mut tl2, z, c3h);
+    a_mul_fast::<HW>(&mut th, &mut tl2, z, c3h);
     let mut c2l = 0.0;
     let c2h = fasttwosum(c[4], th, &mut c2l);
     c2l += mla::<HW>(z, c3l, tl2);
-    a_mul::<HW>(&mut th, &mut tl2, z, c2h);
+    a_mul_fast::<HW>(&mut th, &mut tl2, z, c2h);
     *h = fasttwosum(c[2], th, l);
     *l += tl2 + mla::<HW>(z, c2l, c[3]);
-    a_mul::<HW>(&mut th, &mut tl2, z, *h);
+    a_mul_fast::<HW>(&mut th, &mut tl2, z, *h);
     tl2 = mla::<HW>(z, *l, tl2);
     *h = fasttwosum(c[0], th, l);
     *l += tl2 + c[1];
@@ -400,7 +417,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
     let mut el = 0.0;
     let mut uh = 0.0;
     let mut ul = 0.0;
-    a_mul::<HW>(&mut uh, &mut ul, x, x);
+    a_mul_fast::<HW>(&mut uh, &mut ul, x, x);
     exp_1::<HW>(&mut eh, &mut el, -uh, -ul);
     let yh = 1.0 / x;
     let yl = yh * residual::<HW>(x, yh, 1.0);
@@ -417,7 +434,7 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> f64 {
         i += 1;
     }
     let p = &erfc_data::T[i];
-    a_mul::<HW>(&mut uh, &mut ul, yh, yh);
+    a_mul_fast::<HW>(&mut uh, &mut ul, yh, yh);
     ul = mla::<HW>(2.0 * yh, yl, ul);
     // P(u) = (p0 + p1) + u Q(u), Q = p2 + p3 u + ... + p9 u^7 + u^8 T(u) with
     // T = p10 + p11 u + p12 u^2 in double, all else in double-double. Q is
