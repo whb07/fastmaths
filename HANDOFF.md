@@ -25,6 +25,8 @@ The numerical review starts at `75dcfa8`.
 - `6d1c267` rounds the signed reflection result of `tgamma` directly to the subnormal grid and raises `UNDERFLOW` and `INEXACT` for those inexact results.
 - `8d21366` uses fixed-point logarithm and exponential intervals for `pow` near directed rounding boundaries. A mode probe before argument reduction lets the round-to-nearest path skip the reduction correction.
 - `2a32e32` preserves `pow` overflow flags when the result saturates to a finite value. The scaled exponential also raises underflow when it rounds directly to the subnormal grid, where the final scaling is exact.
+- `7b134d9` rounds `tgamma(0.5)` in the active mode and raises `INEXACT`.
+- `f6f64cd` uses a wider double-double interval for directed `tgamma`. When that interval crosses a representable value, the 192-bit fallback uses the gamma recurrence to shift to a positive argument and evaluates the logarithm with Stirling's series. The tests now enforce a 1 ULP bound. [NIST DLMF, Stirling series and error bounds](https://dlmf.nist.gov/5.11)
 
 ## Benchmark
 
@@ -86,14 +88,14 @@ The same comparison at `fc253c5` measured the following `log1p` timings.
 
 At `33588d6`, `atanh` latency was 15.81 ns native, 16.35 ns generic, and 21.46 ns with software FMA. The `75dcfa8` latencies were 15.95, 16.47, and 21.45 ns, respectively. Glibc measured 23.44, 23.06, and 23.19 ns in the same runs. Throughput time stayed within 1% of the baseline in all three builds.
 
-The final `pow` comparison at `2a32e32` and the `tgamma` comparison at `8d21366` used `75dcfa8` as the baseline. These are minima in ns/call, with the corresponding glibc timing in parentheses.
+The `pow` comparison at `2a32e32` and the `tgamma` comparison at `f6f64cd` used `75dcfa8` as the baseline. These are minima in ns/call, with the corresponding glibc timing in parentheses.
 
 | Function and metric | Native FMA | Generic | `soft-fma` |
 |---|---:|---:|---:|
 | `pow` throughput | 10.36 → 9.01 (10.41) | 13.33 → 10.18 (10.46) | 14.12 → 11.69 (10.48) |
 | `pow` latency | 20.90 → 19.94 (20.65) | 23.59 → 21.69 (20.66) | 24.70 → 24.26 (20.60) |
-| `tgamma` throughput | 26.40 → 27.08 (69.10) | 35.15 → 34.25 (67.89) | 43.97 → 44.68 (66.54) |
-| `tgamma` latency | 38.85 → 38.99 (75.67) | 42.69 → 41.49 (74.32) | 52.37 → 52.33 (72.51) |
+| `tgamma` throughput | 25.51 → 27.91 (65.97) | 33.69 → 36.10 (66.42) | 43.69 → 46.16 (66.02) |
+| `tgamma` latency | 37.71 → 38.28 (72.18) | 40.95 → 42.23 (72.26) | 51.53 → 52.00 (71.92) |
 
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the minimum per function. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
@@ -105,7 +107,8 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 - The `ln`, `log2`, and `log10` changes passed focused 50-run MPFR loops in both configurations. A 256-bit MPFR survey matched all three directed modes bit for bit on 464,115 inputs per function and build. It included subnormals, values near powers of two and ten, and samples near one and across the input range.
 - `log1p` passed its focused 50-run loops in both configurations. A separate MPFR survey matched all directed results bit for bit on 520,270 inputs per build, with up to 1,200 bits of reference precision for tiny inputs.
 - `atanh` passed focused 50-run loops in both configurations. Its MPFR survey matched all directed results bit for bit on 442,472 inputs per build, with additional samples around the algorithm transitions, zero, and the poles.
-- `pow` and `tgamma` passed focused 50-run loops in both configurations. `pow` matched all directed MPFR results bit for bit on 643,445 input pairs per build, including arguments near 1, signed integer powers, and the overflow and subnormal boundaries. The `tgamma` reflection survey sampled 153,384 inputs per build around negative poles and the underflow region. Its largest remaining error was 1.01208 ULP.
+- `pow` passed focused 50-run loops in both configurations. It matched all directed MPFR results bit for bit on 643,445 input pairs per build, including arguments near 1, signed integer powers, and the overflow and subnormal boundaries.
+- The final `tgamma` passed focused 50-run loops in both configurations. All finite-reference results matched MPFR bit for bit in the three directed modes across a survey of 664,506 generated inputs and a separate reflection survey of 153,384 inputs per build. The earlier reflection survey reached 1.01208 ULP.
 - The `pow` range-flag regression covers signed overflow, a result halfway to the least subnormal, and an exact subnormal in all four modes. The `pow` and exponential proptests passed new 50-run loops in both builds after that change.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
@@ -120,7 +123,6 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 ## Remaining work
 
-- The strict directed 1 ULP target still needs work for `tgamma`. The tests keep a 1.02 ULP bound.
 - `asin`/`acos` still have a dependent square-root and residual division. An x86 reciprocal square-root approximation with refinement produced mixed speed results. The existing CORE-MATH worst cases cover precision in this path.
 - Check the remaining no-FMA costs in `hypot`, `log1p`, and `erfc`. The `erfc` accurate fallback relies on software FMA to preserve its small error bound. The wasm `f64_sqrt` intrinsic remains unstable on stable Rust, so wasm continues to use the portable square root.
 - Some exact `hypot` cases still raise `INEXACT` when intermediate squares round. Integer prechecks for exact roots, including one based on the powers of two dividing the input significands, more than doubled native throughput time. Saving the status register on every call also slowed native throughput substantially.
