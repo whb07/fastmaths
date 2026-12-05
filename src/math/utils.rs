@@ -128,6 +128,17 @@ pub(super) fn mul_err_approx<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
     ((ah * bh - p) + ah * bl + al * bh) + al * bl
 }
 
+/// Like `mul_err_approx` for a square. Combining the two cross terms
+/// saves a product and an addition when FMA is unavailable.
+#[inline(always)]
+pub(super) fn square_err_approx<const HW: bool>(x: f64, square: f64) -> f64 {
+    if HW {
+        return mul_err::<HW>(x, x, square);
+    }
+    let (hi, lo) = split_26(x);
+    ((hi * hi - square) + (hi + hi) * lo) + lo * lo
+}
+
 /// x rounded to an integer r with |x - r| <= 1/2 in every rounding mode
 /// (ties to even when rounding to nearest), for finite x.
 ///

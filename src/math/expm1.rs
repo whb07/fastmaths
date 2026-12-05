@@ -12,7 +12,8 @@
 //! special path: there k = i = 0, S = 1, and the result is q itself.
 
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
-use super::{fasttwosum, mla, mul_err, two_sum};
+use super::utils::{mul_err_approx, square_err_approx};
+use super::{fasttwosum, mla, two_sum};
 
 static TINY: f64 = 1.0e-300;
 const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
@@ -85,7 +86,7 @@ fn expm1_q<const HW: bool>(rh: f64, rl: f64) -> (f64, f64) {
     let ql = mla::<HW>(
         rh * r2,
         poly,
-        e0 + mla::<HW>(rh, rl, rl + 0.5 * mul_err::<HW>(rh, rh, r2)),
+        e0 + mla::<HW>(rh, rl, rl + 0.5 * square_err_approx::<HW>(rh, r2)),
     );
     (qh, ql)
 }
@@ -162,14 +163,17 @@ pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) 
     let kd = z + SHIFT;
     let ki = kd.to_bits();
     let kd = kd - SHIFT;
-    // r = x - kd ln2/N as rh + rl. kd * NEG_LN2_HI_N is exact (the constant
-    // has 36 bits and |kd| < 2^17) and so is its sum with x (x is within a
-    // factor of 2 of kd ln2/N when kd != 0), with or without a fused
-    // operation.
+    // r = x - kd ln2/N as rh + rl. The product with the 36-bit high part
+    // is exact for |kd| < 2^17. Typically the subtraction is exact by
+    // Sterbenz. At the first nonzero reduction index, where Sterbenz can
+    // fail, the difference is in x's binade or below and the grid of the
+    // high part is coarser than the grid of x. The subtraction is still exact.
     let r1 = mla::<HW>(kd, NEG_LN2_HI_N, x);
+    // The low part is less than 2^-38 of the high part. Rounding its
+    // product contributes less than 2^-81 absolute error over the whole
+    // input range, or less than 2^-88 |x| for small x where expm1 cancels.
     let p = kd * NEG_LN2_LO_N;
-    let (rh, re) = two_sum(r1, p);
-    let rl = re + mul_err::<HW>(kd, NEG_LN2_LO_N, p);
+    let (rh, rl) = two_sum(r1, p);
 
     // S = 2^k H_i. expm1 scales it by 2^-64 to keep both it and Dekker's
     // split finite up to the overflow threshold. Bounded callers can use 0.
@@ -188,7 +192,7 @@ pub(crate) fn exp_add_dd<const HW: bool, const SCALE: u64>(x: f64, addend: f64) 
     // (S + addend) + S w.
     let (ah, al) = two_sum(s, addend);
     let bh = s * qh;
-    let bl = mla::<HW>(s, wl, mul_err::<HW>(s, qh, bh));
+    let bl = mla::<HW>(s, wl, mul_err_approx::<HW>(s, qh, bh));
     // For a negative addend, |S + addend| / S exceeds 2^-8 except when
     // they cancel exactly. For a positive addend it exceeds 1. Both
     // bounds exceed |qh|, so the fast two-sum recovers the error.

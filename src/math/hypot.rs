@@ -4,7 +4,7 @@
 //! with a correction for the rounding of the sum of squares,
 //! which is formed exactly (double-double) with or without FMA.
 
-use super::utils::split_26;
+use super::utils::{split_26, square_err_approx};
 use super::{mla, mul_err, residual, sqrt};
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
@@ -15,14 +15,6 @@ const TWO29: f64 = f64::from_bits(0x41c0_0000_0000_0000); // 2^29
 const EPS60: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
 // The smaller ordered kernel benchmarks faster on scalar WebAssembly.
 const UNORDERED_KERNEL: bool = !cfg!(all(target_arch = "wasm32", not(target_feature = "simd128")));
-
-/// a^2 - p for p = a * a rounded, to within 2^-106 a^2 (only lo * lo is
-/// rounded), without FMA. Needs a^2 far from underflow.
-#[inline(always)]
-fn sq_err(a: f64, p: f64) -> f64 {
-    let (hi, lo) = split_26(a);
-    ((hi * hi - p) + (hi + hi) * lo) + lo * lo
-}
 
 /// sqrt(x^2 + y^2) as h + n / (2h) with h = sqrt(sh) rounded and n the
 /// residual x^2 + y^2 - h^2, returned as (h, n). The squares must be far
@@ -53,7 +45,7 @@ fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f6
         let sl = se + (mul_err::<HW>(x, x, p) + mul_err::<HW>(y, y, q));
         return (h, residual::<HW>(h, h, sh) + sl);
     }
-    let sl = se + (sq_err(x, p) + sq_err(y, q));
+    let sl = se + (square_err_approx::<false>(x, p) + square_err_approx::<false>(y, q));
     // sh - h^2 = ((sh - hh^2) - 2 hh hl) - hl^2: the first two steps are
     // exact (Sterbenz, then a multiple of ulp(hh hl) below 2^26 of them);
     // hl^2 joins sl off the critical path. (Written hl (hh - h) = -hl^2 so
