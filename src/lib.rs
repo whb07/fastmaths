@@ -6776,7 +6776,7 @@ mod tests {
     }
 
     /// cbrt of an exact cube n^3 2^3k is exactly n 2^k in every rounding
-    /// mode. (INEXACT may be raised, as glibc does, e.g. for cbrt(27).)
+    /// mode, with no IEEE exceptions (checked on x86_64).
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6793,9 +6793,14 @@ mod tests {
                         // n^3 < 2^36: exact, and so is the scaling.
                         let cube = u64::from(n).pow(3) as f64 * pow2(3 * k);
                         for (x, want) in [(cube, root), (-cube, -root)] {
-                            let got = fastmaths::cbrt(black_box(x));
-                            if got.to_bits() != want.to_bits() {
-                                bad.push((x, got));
+                            #[cfg(target_arch = "x86_64")]
+                            let (got, flags) = crate::math::test_fenv::with_ieee_flags(|| {
+                                fastmaths::cbrt(black_box(x))
+                            });
+                            #[cfg(not(target_arch = "x86_64"))]
+                            let (got, flags) = (fastmaths::cbrt(black_box(x)), 0);
+                            if got.to_bits() != want.to_bits() || flags != 0 {
+                                bad.push((x, got, flags));
                             }
                         }
                     }
@@ -6804,7 +6809,7 @@ mod tests {
             });
             let mut bad: Vec<String> = bad
                 .iter()
-                .map(|(x, got)| format!("cbrt({x:e}) = {got:e}"))
+                .map(|(x, got, flags)| format!("cbrt({x:e}) = {got:e} (flags {flags:#x})"))
                 .collect();
             bad.truncate(20);
             assert!(bad.is_empty(), "mode {mode:#x}:\n{}", bad.join("\n"));

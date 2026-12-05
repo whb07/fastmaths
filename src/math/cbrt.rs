@@ -38,6 +38,54 @@ const TWO_M75: f64 = f64::from_bits(0x3b40_0000_0000_0000);
 const TWO_M98: f64 = f64::from_bits(0x39d0_0000_0000_0000);
 const SIG_MASK: u64 = (1 << 52) - 1;
 
+// Low nine bits of the cube root of every odd residue modulo 512,
+// packed alongside the inverse of its derivative modulo 512.
+const ROOT_MOD_512: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut root = 1u32;
+    while root < 512 {
+        let derivative = 3 * root * root;
+        let mut inverse = 1u32;
+        let mut i = 0;
+        while i < 4 {
+            inverse = inverse.wrapping_mul(2u32.wrapping_sub(derivative.wrapping_mul(inverse)));
+            i += 1;
+        }
+        let cube = (root * root * root) & 511;
+        table[(cube >> 1) as usize] = root | ((inverse & 511) << 9);
+        root += 2;
+    }
+    table
+};
+
+const CUBE_RESIDUES_MOD_63: u64 = {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < 63 {
+        mask |= 1 << ((i * i * i) % 63);
+        i += 1;
+    }
+    mask
+};
+
+#[cold]
+#[inline(never)]
+fn exact_cube(odd: u64, exponent: i32, sign: u64) -> Option<f64> {
+    let entry = ROOT_MOD_512[((odd & 511) >> 1) as usize];
+    let root = u64::from(entry & 511);
+    // Lift the root modulo 512 to a root modulo 512^2. A true root has
+    // at most 18 significant bits and must equal this residue.
+    let correction = odd.wrapping_sub(root * root * root) >> 9;
+    let root = root + (((correction.wrapping_mul(u64::from(entry >> 9))) & 511) << 9);
+    if root * root * root != odd {
+        return None;
+    }
+    let binade = 63 - root.leading_zeros();
+    let mantissa = (root << (52 - binade)) & SIG_MASK;
+    let exponent = (exponent / 3 + binade as i32 + 1023) as u64;
+    Some(f64::from_bits((sign << 63) | (exponent << 52) | mantissa))
+}
+
 /// Cube root, correctly rounded in every rounding mode.
 #[inline]
 pub fn cbrt(x: f64) -> f64 {
@@ -68,6 +116,20 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
         mant <<= nz;
         mant &= SIG_MASK;
         e = e.wrapping_sub(nz - 1);
+    }
+
+    // An exact cube has an exponent divisible by three after removing
+    // all powers of two. Its odd significand must be a cube modulo 63.
+    let significand = (1 << 52) | mant;
+    let zeros = significand.trailing_zeros();
+    let exponent = e as i32 - 1075 + zeros as i32;
+    if exponent % 3 == 0 {
+        let odd = significand >> zeros;
+        if (CUBE_RESIDUES_MOD_63 >> (odd % 63)) & 1 != 0 {
+            if let Some(exact) = exact_cube(odd, exponent, sign) {
+                return exact;
+            }
+        }
     }
 
     e = e.wrapping_add(3072);
