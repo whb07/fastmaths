@@ -34,7 +34,9 @@ const DYADIC_MAX: u64 = 1.0f64.to_bits();
 // For c = k / 256 and k = -256 through 256, MPFR gives a = expm1(c)
 // and s = exp(c). Store a rounded to binary64, its residual, the high
 // 26 bits of s, and the residual of s after truncation.
-static DYADIC: [[f64; 4]; 513] = include!("expm1_dyadic_data.rs");
+#[repr(align(32))]
+struct DyadicTable([[f64; 4]; 513]);
+static DYADIC: DyadicTable = DyadicTable(include!("expm1_dyadic_data.rs"));
 
 // Taylor coefficients of e^r - 1 beyond r + r^2/2; with |r| <= 2^-8.5 the
 // first omitted term, r^8/8!, is below 2^-74 relative to r.
@@ -149,7 +151,7 @@ fn expm1_dyadic(x: f64) -> f64 {
     let index = ((z.to_bits() as i32) + 256) as usize;
     // SAFETY: rounding x within [-1, 1] keeps c in that range. The low
     // word of z is 256*c as a signed integer, so index is in 0..513.
-    let [a, a_tail, scale, scale_tail] = unsafe { *DYADIC.get_unchecked(index) };
+    let [a, a_tail, scale, scale_tail] = unsafe { *DYADIC.0.get_unchecked(index) };
     let r = x - (z - DYADIC_SHIFT);
     let (rh, rl) = split_26(r);
     let r2 = r * r;
@@ -174,12 +176,22 @@ fn expm1_dyadic(x: f64) -> f64 {
     if lower == h + (l + error) {
         return lower;
     }
-    expm1_dyadic_accurate(x)
+    expm1_dyadic_accurate(x, h, l, scale, r2)
 }
 
 #[cold]
 #[inline(never)]
-fn expm1_dyadic_accurate(x: f64) -> f64 {
+fn expm1_dyadic_accurate(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
+    // Near the center of the bin, the nonlinear terms need a smaller
+    // bound than the one for the full bin. Allow 2^-49 * r^2 for those
+    // terms and 2^-76 for the constant and linear corrections.
+    const NONLINEAR_ERROR: f64 = f64::from_bits(0x3ce0_0000_0000_0000);
+    const LINEAR_ERROR: f64 = f64::from_bits(0x3b30_0000_0000_0000);
+    let error = scale * (r2 * NONLINEAR_ERROR + LINEAR_ERROR);
+    let lower = h + (l - error);
+    if lower == h + (l + error) {
+        return lower;
+    }
     let mode = rounding_mode();
     let negative = x.is_sign_negative();
     let up = matches!(
