@@ -7,6 +7,8 @@
 //! a slower, more accurate path (also covering half- and quarter-integers)
 //! is needed.
 
+use super::arch::{Rounding, rounding_mode};
+use super::utils::{raise_underflow, signed_sum};
 use super::{asdouble, exp, expm1, fasttwosum, fma_t, mla, mul_err, residual, roundeven_finite};
 use super::{copysign, floor, rint};
 
@@ -4918,42 +4920,63 @@ fn exp_dd_parts<const HW: bool>(h: f64, l: f64) -> (f64, f64) {
     (ph, pl)
 }
 
-/// `exp(h + l)` rounded to one double, without the spurious UNDERFLOW that
+/// Signed `exp(h + l)` rounded to one double, without the spurious UNDERFLOW that
 /// `exp_dd_parts(h, l)` + sum raises for tiny normal results (its low-order
 /// product is ~2^-53 below the result and becomes subnormal). For results in
 /// [2^-1022, 2^-900) the product is formed scaled up by 2^200 (exact, on the
 /// bits); the final scaling back is exact because the result is normal.
 #[inline]
-fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64) -> f64 {
-    if (-745.2..-650.0).contains(&h) {
+fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64, negative: bool) -> f64 {
+    if h < -745.2 {
+        // Even after adding l, the magnitude is below half a subnormal ULP.
+        return super::underflow(negative);
+    }
+    if h < -650.0 {
         // Result below ~5e-283: form e^(h + l) * 2^200 as a double-double
         // (all parts normal) and scale back with a single rounding.
         let (eh, el) = super::exp::exp_dd_scaled::<HW>(h, 200);
+        let sign = if negative { -1.0 } else { 1.0 };
+        let correction = exp_l_corr::<HW>(eh, expm1(l), el);
         let mut sl = 0.0;
-        let sh = fasttwosum(eh, exp_l_corr::<HW>(eh, expm1(l), el), &mut sl);
-        if sh >= TWO_POW_M822 {
+        let sh = fasttwosum(sign * eh, sign * correction, &mut sl);
+        if sh.abs() >= TWO_POW_M822 {
             // Normal result: scaling back is exact.
             return sh * TWO_POW_M200;
         }
         // Subnormal result: round sh + sl to a multiple of 2^-874 (2^-1074
         // after scaling) once, instead of rounding sh to 53 bits and then
-        // again to the subnormal grid. In units of 2^-874 (exact scaling),
-        // nh < 2^52; rounding nh to an integer can only be wrong in an exact
-        // tie, which the sign of nl breaks.
+        // again to the subnormal grid. The signed shift has spacing 1,
+        // and the low part resolves any rounding boundary.
         let nh = sh * TWO_POW_874;
         let nl = sl * TWO_POW_874;
-        let mut k = (nh + ROUND_INT_SHIFT) - ROUND_INT_SHIFT;
+        let shift = sign * ROUND_INT_SHIFT;
+        let mut k = (nh + shift) - shift;
         let d = nh - k;
-        if d == 0.5 && nl > 0.0 {
-            k += 1.0;
-        } else if d == -0.5 && nl < 0.0 {
-            k -= 1.0;
+        let mode = rounding_mode();
+        if mode == Rounding::Nearest {
+            if d == 0.5 && nl > 0.0 {
+                k += 1.0;
+            } else if d == -0.5 && nl < 0.0 {
+                k -= 1.0;
+            }
+        } else {
+            let upward = mode == Rounding::Up || (mode == Rounding::TowardZero && negative);
+            let step = if upward { -1.0 } else { 1.0 };
+            let residual = step * (d + nl);
+            if residual < 0.0 {
+                k -= step;
+            } else if residual >= 1.0 {
+                k += step;
+            }
         }
-        // k <= 2^52 is an integer, so this product is exact.
-        return k * f64::from_bits(1);
+        if k.abs() < ROUND_INT_SHIFT {
+            raise_underflow();
+        }
+        // The product is exact. Preserve the sign if k rounded to zero.
+        return copysign(k * f64::from_bits(1), sign);
     }
     let (ph, pl) = exp_dd_parts::<HW>(h, l);
-    ph + pl
+    signed_sum(ph, pl, u64::from(negative) << 63)
 }
 
 // ---- tgamma fast-path coefficients (core-math) ----
@@ -6095,10 +6118,8 @@ fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
         }
         let mut sl = 0.0;
         let sh = sinpi_parts::<HW>(x, &mut sl);
-        let sign = if sh.is_sign_negative() { -1.0 } else { 1.0 };
         let (lh, ll) = as_lgamma_accurate_dd::<HW>(x);
-        let y = exp_dd_sum_tiny_safe::<HW>(lh, ll);
-        return if sign < 0.0 { -y } else { y };
+        return exp_dd_sum_tiny_safe::<HW>(lh, ll, sh.is_sign_negative());
     }
     tgamma_pos::<HW>(x)
 }

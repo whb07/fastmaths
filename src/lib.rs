@@ -7435,6 +7435,35 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn tgamma_reflection_rounds_at_underflow() {
+        use core::hint::black_box;
+
+        let modes = [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+        let sign = (-0.0f64).to_bits();
+        for (x, expected) in [
+            (-178.125, [sign, sign | 1, sign, sign]),
+            (-182.25, [sign, sign | 1, sign, sign]),
+            (-183.75, [0, 0, 1, 0]),
+        ] {
+            for (mode, want) in modes.into_iter().zip(expected) {
+                let run = || fastmaths::tgamma(black_box(x));
+                #[cfg(target_arch = "x86_64")]
+                let (got, flags) =
+                    with_rounding_mode(mode, || crate::math::test_fenv::with_ieee_flags(run));
+                #[cfg(target_arch = "aarch64")]
+                let got = with_rounding_mode(mode, run);
+                assert_eq!(got.to_bits(), want, "tgamma({x:e}) mode {mode:#x}");
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(flags, 16 | 32, "tgamma({x:e}) mode {mode:#x}");
+            }
+        }
+    }
+
     /// tgamma just below its overflow threshold: within 0.51 ULP of MPFR
     /// (round-to-nearest) and no INVALID (x86_64).
     #[cfg(feature = "mpfr")]
