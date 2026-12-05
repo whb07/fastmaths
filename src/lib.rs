@@ -2774,6 +2774,51 @@ mod tests {
         assert_ulp_eq(actual, expected, max_ulps, context);
     }
 
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn asin_acos_round_near_directed_boundaries() {
+        use rug::float::Round;
+
+        for bits in [
+            0x3fdf_ffff_ffff_ffff,
+            0x3fe0_0000_0000_0000,
+            0x3fe1_e000_0000_001a,
+            0x3fe2_6727_7dd9_4714,
+            0x3fed_a04a_13fa_aad4,
+            0x3fef_ffff_ffff_ffff,
+        ] {
+            for x in [f64::from_bits(bits), -f64::from_bits(bits)] {
+                let a = Float::with_val(MPFR_PREC, x).asin();
+                let b = Float::with_val(MPFR_PREC, x).acos();
+                for (mode, round) in [
+                    (FE_TONEAREST, Round::Nearest),
+                    (FE_DOWNWARD, Round::Down),
+                    (FE_UPWARD, Round::Up),
+                    (FE_TOWARDZERO, Round::Zero),
+                ] {
+                    let (asin, acos) = with_rounding_mode(mode, || {
+                        let x = core::hint::black_box(x);
+                        (fastmaths::asin(x), fastmaths::acos(x))
+                    });
+                    assert_eq!(
+                        asin.to_bits(),
+                        a.to_f64_round(round).to_bits(),
+                        "asin({x}) in rounding mode {mode:#x}"
+                    );
+                    assert_eq!(
+                        acos.to_bits(),
+                        b.to_f64_round(round).to_bits(),
+                        "acos({x}) in rounding mode {mode:#x}"
+                    );
+                }
+            }
+        }
+    }
+
     fn rand_u64(state: &mut u64) -> u64 {
         const A: u64 = 6364136223846793005;
         const C: u64 = 1442695040888963407;

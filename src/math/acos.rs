@@ -5,8 +5,9 @@
 //! for x >= 1/2 or x <= -1/2. The additions of pi/2 and pi are also in
 //! double-double, so the result is rounded essentially once.
 
+use super::arc_precision::finish;
 use super::asin::{asin_half_angle_dd, asin_small_dd};
-use super::utils::round_angle;
+use super::utils::{round_angle, rounds_to_nearest};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla};
 
 const PI_HI: f64 = core::f64::consts::PI;
@@ -42,23 +43,32 @@ fn acos_impl<const HW: bool>(x: f64) -> f64 {
         return round_angle(PIO2_HI);
     }
 
+    if rounds_to_nearest() {
+        acos_core::<HW, true>(x, ax, ux)
+    } else {
+        acos_core::<HW, false>(x, ax, ux)
+    }
+}
+
+#[inline(always)]
+fn acos_core<const HW: bool, const RN: bool>(x: f64, ax: f64, ux: u64) -> f64 {
     if ax < 0.5 {
         // pi/2 - asin(x), asin(x) = sign(x) asin(|x|): asin(|x|) < 1/2 <
         // pi/2, so the fast two-sum is exact.
-        let (h, l) = asin_small_dd::<HW>(ax);
+        let (h, l) = asin_small_dd::<HW, RN>(ax);
         let (h, l) = if ux >> 63 == 0 { (-h, -l) } else { (h, l) };
         let mut e = 0.0;
         let r = fasttwosum(PIO2_HI, h, &mut e);
-        return r + (e + (PIO2_LO + l));
+        return finish::<true, RN>(x, r, e + (PIO2_LO + l));
     }
     // 2 asin(s) for x > 0, pi - 2 asin(s) for x < 0 (2 asin(s) <= pi/3, so
     // the fast two-sum is exact). A branch-free select of 0 or pi measured
     // slower than this branch, as in atan2.
-    let (h, l) = asin_half_angle_dd::<HW>(ax);
+    let (h, l) = asin_half_angle_dd::<HW, RN>(ax);
     if ux >> 63 == 0 {
-        return 2.0 * h + 2.0 * l;
+        return finish::<true, RN>(x, 2.0 * h, 2.0 * l);
     }
     let mut e = 0.0;
     let r = fasttwosum(PI_HI, -2.0 * h, &mut e);
-    r + (e + mla::<HW>(-2.0, l, PI_LO))
+    finish::<true, RN>(x, r, e + mla::<HW>(-2.0, l, PI_LO))
 }

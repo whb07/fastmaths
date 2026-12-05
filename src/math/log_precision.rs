@@ -90,9 +90,9 @@ fn log_interval<const M: usize>(input: LogInput, up: bool) -> (u64, u64) {
         LogInput::Encoded(ix, base) => {
             let log = log_magnitude::<M>(ix);
             match base {
-                Base::Two => log.mul(Fixed::from_log(&INV_LN2)),
+                Base::Two => log.mul(Fixed::from_192(&INV_LN2)),
                 Base::Natural => log,
-                Base::Ten => log.mul(Fixed::from_log(&INV_LN10)),
+                Base::Ten => log.mul(Fixed::from_192(&INV_LN10)),
             }
         }
         LogInput::OnePlus(x) => log1p_magnitude::<M>(x),
@@ -121,7 +121,7 @@ pub(super) fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
         Fixed::<M>::shifted(fraction, Fixed::<M>::FRAC).div_word(u128::from((1 << 53) + fraction));
     let ln_m = log_series(r);
     let k_ln2 = Fixed::<M>::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC)
-        .mul(Fixed::from_log(&LN2));
+        .mul(Fixed::from_192(&LN2));
     if k < 0 {
         k_ln2.sub(ln_m).0
     } else {

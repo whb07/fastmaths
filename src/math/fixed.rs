@@ -61,9 +61,10 @@ impl<const M: usize> Fixed<M> {
         }
     }
 
-    pub(super) fn from_log(log: &[u64; 4]) -> Self {
+    /// Truncate a constant with 192 fractional bits to the working precision.
+    pub(super) fn from_192(value: &[u64; 4]) -> Self {
         let mut words = [0; M];
-        words.copy_from_slice(&log[4 - M..]);
+        words.copy_from_slice(&value[4 - M..]);
         Self(words)
     }
 

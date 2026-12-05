@@ -8,7 +8,7 @@ use super::utils::{mla, mul_err, raise_underflow};
 /// An interval for the directed rounding of base^x, computed at 128 or
 /// 192 fractional bits. The caller has already checked the input range.
 fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u64) {
-    let ln2 = Fixed::<M>::from_log(&LN2);
+    let ln2 = Fixed::<M>::from_192(&LN2);
     let (reduced, negative) = if matches!(base, Base::Two) {
         // x and k differ by less than one, so x - k is exact.
         let r = x - f64::from(k);
@@ -16,7 +16,7 @@ fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u
     } else {
         let mut input = Fixed::from_float(x);
         if matches!(base, Base::Ten) {
-            input = input.mul(Fixed::from_log(&LN10));
+            input = input.mul(Fixed::from_192(&LN10));
         }
         let scale = Fixed::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC);
         let offset = ln2.mul(scale);
@@ -58,7 +58,7 @@ pub(super) fn exp_series<const M: usize>(reduced: Fixed<M>, negative: bool) -> F
 fn hyperbolic_interval<const M: usize, const COSH: bool>(ax: f64, k: i32, up: bool) -> (u64, u64) {
     let input = Fixed::<M>::from_float(ax);
     let scale = Fixed::shifted(k as u64, Fixed::<M>::FRAC);
-    let offset = Fixed::from_log(&LN2).mul(scale);
+    let offset = Fixed::from_192(&LN2).mul(scale);
     let (diff, borrow) = input.sub(offset);
     let reduced = if borrow { offset.sub(input).0 } else { diff };
     // With ax = k ln(2) + r, combine e^r and 2^(-2k) e^-r,
@@ -235,7 +235,7 @@ fn pow_interval<const M: usize>(
 ) -> (PowerRounding, PowerRounding, PowerRounding) {
     let log = super::log_precision::log_magnitude::<M>(ix);
     let abs_x = log.mul(Fixed::from_float(y));
-    let ln2 = Fixed::from_log(&LN2);
+    let ln2 = Fixed::from_192(&LN2);
     let offset = ln2.mul(Fixed::shifted(
         u64::from(k.unsigned_abs()),
         Fixed::<M>::FRAC,

@@ -28,6 +28,7 @@ macro_rules! dispatch_fma {
 
 mod acos;
 mod acosh;
+mod arc_precision;
 mod arch;
 mod asin;
 mod asinh;
