@@ -41,7 +41,11 @@ fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f6
     let sh = p + q;
     // Only the sum residual needs the larger square first. The
     // square root and the square residuals are independent of this order.
-    let (hi, lo) = if ORDERED || p >= q { (p, q) } else { (q, p) };
+    let (hi, lo) = if ORDERED {
+        (p, q)
+    } else {
+        ordered_squares(p, q)
+    };
     // sh - hi is exact by Sterbenz in every rounding mode.
     let se = lo - (sh - hi);
     let h = sqrt(sh);
@@ -57,6 +61,28 @@ fn kernel_parts<const HW: bool, const ORDERED: bool>(x: f64, y: f64) -> (f64, f6
     // the chain by a quarter.)
     let (hh, hl) = split_26(h);
     (h, ((sh - hh * hh) - (hh + hh) * hl) + (sl + hl * (hh - h)))
+}
+
+// Return the larger square first. Both squares are normal in the unscaled
+// kernel, so scalar min and max need no NaN or signed-zero handling.
+#[inline(always)]
+fn ordered_squares(p: f64, q: f64) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_max_sd, _mm_min_sd, _mm_set_sd};
+
+        // SAFETY: scalar double-precision min and max are part of SSE2.
+        unsafe {
+            let p = _mm_set_sd(p);
+            let q = _mm_set_sd(q);
+            (
+                _mm_cvtsd_f64(_mm_max_sd(p, q)),
+                _mm_cvtsd_f64(_mm_min_sd(p, q)),
+            )
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if p >= q { (p, q) } else { (q, p) }
 }
 
 /// sqrt(x^2 + y^2) = h + n / (2h), rounded once (one FMA when `HW`).
@@ -256,15 +282,17 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         // NaNs and infinities sort above all finite magnitudes.
         let ix = ax.to_bits();
         let iy = ay.to_bits();
-        let hi = ix.max(iy);
-        let lo = ix.min(iy);
+        const SPAN: u64 = LARGE_VAL.to_bits() - TINY_VAL.to_bits();
+        // Unsigned offsets above SPAN include values below TINY_VAL.
+        let x_offset = ix.wrapping_sub(TINY_VAL.to_bits());
+        let y_offset = iy.wrapping_sub(TINY_VAL.to_bits());
         // Subtracting 27 exponent steps is exact in these normal binades.
         // The magnitude encodings therefore also test ay > ax * 2^-27.
-        let unscaled =
-            (hi <= LARGE_VAL.to_bits()) & (lo >= TINY_VAL.to_bits()) & (hi - lo < (27u64 << 52));
-        if UNORDERED_KERNEL && unscaled {
+        if UNORDERED_KERNEL && x_offset.max(y_offset) <= SPAN && ix.abs_diff(iy) < (27u64 << 52) {
             return kernel::<HW, false>(x, y);
         }
+        let hi = ix.max(iy);
+        let lo = ix.min(iy);
         if hi >= f64::INFINITY.to_bits() {
             return hypot_nonfinite(x, y);
         }
