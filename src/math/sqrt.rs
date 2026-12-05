@@ -1,10 +1,9 @@
 //! sqrt(x) implementation.
 //!
-//! The correctly rounded hardware instruction where Rust exposes one without
-//! std (x86 with SSE2, aarch64), which implements every IEEE 754 special
-//! case and flag. Elsewhere (wasm32 included: its `f64.sqrt` is not exposed
-//! on stable without std), a correctly rounded (to nearest) square root: a
-//! Newton estimate, corrected exactly in integer arithmetic.
+//! Uses the square-root instruction on x86 with SSE2 and on AArch64, including
+//! IEEE 754 special cases and flags. On wasm32 with SIMD enabled it uses the
+//! vector square-root instruction. Other targets use a Newton estimate and an
+//! exact integer correction for round to nearest.
 
 #[cfg(any(
     target_arch = "x86_64",
@@ -37,10 +36,18 @@ fn sqrt_hw(x: f64) -> f64 {
     r
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sqrt_hw(x: f64) -> f64 {
+    use core::arch::wasm32::{f64x2_extract_lane, f64x2_splat, f64x2_sqrt};
+    f64x2_extract_lane::<0>(f64x2_sqrt(f64x2_splat(x)))
+}
+
 #[cfg(not(any(
     target_arch = "x86_64",
     all(target_arch = "x86", target_feature = "sse2"),
-    target_arch = "aarch64"
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 #[inline(always)]
 fn sqrt_hw(x: f64) -> f64 {
@@ -60,7 +67,8 @@ pub fn sqrt(x: f64) -> f64 {
     any(
         target_arch = "x86_64",
         all(target_arch = "x86", target_feature = "sse2"),
-        target_arch = "aarch64"
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
     ),
     allow(dead_code)
 )]
@@ -180,7 +188,7 @@ mod tests {
     /// Use std's independent square root as a reference on both scalar
     /// and SIMD targets.
     #[test]
-    fn sqrt_portable_matches_reference() {
+    fn sqrt_kernels_match_reference() {
         for bin in 0..=48 {
             let boundary = 1.0 + f64::from(bin) / 16.0;
             for offset in -3..=3 {
@@ -206,12 +214,14 @@ mod tests {
             if !x.is_finite() {
                 continue;
             }
+            let expected = x.sqrt().to_bits();
             assert_eq!(
                 sqrt_portable(x).to_bits(),
-                x.sqrt().to_bits(),
+                expected,
                 "sqrt_portable({x:e}) [{:#x}]",
                 x.to_bits()
             );
+            assert_eq!(sqrt(x).to_bits(), expected, "sqrt({x:e})");
         }
     }
 }
