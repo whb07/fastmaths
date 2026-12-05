@@ -672,6 +672,99 @@ fn pow_exp(x: f64, y: f64, negative: bool) -> f64 {
     pow_exp_generic(x, y, negative)
 }
 
+/// Write the magnitude of a finite nonzero binary64 as odd * 2^exponent.
+fn odd_significand(x: f64) -> (u64, i32) {
+    let bits = x.abs().to_bits();
+    let field = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let (significand, exponent) = if field == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), field - 1075)
+    };
+    let trailing = significand.trailing_zeros();
+    (significand >> trailing, exponent + trailing as i32)
+}
+
+#[cold]
+#[inline(never)]
+fn exact_power(x: f64, y: f64) -> Option<f64> {
+    let (mut odd, mut x_scale) = odd_significand(x);
+    let (numerator, y_scale) = odd_significand(y);
+    if x.is_sign_negative() && y_scale < 0 {
+        return None;
+    }
+    let sign = if x.is_sign_negative() && y_scale == 0 {
+        1u64 << 63
+    } else {
+        0
+    };
+
+    if odd == 1 {
+        if x_scale == 0 {
+            return Some(f64::from_bits(sign | 1.0f64.to_bits()));
+        }
+        // (2^k)^y is exact when k*y is an integer in the exponent range.
+        // A nonzero |k| <= 1074 cannot absorb more than ten divisions by 2.
+        if !(-10..=10).contains(&y_scale) {
+            return None;
+        }
+        let mut e = i128::from(x_scale) * i128::from(numerator);
+        if y_scale < 0 {
+            let denominator = 1 << -y_scale;
+            if e % denominator != 0 {
+                return None;
+            }
+            e /= denominator;
+        } else {
+            e <<= y_scale;
+        }
+        if y.is_sign_negative() {
+            e = -e;
+        }
+        return pack_exact_power(1, e, sign);
+    }
+
+    // Negative exponents leave an odd denominator. Positive fractional
+    // exponents require both the odd part and the exponent to admit the
+    // same exact dyadic root.
+    if y.is_sign_negative() || !(-5..=5).contains(&y_scale) || numerator > 33 {
+        return None;
+    }
+    if y_scale < 0 {
+        let root_degree = 1 << -y_scale;
+        if x_scale % root_degree != 0 {
+            return None;
+        }
+        x_scale /= root_degree;
+        for _ in y_scale..0 {
+            let root = odd.isqrt();
+            if root * root != odd {
+                return None;
+            }
+            odd = root;
+        }
+    }
+    let power = (numerator as u32) << y_scale.max(0);
+    let odd_power = odd.checked_pow(power)?;
+    pack_exact_power(odd_power, i128::from(x_scale) * i128::from(power), sign)
+}
+
+fn pack_exact_power(odd: u64, scale: i128, sign: u64) -> Option<f64> {
+    let binade = 63 - odd.leading_zeros();
+    let exponent = scale + i128::from(binade);
+    if binade > 52 || scale < -1074 || exponent > 1023 {
+        return None;
+    }
+    let bits = if exponent < -1022 {
+        odd << (scale + 1074) as u32
+    } else {
+        let fraction = (odd << (52 - binade)) & ((1 << 52) - 1);
+        (((exponent + 1023) as u64) << 52) | fraction
+    };
+    Some(f64::from_bits(bits | sign))
+}
+
 /// x^y (C99 Annex F special cases).
 #[inline]
 pub fn pow(x: f64, y: f64) -> f64 {
@@ -763,6 +856,14 @@ pub fn pow(x: f64, y: f64) -> f64 {
         };
     }
 
+    // An exact power of a non-unit base requires |y| <= 1074 with
+    // at most ten fractional bits. Such y have 32 trailing zero bits.
+    if y.to_bits() as u32 == 0 {
+        if let Some(exact) = exact_power(x, y) {
+            return exact;
+        }
+    }
+
     if x > 0.0 {
         return pow_exp(x, y, false);
     }
@@ -770,6 +871,9 @@ pub fn pow(x: f64, y: f64) -> f64 {
     let (y_is_int, y_is_odd) = classify_integer(y);
     if !y_is_int {
         return super::domain_nan(x); // NaN, raising INVALID
+    }
+    if x == -1.0 {
+        return if y_is_odd { -1.0 } else { 1.0 };
     }
     let sign_neg = y_is_odd;
     let ax = -x;
@@ -821,6 +925,30 @@ mod special_case_tests {
             let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(2.0)));
             assert_eq!(got.to_bits(), want.to_bits());
             assert_eq!(flags, 0);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pow_exact_binary_and_dyadic_powers_raise_no_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        for (x, y, expected) in [
+            (3.0, 3.0, 27.0f64),
+            (-3.0, 3.0, -27.0),
+            (81.0, 0.25, 3.0),
+            (81.0, 0.75, 27.0),
+            (9.0, 0.5, 3.0),
+            (4.0, -0.5, 0.5),
+            (2.0, 1023.0, f64::from_bits(2046u64 << 52)),
+            (2.0, -1074.0, f64::from_bits(1)),
+            (f64::from_bits(1), 0.5, f64::from_bits(486u64 << 52)),
+            (-1.0, 1_048_577.0, -1.0),
+        ] {
+            let (got, flags) = with_ieee_flags(|| pow(black_box(x), black_box(y)));
+            assert_eq!(got.to_bits(), expected.to_bits(), "{x}^{y}");
+            assert_eq!(flags, 0, "{x}^{y}");
         }
     }
 
