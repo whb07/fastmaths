@@ -138,6 +138,8 @@ The `log1p` comparison at `2ee1209` against `75dcfa8` measured the following tim
 | `log1p` throughput | 4.78 → 5.11 (5.51) | 5.28 → 5.54 (5.64) | 5.29 → 4.82 (5.64) |
 | `log1p` latency | 14.44 → 11.92 (15.11) | 14.55 → 11.78 (15.41) | 14.54 → 13.41 (15.31) |
 
+A follow-up `erfc` benchmark at `2ee1209` measured software-FMA throughput of 36.81 ns/call and latency of 45.88 ns/call. The corresponding values at `3e5f2c1` were 35.52 and 44.64 ns/call in the same comparison.
+
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the minimum per function. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
