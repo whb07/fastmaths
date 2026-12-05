@@ -157,3 +157,110 @@ pub(super) fn exp_directed<const HW: bool>(x: f64, base: Base) -> f64 {
     }
     f64::from_bits(bits)
 }
+
+/// Directed pow for a finite inexact result or a range error. Exact powers
+/// and exponents outside [2^-65, 2^63) in magnitude are handled by pow.
+#[cold]
+#[inline(never)]
+pub(super) fn pow_directed<const HW: bool>(
+    ix: u64,
+    y: f64,
+    arg_hi: f64,
+    arg_lo: f64,
+    negative: bool,
+) -> f64 {
+    // The generic product splits both factors. Its coarse high part can
+    // leave a tail of order 2^-27 times x, too large to linearize exp.
+    let x = arg_hi + arg_lo;
+    let tail = (arg_hi - x) + arg_lo;
+    if x > 711.0 {
+        return super::overflow(negative);
+    }
+    if x < -747.0 {
+        return super::underflow(negative);
+    }
+    if x.abs() < 600.0 {
+        let (hi, lo) = exp_dd::<HW>(x);
+        let lo = mla::<HW>(hi, tail, lo);
+        // Cover the error in y ln(|base|) and the reduced exponential.
+        let error = hi
+            * (x.abs() * f64::from_bits(0x3c30_0000_0000_0000)
+                + f64::from_bits(0x3c70_0000_0000_0000));
+        let (hi, lo) = if negative { (-hi, -lo) } else { (hi, lo) };
+        let lower = hi + (lo - error);
+        let upper = hi + (lo + error);
+        if lower == upper {
+            return lower;
+        }
+    }
+    let k = (x * core::f64::consts::LOG2_E) as i32;
+    let up = rounding_mode()
+        == if negative {
+            Rounding::Down
+        } else {
+            Rounding::Up
+        };
+    let (lo, hi, _) = pow_interval::<3>(ix, y, k, up);
+    let (bits, overflow) = if lo == hi {
+        lo
+    } else {
+        let (lo, hi, middle) = pow_interval::<4>(ix, y, k, up);
+        if lo.0 == hi.0 {
+            // The value is resolved. Compare the middle of the interval
+            // with the overflow threshold if only the flag is ambiguous.
+            middle
+        } else if up {
+            lo
+        } else {
+            hi
+        }
+    };
+    if overflow {
+        return super::overflow(negative);
+    }
+    if bits < f64::MIN_POSITIVE.to_bits() {
+        raise_underflow();
+    }
+    f64::from_bits(bits | (u64::from(negative) << 63))
+}
+
+// Binary64 magnitude bits and whether rounding overflows.
+type PowerRounding = (u64, bool);
+
+fn pow_interval<const M: usize>(
+    ix: u64,
+    y: f64,
+    k: i32,
+    up: bool,
+) -> (PowerRounding, PowerRounding, PowerRounding) {
+    let log = super::log_precision::log_magnitude::<M>(ix);
+    let abs_x = log.mul(Fixed::from_float(y));
+    let ln2 = Fixed::from_log(&LN2);
+    let offset = ln2.mul(Fixed::shifted(
+        u64::from(k.unsigned_abs()),
+        Fixed::<M>::FRAC,
+    ));
+    let (diff, borrow) = abs_x.sub(offset);
+    let reduced = if borrow { offset.sub(abs_x).0 } else { diff };
+    let negative = (ix as i64) < (1.0f64.to_bits() as i64);
+    let sum = exp_series(reduced, negative ^ y.is_sign_negative() ^ borrow);
+    // The error in ln is below 8192 fixed-point units. Multiplication by
+    // |y| amplifies it. The argument reduction and Taylor evaluation allow
+    // for the additional errors, with exp(|r|) < 2.01.
+    let y_exponent = ((y.abs().to_bits() >> 52) as i32 - 1023).max(0);
+    let error = Fixed::shifted(1, y_exponent + 17);
+    (
+        pow_round(sum.sub(error).0, k, up),
+        pow_round(sum.add(error), k, up),
+        pow_round(sum, k, up),
+    )
+}
+
+fn pow_round<const M: usize>(scaled: Fixed<M>, k: i32, up: bool) -> PowerRounding {
+    let bits = scaled.rounded_bits(k, up);
+    let overflow = bits == f64::INFINITY.to_bits()
+        || (bits == f64::MAX.to_bits()
+            && k >= 1023
+            && !scaled.sub(Fixed::shifted(1, Fixed::<M>::FRAC + 1024 - k)).1);
+    (bits, overflow)
+}

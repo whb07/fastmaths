@@ -342,11 +342,14 @@ fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
 /// would raise a spurious UNDERFLOW); internal callers that never pass tiny
 /// x skip it, which lets LLVM drop the range tests given the caller's range.
 /// The public exp also selects a more accurate kernel for directed rounding.
+/// Callers that have established round-to-nearest pass `nearest` to skip
+/// checking whether the range reduction needs a one-step correction.
 #[inline(always)]
 fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     x: f64,
     xtail: f64,
     negative: bool,
+    nearest: bool,
 ) -> f64 {
     let negative = TAIL && negative;
     let ux = f64_to_bits(x);
@@ -396,7 +399,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let kd = kd - SHIFT;
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
-    if !checks_mode && r.abs() > R_MAX {
+    if !checks_mode && !nearest && r.abs() > R_MAX {
         (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
     // The shift has zero low bits, so ki's low word is the signed k.
@@ -432,14 +435,18 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
 
 #[inline(always)]
 fn exp_impl<const HW: bool>(x: f64) -> f64 {
-    exp_core::<HW, true, false>(x, 0.0, false)
+    exp_core::<HW, true, false>(x, 0.0, false, false)
 }
 
-/// e^(x + xtail), negated if `negative`, for pow: |xtail| is tiny relative
-/// to x, and the caller has handled |x| < 2^-54.
+/// e^(x + xtail), negated if `negative`. The tail is small relative to x.
 #[inline(always)]
-pub(crate) fn exp_with_tail<const HW: bool>(x: f64, xtail: f64, negative: bool) -> f64 {
-    exp_core::<HW, false, true>(x, xtail, negative)
+pub(crate) fn exp_with_tail<const HW: bool>(
+    x: f64,
+    xtail: f64,
+    negative: bool,
+    nearest: bool,
+) -> f64 {
+    exp_core::<HW, false, true>(x, xtail, negative, nearest)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -546,7 +553,7 @@ pub fn exp(x: f64) -> f64 {
 #[inline(always)]
 pub(super) fn exp_nontiny<const HW: bool>(x: f64, negative: bool) -> f64 {
     debug_assert!(x.is_nan() || x.abs() >= f64::from_bits(0x3c90_0000_0000_0000));
-    exp_with_tail::<HW>(x, -0.0, negative)
+    exp_with_tail::<HW>(x, -0.0, negative, false)
 }
 
 #[cfg(test)]

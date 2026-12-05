@@ -112,7 +112,8 @@ fn log_interval<const M: usize>(input: LogInput, up: bool) -> (u64, u64) {
     )
 }
 
-fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
+/// Magnitude of ln(x). The encoding extends the exponent for subnormals.
+pub(super) fn log_magnitude<const M: usize>(ix: u64) -> Fixed<M> {
     let k = ((ix as i64) >> 52) as i32 - 1023;
     let fraction = ix & ((1u64 << 52) - 1);
     // x = 2^k m, with 1 <= m < 2. ln(m) = 2 atanh((m-1)/(m+1)).

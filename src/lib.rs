@@ -3451,7 +3451,7 @@ mod tests {
         match name {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
-            "pow" | "tgamma" => 1.02,
+            "tgamma" => 1.02,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
             _ => 1.0,
@@ -3759,14 +3759,14 @@ mod tests {
                 |y| fastmaths::pow(2.75, y),
                 |y| mpfr_pow_f64(2.75, y),
                 (-600.0, 600.0, false, false),
-                1.02,
+                1.0,
             ), // glibc 1.21
             (
                 "pow",
                 |x| fastmaths::pow(x, -3.3),
                 |x| mpfr_pow_f64(x, -3.3),
                 (1e-80, 1e80, true, false),
-                1.02,
+                1.0,
             ), // glibc 1.21
         ];
         let mut state = 0x5eed_d1ec_7ed0_0001u64;
@@ -7460,6 +7460,39 @@ mod tests {
                 assert_eq!(got.to_bits(), want, "tgamma({x:e}) mode {mode:#x}");
                 #[cfg(target_arch = "x86_64")]
                 assert_eq!(flags, 16 | 32, "tgamma({x:e}) mode {mode:#x}");
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn pow_rounds_close_to_directed_boundaries() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        for (xb, yb) in [
+            (0xbfff_d422_ec4c_59e9, 0xc083_d800_0000_0000),
+            (0x3fe0_ff96_8b3d_f12a, 0x4091_6c00_dba5_05e6),
+            (0x3fde_b8cf_78f8_5bf4, 0x4050_f566_920d_2e76),
+        ] {
+            let x = f64::from_bits(xb);
+            let y = f64::from_bits(yb);
+            let want = Float::with_val(MPFR_PREC, x).pow(y);
+            for (mode, round) in [
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let got = with_rounding_mode(mode, || fastmaths::pow(black_box(x), black_box(y)));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_f64_round(round).to_bits(),
+                    "pow({xb:#018x}, {yb:#018x}), mode {mode:#x}",
+                );
             }
         }
     }

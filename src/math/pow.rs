@@ -624,15 +624,31 @@ unsafe fn pow_exp_fma(ix: u64, y: f64, negative: bool) -> f64 {
 
 #[inline(always)]
 fn pow_exp_impl<const HW: bool>(ix: u64, y: f64, negative: bool) -> f64 {
+    if !super::utils::rounds_to_nearest() {
+        return pow_exp_directed::<HW>(ix, y, negative);
+    }
+    let (ehi, elo) = pow_argument::<HW>(ix, y);
+    let nearest = super::arch::HAS_ROUNDING_MODE || cfg!(target_family = "wasm");
+    super::exp::exp_with_tail::<HW>(ehi, elo, negative, nearest)
+}
+
+#[inline(always)]
+fn pow_argument<const HW: bool>(ix: u64, y: f64) -> (f64, f64) {
     let mut lo = 0.0;
-    let (ehi, elo) = if HW {
+    if HW {
         let hi = log_inline_fma(ix, &mut lo);
         mul_log_fma(y, hi, lo)
     } else {
         let hi = log_inline_generic(ix, &mut lo);
         mul_log_generic(y, hi, lo)
-    };
-    super::exp::exp_with_tail::<HW>(ehi, elo, negative)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pow_exp_directed<const HW: bool>(ix: u64, y: f64, negative: bool) -> f64 {
+    let (ehi, elo) = pow_argument::<HW>(ix, y);
+    super::exp_precision::pow_directed::<HW>(ix, y, ehi, elo, negative)
 }
 
 /// |x|^y for the positive, normalized encoding `ix`. Apply the result's
@@ -892,7 +908,10 @@ fn pow_special(x: f64, y: f64) -> f64 {
         // raises spurious flags (and loses accuracy), so use exp/log instead.
         let field = (ax.to_bits() >> 52) as i64;
         let e = if field == 0 { -1075 } else { field - 1023 };
-        if yi.abs() > POWI_EXP_CUTOFF || (e.abs() + 1) * yi.abs() > 900 {
+        if yi.abs() > POWI_EXP_CUTOFF
+            || (e.abs() + 1) * yi.abs() > 900
+            || !super::utils::rounds_to_nearest()
+        {
             return pow_exp(normalized_bits(ax), y, sign_neg);
         }
         // With x itself (not |x|) the sign is in every partial product, so
