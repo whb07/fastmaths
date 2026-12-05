@@ -185,9 +185,13 @@ unsafe fn nearbyint_sse41(x: f64) -> f64 {
     use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
-    // 4: the current rounding direction (MXCSR); 8: no precision exception.
-    let v = _mm_set_sd(x);
-    _mm_cvtsd_f64(_mm_round_sd::<12>(v, v))
+    // SAFETY: SSE4.1 implies SSE2 and is enabled for this function.
+    #[allow(unused_unsafe)]
+    unsafe {
+        let v = _mm_set_sd(x);
+        // Use the current rounding mode and suppress the precision exception.
+        _mm_cvtsd_f64(_mm_round_sd::<12>(v, v))
+    }
 }
 
 #[cfg(all(

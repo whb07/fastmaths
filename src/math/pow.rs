@@ -873,10 +873,10 @@ fn pow_special(x: f64, y: f64) -> f64 {
 
     // An exact power of a non-unit base requires |y| <= 1074 with
     // at most ten fractional bits. Such y have 32 trailing zero bits.
-    if y.to_bits() as u32 == 0
-        && let Some(exact) = exact_power(x, y)
-    {
-        return exact;
+    if y.to_bits() as u32 == 0 {
+        if let Some(exact) = exact_power(x, y) {
+            return exact;
+        }
     }
 
     if x > 0.0 {

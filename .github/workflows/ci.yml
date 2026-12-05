@@ -15,6 +15,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y m4
       - run: rustup component add rustfmt clippy && rustup target add wasm32-wasip1 aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - name: Check the minimum Rust version
+        run: |
+          rustup toolchain install 1.86.0 --profile minimal
+          RUSTFLAGS="-D warnings" cargo +1.86.0 check --locked --lib --no-default-features
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: RUSTFLAGS="-C target-cpu=x86-64-v3" cargo clippy --all-targets --all-features -- -D warnings
