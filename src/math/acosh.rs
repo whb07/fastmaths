@@ -3,12 +3,13 @@
 //! acosh(x) = ln(x + sqrt(x^2 - 1)) with x^2 - 1 formed exactly as a
 //! double-double (no cancellation loss near 1), the argument kept as a
 //! double-double (near 1 as 1 + u) and the logarithm taken of it, so the
-//! result is rounded essentially once. Within 2^-20 of 1, a short series in
-//! x - 1 instead; for x >= 2^32, acosh(x) = ln(2x) - 1/(4x^2) - ... is
+//! result is rounded essentially once. Within 2^-20 of 1, use a short
+//! series in x - 1. For x >= 4, evaluate ln(2x) plus a series in 1/x².
+//! For x >= 2^32, acosh(x) = ln(2x) - 1/(4x^2) - ... is
 //! ln(2x) to within 2^-18 ULP. Directed results close to a rounding
 //! boundary use a fixed-point evaluation.
 
-use super::log::{ln_dd, ln_sum_with_sqrt_corr};
+use super::log::{ln_dd, ln_inverse_hyperbolic_large, ln_sum_with_sqrt_corr};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
 /// Inverse hyperbolic cosine; NaN for x < 1.
@@ -39,6 +40,8 @@ fn acosh_impl<const HW: bool>(x: f64) -> f64 {
         let (lh, ll) = ln_dd::<HW>(x);
         let (sh, se) = two_sum(lh, LN2_HI);
         (sh, se + (ll + LN2_LO))
+    } else if x >= 4.0 {
+        ln_inverse_hyperbolic_large::<HW, true>(x)
     } else if x < NEAR1 {
         if x == 1.0 {
             return 0.0;
@@ -179,6 +182,9 @@ mod directed_tests {
             f64::from_bits(0x3ff0_0185_b999_71a8),
             f64::from_bits(0x3ff6_5e30_b421_1299),
             f64::from_bits(0x4000_f685_cffc_6205),
+            4.0f64.next_down(),
+            4.0,
+            4.0f64.next_up(),
             f64::from_bits(0x4209_6029_ef42_14c9),
             f64::MAX,
         ] {

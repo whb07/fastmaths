@@ -5564,6 +5564,9 @@ mod tests {
             0x3fe2_8a4f_5d27_b0f7,
             0x3ff9_9907_9205_552b,
             0x4009_1c2b_9622_3958,
+            4.0f64.next_down().to_bits(),
+            4.0f64.to_bits(),
+            4.0f64.next_up().to_bits(),
             0x4570_1a67_eb0a_5be4,
         ] {
             let magnitude = f64::from_bits(bits);

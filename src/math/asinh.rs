@@ -3,11 +3,12 @@
 //! asinh(|x|) = ln(|x| + sqrt(x^2 + 1)) with the argument formed as a
 //! double-double (near 0 as 1 + u with u kept exactly) and the logarithm
 //! taken of that double-double, so the result is rounded essentially once.
+//! For |x| >= 4, evaluate ln(2|x|) plus a series in 1/x².
 //! For |x| >= 2^32, asinh(|x|) = ln(2|x|) + 1/(4x^2) - ... is ln(2|x|) to
 //! within 2^-18 ULP. In directed modes an interval check resolves results
 //! near a rounding boundary with a fixed-point evaluation.
 
-use super::log::{ln_dd, ln_sum_with_sqrt_corr};
+use super::log::{ln_dd, ln_inverse_hyperbolic_large, ln_sum_with_sqrt_corr};
 use super::utils::{round_tiny, rounds_to_nearest};
 use super::{LN2_HI, LN2_LO, mul_err, residual, sqrt, two_sum};
 
@@ -37,8 +38,10 @@ fn asinh_impl<const HW: bool>(x: f64) -> f64 {
         let (lh, ll) = ln_dd::<HW>(ax);
         let (sh, se) = two_sum(lh, LN2_HI);
         (sh, se + (ll + LN2_LO))
+    } else if ax >= 4.0 {
+        ln_inverse_hyperbolic_large::<HW, false>(ax)
     } else if e >= 0x3ff - 26 {
-        // 2^-26 <= |x| < 2^32: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
+        // 2^-26 <= |x| < 4: w = x^2 + 1 exactly as wh + wl, s = sqrt(wh)
         // and err = w - s^2 (exact), so sqrt(w) = s + err / (2s).
         let zh = ax * ax;
         let zl = mul_err::<HW>(ax, ax, zh);

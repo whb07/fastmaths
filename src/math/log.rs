@@ -2010,6 +2010,38 @@ pub(crate) fn ln_sum_with_sqrt_corr<const HW: bool>(
     (lh, ll + c)
 }
 
+/// ln(2x) + ln((1 + sqrt(1 ± 1/x²)) / 2) for 4 <= x < 2^32.
+/// The correction can run alongside the logarithm, with no dependency
+/// on a square root. Its Taylor coefficients are
+/// (-1)^(n+1) binomial(2n, n) / (2 n 4^n) for signed r = ±1/x².
+#[inline(always)]
+pub(super) fn ln_inverse_hyperbolic_large<const HW: bool, const ACOSH: bool>(x: f64) -> (f64, f64) {
+    let (h, l) = ln_dd::<HW>(2.0 * x);
+    let r = 1.0 / (x * x);
+    let r = if ACOSH { -r } else { r };
+
+    // For |r| <= 1/16 the derivative of the correction is bounded by
+    // 4/15. Rounding the square and reciprocal contributes less than
+    // 8e-18 to the correction. Terms after degree 13 total less than
+    // 2^-63, leaving room for polynomial roundoff and the log reduction
+    // within the directed rounding interval.
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let p2 = super::mla::<HW>(r, 5.0 / 96.0, -3.0 / 32.0);
+    let p4 = super::mla::<HW>(r, 63.0 / 2560.0, -35.0 / 1024.0);
+    let p6 = super::mla::<HW>(r, 429.0 / 28_672.0, -77.0 / 4096.0);
+    let p8 = super::mla::<HW>(r, 12_155.0 / 1_179_648.0, -6435.0 / 524_288.0);
+    let p10 = super::mla::<HW>(r, 88_179.0 / 11_534_336.0, -46_189.0 / 5_242_880.0);
+    let p12 = super::mla::<HW>(r, 1_300_075.0 / 218_103_808.0, -676_039.0 / 100_663_296.0);
+    let q0 = super::mla::<HW>(r2, p4, p2);
+    let q1 = super::mla::<HW>(r2, p8, p6);
+    let q2 = super::mla::<HW>(r2, p12, p10);
+    let tail = r2 * super::mla::<HW>(r4, super::mla::<HW>(r4, q2, q1), q0);
+    let mut e = 0.0;
+    let high = fasttwosum(h, 0.25 * r, &mut e);
+    (high, (e + l) + tail)
+}
+
 /// Natural logarithm (C `log`).
 #[inline]
 pub fn ln(x: f64) -> f64 {
