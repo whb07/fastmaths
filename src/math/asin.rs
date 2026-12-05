@@ -11,11 +11,23 @@
 //! essentially once (correctly rounded except in rare hard cases).
 
 use super::invtrig_data::ASIN_G;
-use super::utils::round_tiny_away;
-use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt};
+use super::utils::{mul_err_approx, round_tiny_away, split_26};
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
 const SIGN: u64 = 1 << 63;
+
+#[inline(always)]
+fn square_residual<const HW: bool>(h: f64, z: f64) -> f64 {
+    if HW {
+        return residual::<HW>(h, h, z);
+    }
+    // The leading square and cross term are exact. The difference
+    // z - hh^2 is exact by Sterbenz, and subtracting 2 hh hl leaves
+    // a small multiple of the cross term's spacing.
+    let (hh, hl) = split_26(h);
+    ((z - hh * hh) - (hh + hh) * hl) - hl * hl
+}
 
 /// g(w) = asin(sqrt(w)) / sqrt(w) for w = wh + wl in [0, 1/4] (|wl| <=
 /// ULP(wh)), as an unevaluated sum (h, l) with h in [1, 2 pi / 6].
@@ -55,7 +67,7 @@ fn asin_g_dd<const HW: bool>(wh: f64, wl: f64, s: f64) -> (f64, f64) {
     let low = wl * (g[2] + 2.0 * g[4] * d);
     let mut e = 0.0;
     let hi = fasttwosum(g[0], p1, &mut e);
-    let early = e + (g[1] + (mul_err::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
+    let early = e + (g[1] + (mul_err_approx::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
     (hi, mla::<HW>(d2, q, early))
 }
 
@@ -78,9 +90,9 @@ fn nearest_point(w: f64, c: f64, j: usize) -> (f64, usize) {
 #[inline(always)]
 pub(super) fn asin_small_dd<const HW: bool>(a: f64) -> (f64, f64) {
     let p = a * a;
-    let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(a, a, p), mla::<HW>(a, a, TWO44));
+    let (gh, gl) = asin_g_dd::<HW>(p, mul_err_approx::<HW>(a, a, p), mla::<HW>(a, a, TWO44));
     let h = a * gh;
-    (h, mla::<HW>(a, gl, mul_err::<HW>(a, gh, h)))
+    (h, mla::<HW>(a, gl, mul_err_approx::<HW>(a, gh, h)))
 }
 
 /// asin(s) for s = sqrt((1 - a) / 2), 1/2 <= a < 1, as an unevaluated sum.
@@ -89,16 +101,20 @@ pub(super) fn asin_small_dd<const HW: bool>(a: f64) -> (f64, f64) {
 pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     // z = (1 - a) / 2 is exact (Sterbenz, then halving); z + 2^46 is formed
     // from a directly (one rounding of the same exact value). sqrt(z) =
-    // sh + sl with z - sh^2 exact, and asin(s) = s g(z) in double-double.
+    // sh + sl, recovering sl from the square-root residual. Then asin(s) =
+    // s g(z) in double-double.
     let z = (1.0 - a) * 0.5;
     let (gh, gl) = asin_g_dd::<HW>(z, 0.0, mla::<HW>(-0.5, a, 0.5 + TWO44));
     let sh = sqrt(z);
     // Dividing by 2 sh after the square root: dividing by 2 z while it is in
     // flight (sl = (z - sh^2) sh / (2 z)) shortened the latency a little but
     // cost more throughput, the divider being shared with the square root.
-    let sl = residual::<HW>(sh, sh, z) / (sh + sh);
+    let sl = square_residual::<HW>(sh, z) / (sh + sh);
     let h = sh * gh;
-    (h, mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h) + sl * gh))
+    (
+        h,
+        mla::<HW>(sh, gl, mul_err_approx::<HW>(sh, gh, h) + sl * gh),
+    )
 }
 
 /// Arcsine, in [-pi/2, pi/2]; NaN for |x| > 1.
@@ -135,12 +151,12 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
         // x g(x^2) rounded once: x gh + x gl in one fused operation, or
         // with the product's error added explicitly.
         let p = x * x;
-        let (gh, gl) = asin_g_dd::<HW>(p, mul_err::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
+        let (gh, gl) = asin_g_dd::<HW>(p, mul_err_approx::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
         if HW {
             mla::<HW>(x, gh, x * gl)
         } else {
             let h = x * gh;
-            h + mla::<HW>(x, gl, mul_err::<HW>(x, gh, h))
+            h + mla::<HW>(x, gl, mul_err_approx::<HW>(x, gh, h))
         }
     } else {
         // Apply the sign before rounding pi/2 - 2 asin(s). Since

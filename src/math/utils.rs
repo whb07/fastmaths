@@ -114,6 +114,20 @@ pub(super) fn split_26(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
+/// Product residual for polynomial paths with room in the error bound.
+/// With a masked split each low half can have 27 bits. The low-low product
+/// and final sum can round, by at most 2^-103 of |a * b| when the products
+/// stay far from underflow.
+#[inline(always)]
+pub(super) fn mul_err_approx<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
+    if HW {
+        return mul_err::<HW>(a, b, p);
+    }
+    let (ah, al) = split_26(a);
+    let (bh, bl) = split_26(b);
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
 /// x rounded to an integer r with |x - r| <= 1/2 in every rounding mode
 /// (ties to even when rounding to nearest), for finite x.
 ///

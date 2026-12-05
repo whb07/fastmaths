@@ -4,7 +4,7 @@
 //! double-double arithmetic for correctly rounded results (<= 1 ULP).
 //! Constants and tables are sourced from glibc/core-math (see glibc/).
 
-use super::utils::split_26;
+use super::utils::mul_err_approx;
 use super::{
     asdouble, copysign, fasttwosum, fma_t, ldexp, mla, mul_err, residual, roundeven_finite, two_sum,
 };
@@ -23,19 +23,10 @@ fn a_mul<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
     *lo = mul_err::<HW>(a, b, *hi);
 }
 
-// The masked split leaves up to 27 bits in each low half. Adding the cross
-// terms in this order cancels the leading product before adding low * low.
-// Roundoff in the low product and final sum is covered by fast_bound.
 #[inline(always)]
 fn a_mul_fast<const HW: bool>(hi: &mut f64, lo: &mut f64, a: f64, b: f64) {
-    if HW {
-        a_mul::<HW>(hi, lo, a, b);
-        return;
-    }
-    let (ah, al) = split_26(a);
-    let (bh, bl) = split_26(b);
     *hi = a * b;
-    *lo = ((ah * bh - *hi) + ah * bl + al * bh) + al * bl;
+    *lo = mul_err_approx::<HW>(a, b, *hi);
 }
 
 // Multiply a double with a double-double: a * (bh + bl). (s_mul and d_mul
