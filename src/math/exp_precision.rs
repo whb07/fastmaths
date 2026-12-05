@@ -108,6 +108,19 @@ impl<const M: usize> Fixed<M> {
         Self(words)
     }
 
+    fn shr(self, shift: usize) -> Self {
+        let word = shift / 64;
+        let bits = shift % 64;
+        let mut words = [0; M];
+        for (i, slot) in words.iter_mut().enumerate().take(M.saturating_sub(word)) {
+            *slot = self.0[i + word] >> bits;
+            if bits != 0 && i + word + 1 < M {
+                *slot |= self.0[i + word + 1] << (64 - bits);
+            }
+        }
+        Self(words)
+    }
+
     fn rounded_bits(self, scale: i32, up: bool) -> u64 {
         let top = if self.0[M - 1] > 0 { M - 1 } else { M - 2 };
         let exponent =
@@ -157,6 +170,20 @@ fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u
         (reduced, x.is_sign_negative() ^ borrow)
     };
 
+    let sum = exp_series(reduced, negative);
+    // |r| < 0.7, |k| <= 1163, |x| <= 350 for base 10. Truncating the
+    // logarithms changes exp(r) by less than 3100 fixed-point units.
+    // Each of at most 80 Taylor terms incurs less
+    // than 4 more units including propagated truncation, with a remainder
+    // below 4 units after the last term.
+    let error = Fixed::<M>::shifted(8192, 0);
+    (
+        sum.sub(error).0.rounded_bits(k, up),
+        sum.add(error).rounded_bits(k, up),
+    )
+}
+
+fn exp_series<const M: usize>(reduced: Fixed<M>, negative: bool) -> Fixed<M> {
     let mut term = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);
     let mut sum = term;
     for n in 1..=80 {
@@ -170,16 +197,58 @@ fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u
             sum.add(term)
         };
     }
-    // |r| < 0.7, |k| <= 1163, |x| <= 350 for base 10. Truncating the
-    // logarithms changes exp(r) by less than 3100 fixed-point units.
-    // Each of at most 80 Taylor terms incurs less
-    // than 4 more units including propagated truncation, with a remainder
-    // below 4 units after the last term.
-    let error = Fixed::<M>::shifted(8192, 0);
+    sum
+}
+
+fn hyperbolic_interval<const M: usize, const COSH: bool>(ax: f64, k: i32, up: bool) -> (u64, u64) {
+    let input = Fixed::<M>::from_float(ax);
+    let scale = Fixed::shifted(k as u64, Fixed::<M>::FRAC);
+    let offset = Fixed::from_log(&LN2).mul(scale);
+    let (diff, borrow) = input.sub(offset);
+    let reduced = if borrow { offset.sub(input).0 } else { diff };
+    // With ax = k ln(2) + r, combine e^r and 2^(-2k) e^-r,
+    // then scale their sum or difference by 2^(k-1).
+    let pos = exp_series(reduced, borrow);
+    let neg = exp_series(reduced, !borrow).shr(2 * k as usize);
+    let sum = if COSH { pos.add(neg) } else { pos.sub(neg).0 };
+    // Each exponential has the same error bound as exp_interval. Aligning
+    // the smaller term adds at most one unit of truncation.
+    let error = Fixed::<M>::shifted(32768, 0);
     (
-        sum.sub(error).0.rounded_bits(k, up),
-        sum.add(error).rounded_bits(k, up),
+        sum.sub(error).0.rounded_bits(k - 1, up),
+        sum.add(error).rounded_bits(k - 1, up),
     )
+}
+
+/// Round sinh/cosh in a directed mode. Use fixed point when the
+/// double-double interval crosses a representable value. The caller
+/// handles tiny inputs and range errors.
+#[cold]
+#[inline(never)]
+pub(super) fn hyperbolic_directed<const COSH: bool>(x: f64, hi: f64, lo: f64) -> f64 {
+    let error = hi.abs() * f64::from_bits(0x3c60_0000_0000_0000); // 2^-57
+    let lower = hi + (lo - error);
+    let upper = hi + (lo + error);
+    if lower == upper {
+        return lower;
+    }
+    let negative = !COSH && x.is_sign_negative();
+    let up = rounding_mode()
+        == if negative {
+            Rounding::Down
+        } else {
+            Rounding::Up
+        };
+    let ax = x.abs();
+    let k = (ax * core::f64::consts::LOG2_E) as i32;
+    let (lo, hi) = hyperbolic_interval::<3, COSH>(ax, k, up);
+    let bits = if lo == hi {
+        lo
+    } else {
+        let (lo, hi) = hyperbolic_interval::<4, COSH>(ax, k, up);
+        if up { lo } else { hi }
+    };
+    f64::from_bits(bits | (u64::from(negative) << 63))
 }
 
 /// Directed rounding for finite arguments with inexact results in the

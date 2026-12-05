@@ -5,7 +5,8 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::exp::{exp_dd, exp_nontiny, exp_pair_dd};
-use super::sinh::{SINH_OVERFLOW, half_exp_near_overflow};
+use super::sinh::{SINH_OVERFLOW, finish_hyperbolic, half_exp_in_range};
+use super::utils::rounds_to_nearest;
 use super::{fasttwosum, residual};
 
 const TINY: f64 = 3.725_290_298_461_914e-09; // 2^-28
@@ -60,15 +61,15 @@ fn cosh_impl<const HW: bool>(x: f64) -> f64 {
         };
         let mut sl = 0.0;
         let sh = fasttwosum(eh, inv, &mut sl);
-        return 0.5 * (sh + (sl + (el + inv_lo)));
+        return finish_hyperbolic::<true>(ax, 0.5 * sh, 0.5 * (sl + (el + inv_lo)));
     }
-    if ax < EXP_HI {
+    if ax < EXP_HI && rounds_to_nearest() {
         return 0.5 * exp_nontiny::<HW>(ax, false);
     }
     // e^ax overflows from EXP_HI on, but 0.5 * e^ax stays finite up to
     // SINH_OVERFLOW (~710.4759); there cosh(x) == |sinh(x)| in double precision.
     if ax <= SINH_OVERFLOW {
-        return half_exp_near_overflow::<HW>(ax, 0);
+        return half_exp_in_range::<HW, true>(ax);
     }
     super::overflow(false)
 }

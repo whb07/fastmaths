@@ -5,7 +5,7 @@
 //! overflowing near the threshold.
 
 use super::exp::{exp_dd_scaled, exp_nontiny, exp_pair_dd};
-use super::utils::{round_tiny_away, signed_sum};
+use super::utils::{round_tiny_away, rounds_to_nearest};
 use super::{fasttwosum, mla, mul_err, two_sum};
 
 /// 1/(2k+1)! for k = 1..=10, correctly rounded.
@@ -77,33 +77,48 @@ fn sinh_impl<const HW: bool>(x: f64) -> f64 {
         let tl = mla::<HW>(x3, pl, mla::<HW>(x3l, ph, mul_err::<HW>(x3, ph, th)));
         let mut e = 0.0;
         let s = fasttwosum(x, th, &mut e);
-        return s + (e + tl);
+        return finish_hyperbolic::<false>(x, s, e + tl);
     }
     if ax < SMALL {
         // (e^x - e^-x) / 2 in double-double. Both exponentials use the
         // same reduced argument with opposite signs.
         let ((eh, el), (inv, inv_lo)) = exp_pair_dd::<HW>(ax);
         let (dh, dl) = two_sum(eh, -inv);
-        return 0.5 * signed_sum(dh, dl + (el - inv_lo), ux & SIGN_MASK);
+        let sign = ux & SIGN_MASK;
+        let hi = f64::from_bits(dh.to_bits() ^ sign) * 0.5;
+        let lo = f64::from_bits((dl + (el - inv_lo)).to_bits() ^ sign) * 0.5;
+        return finish_hyperbolic::<false>(x, hi, lo);
     }
-    if ax <= EXP_HI {
+    if ax <= EXP_HI && rounds_to_nearest() {
         return 0.5 * exp_nontiny::<HW>(ax, x.is_sign_negative());
     }
     if ax <= SINH_OVERFLOW {
-        return half_exp_near_overflow::<HW>(ax, ux & SIGN_MASK);
+        return half_exp_in_range::<HW, false>(x);
     }
     super::overflow(x.is_sign_negative())
 }
 
-/// 0.5 * e^ax for EXP_HI < ax <= SINH_OVERFLOW, where e^ax itself overflows
-/// but the result does not. This equals |sinh(x)| and cosh(x) there.
+/// 0.5 * e^|x| for 22 <= |x| <= SINH_OVERFLOW. The omitted exponential
+/// is within 2^-63 relative, so the directed kernel's interval covers it.
 ///
-/// Formed as 2 * (e^ax / 4): `exp_dd_scaled` keeps its scale finite, the
-/// double-double sum is rounded once, and the doubling is exact (max error
-/// ~0.5 ULP).
+/// Formed as 2 * (e^|x| / 4) to keep the scale finite even if e^|x| would
+/// overflow. The final addition incorporates the sign and exact scaling.
 #[cold]
 #[inline(never)]
-pub(super) fn half_exp_near_overflow<const HW: bool>(ax: f64, sign: u64) -> f64 {
-    let (h, l) = exp_dd_scaled::<HW>(ax, -2);
-    2.0 * signed_sum(h, l, sign)
+pub(super) fn half_exp_in_range<const HW: bool, const COSH: bool>(x: f64) -> f64 {
+    let (h, l) = exp_dd_scaled::<HW>(x.abs(), -2);
+    let sign = if COSH { 0 } else { x.to_bits() & SIGN_MASK };
+    let hi = f64::from_bits(h.to_bits() ^ sign) * 2.0;
+    let lo = f64::from_bits(l.to_bits() ^ sign) * 2.0;
+    finish_hyperbolic::<COSH>(x, hi, lo)
+}
+
+/// Round the signed double-double approximation, including its error in
+/// the directed modes.
+#[inline(always)]
+pub(super) fn finish_hyperbolic<const COSH: bool>(x: f64, hi: f64, lo: f64) -> f64 {
+    if rounds_to_nearest() {
+        return hi + lo;
+    }
+    super::exp_precision::hyperbolic_directed::<COSH>(x, hi, lo)
 }

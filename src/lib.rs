@@ -3412,7 +3412,7 @@ mod tests {
         match name {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
-            "pow" | "sinh" | "cosh" | "tgamma" => 1.02,
+            "pow" | "tgamma" => 1.02,
             "log1p" => 1.005,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
@@ -3625,14 +3625,14 @@ mod tests {
                 fastmaths::sinh,
                 mpfr_sinh_f64,
                 (1e-10, 709.0, true, true),
-                1.02,
+                1.0,
             ), // glibc 2.70
             (
                 "cosh",
                 fastmaths::cosh,
                 mpfr_cosh_f64,
                 (1e-10, 709.0, true, true),
-                1.02,
+                1.0,
             ), // glibc 2.11
             (
                 "tanh",
@@ -7319,7 +7319,7 @@ mod tests {
     }
 
     /// sinh on (0.8, 1) in the directed modes, where the result was 1.4 ULP
-    /// off: within 1.02 ULP of MPFR.
+    /// off. Check the true error against MPFR.
     #[cfg(all(
         feature = "mpfr",
         target_os = "linux",
@@ -7347,13 +7347,35 @@ mod tests {
                 }
                 let got = with_rounding_mode(mode, || fastmaths::sinh(black_box(x)));
                 let err = mpfr_error(got, want);
-                if err > 1.02 {
+                if err > 1.0 {
                     bad.push(format!("sinh({x:e}) in mode {mode:#x}: error {err:.4} ULP"));
                 }
             }
         }
         bad.truncate(20);
         assert!(bad.is_empty(), "sinh directed:\n{}", bad.join("\n"));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn cosh_rounds_close_to_a_directed_boundary() {
+        // MPFR. The double-double approximation alone picked the second
+        // successor for FE_UPWARD.
+        let x = f64::from_bits(0x3fd6_b358_90f4_1749);
+        let lo = 0x3ff1_045e_e0ac_481f;
+        let hi = 0x3ff1_045e_e0ac_4820;
+        for (mode, want) in [
+            (FE_TONEAREST, hi),
+            (FE_DOWNWARD, lo),
+            (FE_UPWARD, hi),
+            (FE_TOWARDZERO, lo),
+        ] {
+            let got = with_rounding_mode(mode, || fastmaths::cosh(core::hint::black_box(x)));
+            assert_eq!(got.to_bits(), want, "cosh({x:e}) mode {mode:#x}");
+        }
     }
 
     /// tgamma just below its overflow threshold: within 0.51 ULP of MPFR
