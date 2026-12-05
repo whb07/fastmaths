@@ -2,7 +2,7 @@
 
 `AGENTS.md` sets the targets for this self-contained `no_std` library. Preserve glibc edge behavior, aim for less than 1 ULP against the true MPFR value, and measure performance through the shared benchmark harness. Exact results should raise no spurious exceptions. The libc wrappers handle any required flags the crate omits.
 
-The numerical review starts at `75dcfa8`. The reviewed code is committed through `eb565ad` on `master`.
+The numerical review starts at `75dcfa8`.
 
 ## Completed work
 
@@ -13,6 +13,13 @@ The numerical review starts at `75dcfa8`. The reviewed code is committed through
 - Exact `exp10(0..=22)`, `log10(10^k)`, binary64 cube roots, and representable dyadic powers now use exact paths that avoid spurious `INEXACT`. The `log10` tests replay a regression seed for the normalized subnormal at `2^-1023`. The `pow` identities preserve signaling-NaN behavior.
 - `962c58d` replaced the library's `black_box` flag triggers with volatile operations. `2908630` applied the sign of `sinh` before rounding and selected the proper directed results for tiny `sinh` and `cosh` inputs.
 - `b1e0fa8` made `vs_glibc` honor `FASTMATHS_GLIBC_LIBM`. The benchmark uses `dlopen` so Rust's bundled `cbrt` cannot substitute for glibc's.
+- `9a1e9a4` moved ordinary `pow` arguments to a short bit-based check. `802b5d8` enabled its FMA kernel on AArch64. `9540138` and `85e7dc5` shortened the `hypot` compensation and used integer ordering in the software path.
+- `9827d12` corrected an AArch64 FMA residual that LLVM had lowered to an independently rounded negated multiply. The resulting `lgamma` error reached 10.95 ULP in a directed mode. Its regression checks all four modes.
+- `53db116` and `8c7fc8a` round signed inverse trigonometric results with their sign applied and round the affected constant results in the active mode. `asin` also selects the directed neighbor for tiny nonzero arguments.
+- `975fed4` and `097da95` replaced inaccurate non-MPFR test references for `sinh` near overflow and `log10` near one. Each compensated reference stayed within one step of MPFR in a 250,000-input survey.
+- `7222f91` shares the argument reduction for `exp(x)` and `exp(-x)` in `sinh` and `cosh`. The `cosh` path below 0.5 uses a compensated reciprocal to preserve monotonicity near 1.
+- `e466c58` uses a double-double interval and 128- or 192-bit fixed-point fallback in the directed `sinh` and `cosh` paths. The tests enforce a 1 ULP bound against the true result in those modes.
+- `14be714` uses the same fixed-point arithmetic for directed `ln`, `log2`, and `log10`. The round-to-nearest paths keep their existing approximations. The directed regression bounds are now 1 ULP.
 
 ## Benchmark
 
@@ -39,27 +46,58 @@ AMD Ryzen 9 5950X, rustc 1.98.1, glibc 2.39. Four interleaved rounds pinned to C
 
 The native `pow` throughput result moved from 9.95 to 12.96 ns/call, with latency nearly flat. The `soft-fma` figures for `log1p` and `hypot` show higher throughput costs than their FMA paths. In a subsequent four-round comparison, keeping the `sinh` sign adjustment in FP registers improved latency by a further 3–4%. Folding `pow` squaring into the aligned-exponent path improved throughput by 1–3% in that comparison. A separate native `pow` run under `perf stat` counted about 1.4% more instructions than `75dcfa8` across the two implementations in the harness.
 
+The follow-up at `e466c58` used the same hardware, harness, and four-round protocol. These are minima in ns/call against `75dcfa8`, followed by the glibc result in parentheses.
+
+| Function and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `pow` throughput | 10.34 → 9.17 (10.48) | 13.33 → 10.16 (10.42) | 14.13 → 13.80 (10.50) |
+| `hypot` throughput | 4.20 → 4.11 (5.45) | 5.02 → 4.69 (5.10) | 6.83 → 6.32 (5.14) |
+| `hypot` latency | 13.32 → 11.57 (14.69) | 13.35 → 11.53 (14.37) | 16.40 → 15.31 (14.49) |
+| `sinh` latency | 17.34 → 15.66 (28.08) | 17.12 → 15.91 (28.09) | 27.06 → 20.26 (28.10) |
+| `cosh` latency | 17.33 → 14.11 (12.66) | 17.19 → 14.39 (12.67) | 27.07 → 20.89 (12.67) |
+| `asin` latency | 15.46 → 14.68 (12.08) | 15.46 → 15.13 (12.07) | 21.81 → 20.52 (12.07) |
+| `acos` latency | 15.11 → 15.15 (12.53) | 17.71 → 15.77 (12.65) | 21.70 → 21.74 (12.64) |
+| `atan2` latency | 19.27 → 20.24 (23.10) | 21.50 → 20.23 (22.93) | 28.93 → 30.33 (23.07) |
+
+The hyperbolic changes improve latency across all three builds. Generic `sinh` throughput time rose from 6.23 to 7.76 ns/call, and native `cosh` throughput time rose from 5.23 to 5.81 ns/call. Native and software `atan2` latency rose after the directed-rounding change.
+
+A four-round comparison of `14be714` against `75dcfa8` measured the following logarithm timings in ns/call. The glibc timing from the same run is in parentheses.
+
+| Function and metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| `ln` throughput | 3.60 → 3.87 (4.74) | 4.21 → 4.77 (4.77) | 4.65 → 5.22 (4.74) |
+| `ln` latency | 10.71 → 10.55 (11.60) | 10.92 → 10.80 (11.68) | 14.71 → 14.26 (11.59) |
+| `log2` throughput | 4.12 → 4.36 (4.75) | 4.78 → 5.05 (4.77) | 6.40 → 6.49 (4.78) |
+| `log2` latency | 11.71 → 11.70 (11.08) | 11.72 → 11.72 (10.89) | 15.84 → 15.91 (10.88) |
+| `log10` throughput | 4.08 → 4.46 (7.39) | 4.79 → 5.23 (7.46) | 6.95 → 6.72 (7.39) |
+| `log10` latency | 11.66 → 11.09 (16.78) | 11.72 → 11.79 (16.80) | 17.54 → 15.55 (16.81) |
+
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the minimum per function. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
 ## Validation
 
+- A later full set of 50 generic and 50 `soft-fma` MPFR iterations passed with 100,000 proptest cases per test at `802b5d8`. The inverse trigonometric and hyperbolic changes each passed focused 50-run loops in both configurations.
+- The `ln`, `log2`, and `log10` changes passed focused 50-run MPFR loops in both configurations. A 256-bit MPFR survey matched all three directed modes bit for bit on 464,115 inputs per function and build. It included subnormals, values near powers of two and ten, and samples near one and across the input range.
+- The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
 - Debug tests, both wasm profiles under wasmtime, and the MPFR-backed opt-in glibc checks passed on the final tree. Formatting, docs with warnings denied, and the generic, x86-64-v3, wasm, and aarch64 Clippy checks passed.
 - Exact-result sweeps passed for 624,192 signed and scaled cubes and 16,714 powers in all four modes. Each sweep checked IEEE exception flags in generic and `soft-fma` builds.
 
 A standalone 256-bit MPFR survey for the exp family matched the directed result bit for bit on 651,751 inputs per function in generic and `soft-fma` builds. It sampled random inputs and points near multiples of ln(2) and the range boundaries. The tangent survey measured at most 0.584 ULP in the four modes across native, generic, and `soft-fma` builds. The optional non-MPFR glibc distribution test reports a two-step `lgamma(-3.097567448102751)` discrepancy on this machine. The same input produces the same discrepancy at `75dcfa8`. The MPFR-backed glibc distribution checks pass.
 
+The directed `sinh` and `cosh` results matched 256-bit MPFR bit for bit on 400,000 inputs per function in both generic and `soft-fma` builds. The survey sampled around reduction midpoints, across the finite range, and near overflow. The maximum round-to-nearest error in that survey was 0.50585 ULP.
+
 Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise replace the executable while the loop still points to it.
 
 ## Remaining work
 
-- The strict directed 1 ULP target still needs work for `pow`, `sinh`, `cosh`, `tgamma`, the logarithms, and inverse hyperbolics. The relaxed regression bounds in `src/lib.rs` record the current limits. A fixed-point `ln`/`log2`/`log10` prototype matched MPFR bit for bit on 452,316 inputs per function in the directed modes. It remains experimental because generic `ln` throughput regressed by more than 30% with the mode probe.
-- `asin`/`acos` still have a dependent square-root and residual division. A finer polynomial table and a faster correction are candidates, with the existing CORE-MATH worst cases as regression coverage.
+- The strict directed 1 ULP target still needs work for `pow`, `tgamma`, `log1p`, and inverse hyperbolics. The relaxed regression bounds in `src/lib.rs` record the current limits.
+- `asin`/`acos` still have a dependent square-root and residual division. An x86 reciprocal square-root approximation with refinement produced mixed speed results. The existing CORE-MATH worst cases cover precision in this path.
 - Check the remaining no-FMA costs in `hypot`, `log1p`, and `erfc`. The `erfc` accurate fallback relies on software FMA to preserve its small error bound. The wasm `f64_sqrt` intrinsic remains unstable on stable Rust, so wasm continues to use the portable square root.
-- Some exact `hypot` cases still raise `INEXACT` when intermediate squares round. The exact residual determines the final value after those operations have raised the flag.
+- Some exact `hypot` cases still raise `INEXACT` when intermediate squares round. An integer precheck for exact roots more than doubled throughput time in the prototype. Saving the status register on every call also slowed native throughput substantially.
 - The crate permits missing exception flags where the libc wrappers supply them. Examples include `ln(0)`, `log1p(-1)`, `pow(0, negative)`, and `lgamma` at its poles. Keep the tested `fmax(+0, -0)` and signed-zero `remainder` behavior.
-- AArch64 compilation is covered by cross-target Clippy. Run the native aarch64 MPFR matrix in CI or on suitable hardware.
+- Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
 
 For any further numeric change, run the generic, native, `soft-fma`, wasm, and opt-in glibc checks in `AGENTS.md`. Test all four rounding modes, verify near boundaries with MPFR, and run the 50-iteration MPFR loop in both generic and `soft-fma` builds.
