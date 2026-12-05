@@ -5,7 +5,7 @@
 //! which is formed exactly (double-double) with or without FMA.
 
 use super::utils::split_26;
-use super::{mla, mul_err, residual, sqrt, two_sum};
+use super::{mla, mul_err, residual, sqrt};
 
 const SCALE: f64 = f64::from_bits(0x1a70_0000_0000_0000); // 2^-600
 const LARGE_VAL: f64 = f64::from_bits(0x5fe0_0000_0000_0000); // 2^511
@@ -36,7 +36,10 @@ fn sq_err(a: f64, p: f64) -> f64 {
 fn kernel_parts<const HW: bool>(ax: f64, ay: f64) -> (f64, f64) {
     let p = ax * ax;
     let q = ay * ay;
-    let (sh, se) = two_sum(p, q);
+    let sh = p + q;
+    // p >= q >= 0, so sh - p is exact by Sterbenz. The additional
+    // compensation in TwoSum is zero, including under directed rounding.
+    let se = q - (sh - p);
     let h = sqrt(sh);
     if HW {
         let sl = se + (mul_err::<HW>(ax, ax, p) + mul_err::<HW>(ay, ay, q));
