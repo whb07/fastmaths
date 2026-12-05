@@ -3344,7 +3344,16 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         let inexact = 1 << 4;
         let boundaries = (2..=256)
-            .flat_map(|k| [f64::from(k) / 256.0, (f64::from(k) - 0.5) / 256.0])
+            .flat_map(|k| {
+                let center = f64::from(k) / 256.0;
+                [
+                    center,
+                    center - 1.0 / 512.0,
+                    center - 1.0 / 67_108_864.0,
+                    center + 0.5 / 67_108_864.0,
+                    center + 1.0 / 67_108_864.0,
+                ]
+            })
             .flat_map(|x| [x.next_down(), x, x.next_up()])
             .flat_map(|x| [x, -x]);
         // These inputs rounded to the wrong adjacent value in a directed

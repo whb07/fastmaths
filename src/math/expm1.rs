@@ -16,7 +16,7 @@ use super::arch::{Rounding, rounding_mode};
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
 use super::exp_precision::exp_series;
 use super::fixed::Fixed;
-use super::utils::{mul_err_approx, round_tiny, split_26, square_err_approx};
+use super::utils::{mul_err_approx, round_tiny, square_err_approx};
 use super::{fasttwosum, mla, two_sum};
 
 static TINY: f64 = 1.0e-300;
@@ -30,12 +30,25 @@ const TWO64: f64 = 18_446_744_073_709_551_616.0;
 const DYADIC_SHIFT: f64 = SHIFT / 256.0;
 const DYADIC_MIN: u64 = (2.0f64 / 256.0).to_bits();
 const DYADIC_MAX: u64 = 1.0f64.to_bits();
-// For c = k / 256 and k = -256 through 256, MPFR gives a = expm1(c)
-// and s = exp(c). Store a rounded to binary64, its residual, the high
-// 26 bits of s, and the residual of s after truncation.
+// The MPFR table contains expm1(c) and exp(c) as high and low parts
+// for c = k / 256, k = -256 through 256. Re-split both constants to
+// make the leading sum in the kernel exact.
 #[repr(align(32))]
 struct DyadicTable([[f64; 4]; 513]);
-static DYADIC: DyadicTable = DyadicTable(include!("expm1_dyadic_data.rs"));
+static DYADIC: DyadicTable = {
+    const A_GRID: f64 = 4_503_599_627_370_496.0; // 2^52
+    const SCALE_GRID: f64 = 67_108_864.0; // 2^26
+    let mut rows: [[f64; 4]; 513] = include!("expm1_dyadic_data.rs");
+    let mut i = 0;
+    while i < rows.len() {
+        let [a, al, s, sl] = rows[i];
+        let ah = ((a * A_GRID) as i64 as f64) * (1.0 / A_GRID);
+        let sh = (((s + sl) * SCALE_GRID) as i32 as f64) * (1.0 / SCALE_GRID);
+        rows[i] = [ah, (a - ah) + al, sh, (s - sh) + sl];
+        i += 1;
+    }
+    DyadicTable(rows)
+};
 
 // Taylor coefficients of e^r - 1 beyond r + r^2/2. For |r| <= 2^-7,
 // the remainder is below 2^-64 relative to r.
@@ -175,21 +188,25 @@ fn expm1_dyadic(x: f64) -> f64 {
     // The offset's ulp is 1/256, so one addition selects c in any
     // rounding mode. The subtractions forming c and r are exact.
     let z = x + DYADIC_SHIFT;
-    let index = ((z.to_bits() as i32) + 256) as usize;
+    let k = z.to_bits() as i32;
+    let index = (k + 256) as usize;
     // SAFETY: rounding x within [-1, 1] keeps c in that range. The low
     // word of z is 256*c as a signed integer, so index is in 0..513.
     let [a, a_tail, scale, scale_tail] = unsafe { *DYADIC.0.get_unchecked(index) };
     let r = x - (z - DYADIC_SHIFT);
-    let (rh, rl) = split_26(r);
+    // Round r to a multiple of 2^-26. The product with scale is a
+    // multiple of 2^-52, as is a. Their sum stays within (-2, 2).
+    const BIAS: f64 = 100_663_296.0; // 1.5 * 2^26
+    let rh = (r + BIAS) - BIAS;
+    let rl = r - rh;
     let r2 = r * r;
-    // scale * rh is exact. Since |c| >= 2/256 and |r| <= 1/256,
-    // |a| exceeds |scale * rh|, so we can use the fast two-sum.
-    let p = scale * rh;
-    let q = (scale + scale_tail) * (r2 * expm1_quadratic(r, r2));
+    let h = a + scale * rh;
+    // At |r| <= 2^-8 the terms beyond r^6 contribute less than 2^-68
+    // before scaling, within the interval bound below.
+    let poly = (E3 + r * E4) + r2 * (E5 + r * E6);
+    let q = (scale + scale_tail) * (r2 * (0.5 + r * poly));
     let correction = scale * rl + (a_tail + scale_tail * r);
-    let mut add_tail = 0.0;
-    let h = fasttwosum(a, p, &mut add_tail);
-    let l = (correction + add_tail) + q;
+    let l = correction + q;
 
     // Over |r| <= 2^-8, the nonlinear terms are below 2^-16 times
     // the scale. Allow 2^-65 times the scale for their roundoff,
