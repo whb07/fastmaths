@@ -162,6 +162,12 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     if n == 0.0 {
         return exact(h) * SCALE; // h * SCALE is the result, rounded once
     }
+    // Rounding the squares, their sum, and the root can place h on the
+    // other side of the tininess boundary. Resolve this small interval
+    // using the exact squared norm.
+    if h.to_bits().wrapping_sub(C.to_bits() - 4) <= 8 {
+        return hypot_tininess_boundary(ax, ay);
+    }
     let c = n * (HALF_UP / h);
     if h >= C {
         return (h + c) * SCALE; // a normal result: the scaling is exact
@@ -177,6 +183,52 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
         super::utils::raise_underflow();
     }
     (v - C) * SCALE
+}
+
+/// Both input magnitudes are near or below the least normal value, so
+/// their scaled encodings describe exact integer coordinates on the
+/// scaled subnormal grid.
+#[cold]
+#[inline(never)]
+fn hypot_tininess_boundary(ax: f64, ay: f64) -> f64 {
+    use super::arch::{Rounding, rounding_mode};
+
+    const TO_GRID_UNITS: f64 = f64::from_bits(1497u64 << 52); // 2^474
+    const MIN_NORMAL: u128 = 1 << 52;
+    const MIN_NORMAL_SQUARED: u128 = MIN_NORMAL * MIN_NORMAL;
+    let x = u128::from((ax * TO_GRID_UNITS) as u64);
+    let y = u128::from((ay * TO_GRID_UNITS) as u64);
+    let sum = x * x + y * y;
+    let root = sum.isqrt();
+    let rem = sum - root * root;
+    if rem == 0 {
+        return f64::from_bits(root as u64);
+    }
+    let mode = rounding_mode();
+    let tiny = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        // x86 detects tininess with an unbounded exponent after rounding
+        // to full precision, where the spacing below MIN_NORMAL is 1/2.
+        // The nearest and upward cutoffs are MIN_NORMAL - 1/4 and
+        // MIN_NORMAL - 1/2, respectively. Compare the exact integer sum
+        // to the floors of their squares.
+        match mode {
+            Rounding::Nearest => sum <= MIN_NORMAL_SQUARED - MIN_NORMAL / 2,
+            Rounding::Up => sum <= MIN_NORMAL_SQUARED - MIN_NORMAL,
+            Rounding::Down | Rounding::TowardZero => sum < MIN_NORMAL_SQUARED,
+        }
+    } else {
+        sum < MIN_NORMAL_SQUARED
+    };
+    if tiny {
+        super::utils::raise_underflow();
+    }
+    // The square root of an integer cannot be halfway between integers.
+    let up = match mode {
+        Rounding::Nearest => rem > root,
+        Rounding::Up => true,
+        Rounding::Down | Rounding::TowardZero => false,
+    };
+    f64::from_bits(root as u64 + u64::from(up))
 }
 
 /// sqrt(x^2 + y^2) without undue overflow or underflow.
@@ -427,6 +479,48 @@ mod directed_tests {
                     "hypot({x:e}, {y:e}) in mode {mode:#x}"
                 );
                 assert_eq!(flags, want_flags, "hypot({x:e}, {y:e}) in mode {mode:#x}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hypot_flags_at_the_least_normal_result() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        const INEXACT: u32 = 32;
+        const UNDERFLOW: u32 = 16;
+        const MIN: u64 = 1 << 52;
+        let x = f64::from_bits(0x000f_c335_720e_6ad5);
+        // These exact norms are about -0.669, -0.326, -0.154, and +0.018
+        // subnormal ULPs from MIN_POSITIVE, respectively.
+        for (y, results, tiny) in [
+            (
+                0x0002_bf11_b102_916c,
+                [MIN - 1, MIN - 1, MIN, MIN - 1],
+                [true; 4],
+            ),
+            (
+                0x0002_bf11_b102_916e,
+                [MIN, MIN - 1, MIN, MIN - 1],
+                [true, true, false, true],
+            ),
+            (
+                0x0002_bf11_b102_916f,
+                [MIN, MIN - 1, MIN, MIN - 1],
+                [false, true, false, true],
+            ),
+            (0x0002_bf11_b102_9170, [MIN, MIN, MIN + 1, MIN], [false; 4]),
+        ] {
+            let y = f64::from_bits(y);
+            for ((mode, want), tiny) in MODES.into_iter().zip(results).zip(tiny) {
+                let (got, flags) = with_ieee_flags(|| in_mode(mode, x, y));
+                assert_eq!(got.to_bits(), want, "hypot({x:e}, {y:e}) in mode {mode:#x}");
+                assert_eq!(
+                    flags,
+                    if tiny { UNDERFLOW | INEXACT } else { INEXACT },
+                    "hypot({x:e}, {y:e}) in mode {mode:#x}"
+                );
             }
         }
     }
