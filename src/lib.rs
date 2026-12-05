@@ -5619,6 +5619,9 @@ mod tests {
             4.0f64.next_down().to_bits(),
             4.0f64.to_bits(),
             4.0f64.next_up().to_bits(),
+            8.0f64.to_bits(),
+            (4_294_967_296.0f64).next_down().to_bits(),
+            4_294_967_296.0f64.to_bits(),
             0x4570_1a67_eb0a_5be4,
         ] {
             let magnitude = f64::from_bits(bits);

@@ -2011,36 +2011,62 @@ pub(crate) fn ln_sum_with_sqrt_corr<const HW: bool>(
 }
 
 /// ln(2x) + ln((1 + sqrt(1 ± 1/x²)) / 2) for 4 <= x < 2^32.
-/// The correction can run alongside the logarithm, with no dependency
-/// on a square root. Its Taylor coefficients are
-/// (-1)^(n+1) binomial(2n, n) / (2 n 4^n) for signed r = ±1/x².
+/// Evaluate the correction alongside the logarithm. For r = ±1/x²,
+/// the correction C(r) = ln((1 + sqrt(1 + r)) / 2) has coefficients
+/// (-1)^(n+1) binomial(2n, n) / (2 n 4^n).
 #[inline(always)]
 pub(super) fn ln_inverse_hyperbolic_large<const HW: bool, const ACOSH: bool>(x: f64) -> (f64, f64) {
-    let (h, l) = ln_dd::<HW>(2.0 * x);
+    // 2x is finite and at least 8. Increment its exponent and use
+    // the logarithm table directly.
+    let twice = x.to_bits() + (1 << 52);
+    let (h, l) = ln_table::<HW, false>(twice);
+
+    // The square and reciprocal contribute at most 2^-52 relative
+    // error (up to a second-order term). In directed modes the two
+    // roundings have the same sign and partially cancel in the quotient.
     let r = 1.0 / (x * x);
     let r = if ACOSH { -r } else { r };
 
-    // For |r| <= 1/16 the derivative of the correction is bounded by
-    // 4/15. Rounding the square and reciprocal contributes less than
-    // 8e-18 to the correction. Terms after degree 13 total less than
-    // 2^-63, leaving room for polynomial roundoff and the log reduction
-    // within the directed rounding interval.
+    let c = if ACOSH { ACOSH_CORR } else { ASINH_CORR };
     let r2 = r * r;
+    let p0 = super::mla::<HW>(r, c[1], c[0]);
+    let p2 = super::mla::<HW>(r, c[3], c[2]);
+    let p4 = super::mla::<HW>(r, c[5], c[4]);
+    let p6 = super::mla::<HW>(r, c[7], c[6]);
     let r4 = r2 * r2;
-    let p2 = super::mla::<HW>(r, 5.0 / 96.0, -3.0 / 32.0);
-    let p4 = super::mla::<HW>(r, 63.0 / 2560.0, -35.0 / 1024.0);
-    let p6 = super::mla::<HW>(r, 429.0 / 28_672.0, -77.0 / 4096.0);
-    let p8 = super::mla::<HW>(r, 12_155.0 / 1_179_648.0, -6435.0 / 524_288.0);
-    let p10 = super::mla::<HW>(r, 88_179.0 / 11_534_336.0, -46_189.0 / 5_242_880.0);
-    let p12 = super::mla::<HW>(r, 1_300_075.0 / 218_103_808.0, -676_039.0 / 100_663_296.0);
-    let q0 = super::mla::<HW>(r2, p4, p2);
-    let q1 = super::mla::<HW>(r2, p8, p6);
-    let q2 = super::mla::<HW>(r2, p12, p10);
-    let tail = r2 * super::mla::<HW>(r4, super::mla::<HW>(r4, q2, q1), q0);
-    let mut e = 0.0;
-    let high = fasttwosum(h, 0.25 * r, &mut e);
-    (high, (e + l) + tail)
+    let q0 = super::mla::<HW>(r2, p2, p0);
+    let q1 = super::mla::<HW>(r2, p6, p4);
+    let tail = r2 * super::mla::<HW>(r4, q1, q0);
+    // Keep the small terms together before adding r/4. The correction,
+    // log reduction and this addition fit in the 2^-57 relative interval.
+    (h, 0.25 * r + (l + tail))
 }
+
+// Interpolate (C(r) - r/4) / r² at eight Chebyshev roots mapped to
+// [0, 1/16] for asinh and [-1/16, 0] for acosh. Bound its eighth
+// derivative divided by 8! by 0.01 / (1 - 1/16)^9 using the Taylor
+// coefficients from degree ten onward. The interpolation remainder
+// contributes less than 2^-60 to C(r).
+const ASINH_CORR: [f64; 8] = [
+    -0.09374999999999994,
+    0.05208333333322961,
+    -0.034179687465075576,
+    0.024609370510935737,
+    -0.01879854396967531,
+    0.014952520070338236,
+    -0.012084398404727338,
+    0.008358792542345925,
+];
+const ACOSH_CORR: [f64; 8] = [
+    -0.09374999999999992,
+    0.05208333333349331,
+    -0.03417968744636403,
+    0.02460938183655198,
+    -0.018798401413679177,
+    0.014976729464444189,
+    -0.012007060421977139,
+    0.012821509810816593,
+];
 
 /// Natural logarithm (C `log`).
 #[inline]

@@ -185,6 +185,9 @@ mod directed_tests {
             4.0f64.next_down(),
             4.0,
             4.0f64.next_up(),
+            8.0,
+            (4_294_967_296.0f64).next_down(),
+            4_294_967_296.0,
             f64::from_bits(0x4209_6029_ef42_14c9),
             f64::MAX,
         ] {
