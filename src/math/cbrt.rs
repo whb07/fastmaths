@@ -15,6 +15,7 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::mul_err;
+use super::utils::{mul_err_approx, square_err_approx};
 
 const ESCALE: [f64; 3] = [
     1.0,
@@ -118,24 +119,27 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
         e = e.wrapping_sub(nz - 1);
     }
 
+    e = e.wrapping_add(3072);
+    let et = e / 3;
+    let it = e % 3;
+
     // An exact cube has an exponent divisible by three after removing
-    // all powers of two. Its odd significand must be a cube modulo 63.
+    // all powers of two. The exponent of the odd significand is
+    // e - 4147 + zeros, so it + zeros must be 1 modulo 3.
+    const CUBE_EXPONENTS: u64 = 0x2492_4924_9249_2492;
     let significand = (1 << 52) | mant;
     let zeros = significand.trailing_zeros();
-    let exponent = e as i32 - 1075 + zeros as i32;
-    if exponent % 3 == 0 {
+    if (CUBE_EXPONENTS >> (it + zeros)) & 1 != 0 {
         let odd = significand >> zeros;
         if (CUBE_RESIDUES_MOD_63 >> (odd % 63)) & 1 != 0 {
+            let exponent = e as i32 - 4147 + zeros as i32;
             if let Some(exact) = exact_cube(odd, exponent, sign) {
                 return exact;
             }
         }
     }
 
-    e = e.wrapping_add(3072);
     let cvt1 = mant | (0x3ff << 52);
-    let et = e / 3;
-    let it = e % 3;
     // zz = x 2^-(3 et') in [1, 8) with x's sign: 2^it times z in [1, 2).
     let zz = f64::from_bits((cvt1 + (u64::from(it) << 52)) | (sign << 63));
     let isc = f64::from_bits(ESCALE[it as usize].to_bits() | (sign << 63));
@@ -155,9 +159,9 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
     // double-double (about 106 bits).
     y *= isc;
     y2 = y * y;
-    let y2l = mul_err::<HW>(y, y, y2);
+    let y2l = square_err_approx::<HW>(y, y2);
     let y3 = y2 * y;
-    let y3l = mul_err::<HW>(y, y2, y3) + y * y2l;
+    let y3l = mul_err_approx::<HW>(y, y2, y3) + y * y2l;
     h = ((y3 - zz) + y3l) * rr;
     let mut dy = h * (y * U0);
     let mut y1 = y - dy;
@@ -167,12 +171,14 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
     // rounding boundary, 1/2 or 3/2 ULP(1) when rounding to nearest, 0 or
     // 1 ULP(1) in the directed modes. All four are checked, so the mode is
     // read only past this rare test.
-    let ady = dy.abs();
-    if (ady - TWO_M53).abs() < TWO_M75
-        || (ady - (TWO_M52 + TWO_M53)).abs() < TWO_M75
-        || ady < TWO_M75
-        || (ady - TWO_M52).abs() < TWO_M75
-    {
+    let ady = dy.to_bits() & !(1 << 63);
+    // The nonzero boundaries have significands 1 or 1.5. Within 2^-75
+    // of those values the encoding differs by at most 2^31 steps, even
+    // below 2^-53 where the grid is finest. Masking off the exponent and
+    // high fraction bit checks both significands in every binade.
+    const WINDOW: u64 = 1 << 31;
+    let offset = (ady + WINDOW) & ((1 << 51) - 1);
+    if ady < TWO_M75.to_bits() || offset <= 2 * WINDOW {
         (y1, dy) = cbrt_hard_case::<HW>(y1, zz, rr, sign);
     }
 
