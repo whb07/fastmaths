@@ -79,6 +79,10 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
         return fast_bound::<HW>(f64::from_bits(0x3ba7800000000000)) * *h;
     }
 
+    if !HW {
+        return erf_table_soft(h, l, z);
+    }
+
     // z >= 0, so truncation gives the index. The subtraction leaves an exact
     // offset from the center of the bin, with |z| <= 1/32.
     let i = (16.0 * z) as usize;
@@ -86,33 +90,6 @@ fn cr_erf_fast<const HW: bool>(h: &mut f64, l: &mut f64, mut z: f64) -> f64 {
     z = (z - 0.03125) - 0.0625 * v;
     let c = &erf_data::C[i - 1];
     let z2 = z * z;
-    if !HW {
-        let z4 = z2 * z2;
-        let p2 = c[4] + z * c[5];
-        let p4 = c[6] + z * c[7];
-        let p6 = c[8] + z * c[9];
-        let p8 = c[10] + z * c[11];
-        let lower = p2 + z2 * p4;
-        let upper = p6 + (z2 * p8 + z4 * c[12]);
-        let tail = z2 * (lower + z4 * upper);
-        let mut ph = 0.0;
-        let mut pl = 0.0;
-        a_mul_fast::<false>(&mut ph, &mut pl, c[2], z);
-        let mut e = 0.0;
-        let p = fasttwosum(c[0], ph, &mut e);
-        *h = fasttwosum(p, tail, l);
-        *l += (e + (pl + c[3] * z)) + c[1];
-
-        // At |z| <= 1/32 the terms after the quadratic total less than
-        // 0.14*|c[4]*z²| in every row. The terms of degree 2 through 10
-        // pass through at most 5, 6, 7, 8, 9, 10, 12, 13 and 14 rounding
-        // factors, respectively. Their weighted magnitudes total less
-        // than 5.9*|c[4]*z²|, so 2^-49*|tail| covers their roundoff in
-        // every mode. The separate 2^-68 term covers the polynomial's
-        // approximation error and the compensated leading terms.
-        return tail.abs() * f64::from_bits(0x3ce0_0000_0000_0000)
-            + *h * f64::from_bits(0x3bb0_0000_0000_0000);
-    }
     let z4 = z2 * z2;
     let c9 = mla::<HW>(c[12], z, c[11]);
     let c7 = mla::<HW>(c[10], z, c[9]);
@@ -294,6 +271,39 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
     }
     cr_erf_accurate::<HW>(&mut h, &mut l, z);
     if x >= 0.0 { h + l } else { (-h) + (-l) }
+}
+
+#[inline(always)]
+fn erf_table_soft(h: &mut f64, l: &mut f64, x: f64) -> f64 {
+    let i = (16.0 * x) as u32;
+    let center = 0.03125 + 0.0625 * f64::from(i);
+    let z = x - center;
+    // With x >= 1/16, xh and the center are multiples of 2^-29.
+    // c1 is a multiple of 2^-22, so the product and sum with c0
+    // are exact on the 2^-51 grid.
+    let xh = f64::from_bits(x.to_bits() & (!0u64 << 27));
+    let zh = xh - center;
+    let zl = x - xh;
+    let [c0, c0l, c1, c1l, c2, c3, c4, c5, c6, c7, c8, c9, c10] = erf_data::C_SOFT[i as usize - 1];
+    let z2 = z * z;
+    let z4 = z2 * z2;
+    let p2 = c2 + z * c3;
+    let p4 = c4 + z * c5;
+    let p6 = c6 + z * c7;
+    let p8 = c8 + z * c9;
+    let lower = p2 + z2 * p4;
+    let upper = p6 + (z2 * p8 + z4 * c10);
+    let tail = z2 * (lower + z4 * upper);
+    *h = c0 + c1 * zh;
+    *l = (c0l + (c1 * zl + c1l * z)) + tail;
+
+    // The terms after the quadratic total less than 0.14*|c2*z²|.
+    // The terms of degree 2 through 10 pass through at most 5, 6, 7, 8,
+    // 9, 10, 12, 13 and 14 rounding factors, respectively. Their
+    // weighted magnitudes total less than 5.9*|c2*z²|. The 2^-67
+    // term covers the polynomial's approximation error and the
+    // roundoff in the constant and linear corrections.
+    tail.abs() * f64::from_bits(0x3ce0_0000_0000_0000) + *h * f64::from_bits(0x3bc0_0000_0000_0000)
 }
 
 // Approximate exp(xh + xl) as (hi + lo) times the returned power of two.
@@ -520,6 +530,17 @@ fn erfc_asympt_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f
 // Return the absolute error bound in the working scale and the factor
 // that restores the result's magnitude.
 fn cr_erfc_fast<const HW: bool>(h: &mut f64, l: &mut f64, x: f64) -> (f64, f64) {
+    if !HW && x <= ERFCX_START && x.abs() >= 0.0625 {
+        let err = erf_table_soft(h, l, x.abs());
+        // 1 ± h is exact on the same grid as h.
+        if x < 0.0 {
+            *h += 1.0;
+        } else {
+            *h = 1.0 - *h;
+            *l = -*l;
+        }
+        return (err, 1.0);
+    }
     if x < 0.0 {
         let err = cr_erf_fast::<HW>(h, l, -x);
         let mut t = 0.0;

@@ -1425,6 +1425,27 @@ pub const C: &[[f64; 13]] = &[
     ],
 ];
 
+// Keep the polynomial in C and move the first two high coefficients to
+// multiples of 2^-51 and 2^-22. Their residuals retain the discarded bits.
+pub(super) static C_SOFT: [[f64; 13]; C.len()] = {
+    const CONSTANT_SCALE: f64 = (1u64 << 51) as f64;
+    const LINEAR_SCALE: f64 = (1u32 << 22) as f64;
+    let mut table = [[0.0; 13]; C.len()];
+    let mut i = 0;
+    while i < C.len() {
+        let mut row = C[i];
+        let constant = (row[0] * CONSTANT_SCALE) as u64 as f64 / CONSTANT_SCALE;
+        let linear = (row[2] * LINEAR_SCALE) as u32 as f64 / LINEAR_SCALE;
+        row[1] += row[0] - constant;
+        row[0] = constant;
+        row[3] += row[2] - linear;
+        row[2] = linear;
+        table[i] = row;
+        i += 1;
+    }
+    table
+};
+
 pub const C2: &[[f64; 27]] = &[
     [
         f64::from_bits(0x3fcac45e37fe2526),
