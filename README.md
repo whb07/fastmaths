@@ -35,7 +35,7 @@ Measured against MPFR (true error in ULP):
   `cbrt`, `sqrt` and `fma` are correctly rounded; the rounding, scaling,
   remainder, min/max and classification functions are exact.
 - **Directed rounding modes.** The tests use a 1 ULP bound for most
-  functions and a 1.02 ULP bound for `pow` and `tgamma`. `sin`, `cos`, and
+  functions and a 1.02 ULP bound for `tgamma`. `sin`, `cos`, and
   `tan` round to nearest in every mode, as glibc does, within 0.6 ULP.
   Exact functions stay exact. Overflow and underflow follow the active mode.
 

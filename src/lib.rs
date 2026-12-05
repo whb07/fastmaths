@@ -12,7 +12,7 @@
 //! Accuracy, measured against MPFR: in round-to-nearest every function is
 //! within 1 ULP (most within about 0.5, several correctly rounded); in the
 //! directed rounding modes, the tests use a 1 ULP bound for most functions
-//! and a 1.02 ULP bound for `pow` and `tgamma`. `sin`, `cos`, and `tan`
+//! and a 1.02 ULP bound for `tgamma`. `sin`, `cos`, and `tan`
 //! round to nearest in every mode, as glibc does, within 0.6 ULP. The exact
 //! operations (rounding, scaling, remainders, `fma`, `sqrt`, ...) are exact
 //! or correctly rounded in every mode.
