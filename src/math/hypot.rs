@@ -112,48 +112,36 @@ fn exact(h: f64) -> f64 {
     h
 }
 
-/// Express two ordered normal magnitudes as integer legs of a possible
-/// Pythagorean triple, in units of the larger input's ulp.
+/// Screen for an exactly representable norm before doing floating-point
+/// arithmetic. An input's exponent plus its trailing significand zeros
+/// gives the exponent of its lowest set bit. Both legs must align to the
+/// larger input's ulp. After factoring out the common power of two, one
+/// leg must be odd and the other divisible by four, by the squares mod 8.
 #[inline(always)]
-fn exact_norm_legs(x: u64, y: u64) -> Option<(u64, u64, u32)> {
+fn possible_exact_norm(x: u64, y: u64) -> bool {
     const IMPLICIT: u64 = 1 << 52;
-    const FRACTION: u64 = IMPLICIT - 1;
     let xe = (x >> 52) as u32;
-    let shift = xe - (y >> 52) as u32;
-    // In units of ulp(ax), both ax and a representable norm are integers.
-    // Their squared difference is an integer only if ay aligns, too.
-    let x_zeros = (x | IMPLICIT).trailing_zeros();
-    let y_zeros = (y | IMPLICIT).trailing_zeros().wrapping_sub(shift);
-    // A wrapped y_zeros means ay does not align. For aligned legs, their
-    // counts must differ by at least two. After removing the common
-    // power of two, an even leg must be divisible by 4 since the only
-    // square residues mod 8 are 0, 1, and 4.
-    if y_zeros > 52 || x_zeros.abs_diff(y_zeros) < 2 {
-        return None;
-    }
-    let m = (x & FRACTION) | IMPLICIT;
-    let n = ((y & FRACTION) | IMPLICIT) >> shift;
-    Some((m, n, xe))
+    let ye = (y >> 52) as u32;
+    let xl = xe + (x | IMPLICIT).trailing_zeros();
+    let yl = ye + (y | IMPLICIT).trailing_zeros();
+    let separated = xl.wrapping_sub(yl).wrapping_add(1) > 2;
+    separated && xl >= ye && yl >= xe
 }
 
-#[inline(always)]
-fn exact_norm(ax: f64, ay: f64) -> Option<f64> {
-    let (m, n, xe) = exact_norm_legs(ax.to_bits(), ay.to_bits())?;
-    exact_norm_on_grid::<false>(m, n, xe)
-}
-
+/// Check the two normal input magnitudes in units of the larger leg's ulp.
 #[cold]
 #[inline(never)]
-fn exact_norm_on_grid<const UNSCALED: bool>(m: u64, n: u64, xe: u32) -> Option<f64> {
-    // In the unscaled kernel, intermediate rounding can only add INEXACT
-    // on an exact norm. If it is already set and masked, use that kernel.
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2")
-    ))]
-    if UNSCALED && super::arch::inexact_is_masked_and_set() {
+fn exact_norm(x: u64, y: u64) -> Option<f64> {
+    if !possible_exact_norm(x, y) {
         return None;
     }
+    const IMPLICIT: u64 = 1 << 52;
+    let hi = x.max(y);
+    let lo = x.min(y);
+    let xe = (hi >> 52) as u32;
+    let shift = xe - (lo >> 52) as u32;
+    let m = (hi & (IMPLICIT - 1)) | IMPLICIT;
+    let n = ((lo & (IMPLICIT - 1)) | IMPLICIT) >> shift;
     let m = u128::from(m);
     let n = u128::from(n);
     let sum = m * m + n * n;
@@ -192,7 +180,7 @@ fn exact_norm_on_grid<const UNSCALED: bool>(m: u64, n: u64, xe: u32) -> Option<f
 #[cold]
 fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
     const C: f64 = f64::from_bits(0x2590_0000_0000_0000); // 2^-422
-    if let Some(norm) = exact_norm(ax, ay) {
+    if let Some(norm) = exact_norm(ax.to_bits(), ay.to_bits()) {
         return norm * SCALE;
     }
     let (h, n, _) = kernel_parts::<HW, true>(ax, ay);
@@ -268,6 +256,24 @@ fn hypot_tininess_boundary(ax: f64, ay: f64) -> f64 {
     f64::from_bits(root as u64 + u64::from(up))
 }
 
+#[inline(always)]
+fn inexact_is_masked_and_set() -> bool {
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
+    {
+        super::arch::inexact_is_masked_and_set()
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )))]
+    {
+        false
+    }
+}
+
 /// sqrt(x^2 + y^2) without undue overflow or underflow.
 #[inline]
 pub fn hypot(x: f64, y: f64) -> f64 {
@@ -291,11 +297,13 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
     // Subtracting 27 exponent steps is exact in these normal binades.
     // The magnitude encodings therefore also test ay > ax * 2^-27.
     if UNORDERED_KERNEL && x_offset.max(y_offset) <= SPAN && ix.abs_diff(iy) < (27u64 << 52) {
-        // WebAssembly has no floating-point exception flags.
-        if !cfg!(target_family = "wasm") {
-            let exact = exact_norm_legs(ix.max(iy), ix.min(iy))
-                .and_then(|(m, n, xe)| exact_norm_on_grid::<true>(m, n, xe));
-            if let Some(norm) = exact {
+        // If INEXACT is masked and already set, intermediate rounding
+        // on an exact norm cannot change the flags. WASM exposes no flags.
+        if !cfg!(target_family = "wasm")
+            && possible_exact_norm(ix, iy)
+            && !inexact_is_masked_and_set()
+        {
+            if let Some(norm) = exact_norm(ix, iy) {
                 return norm;
             }
         }
@@ -326,7 +334,7 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
             return ax + f64::min(ay, ax * EPS60);
         }
         let (ax, ay) = (ax * SCALE, ay * SCALE);
-        if let Some(norm) = exact_norm(ax, ay) {
+        if let Some(norm) = exact_norm(ax.to_bits(), ay.to_bits()) {
             return norm / SCALE;
         }
         return kernel::<HW, true>(ax, ay) / SCALE;
