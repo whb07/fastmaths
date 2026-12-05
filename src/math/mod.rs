@@ -251,8 +251,6 @@ pub(crate) fn subnormal_times_2p54_bits(ux: u64) -> u64 {
 #[inline(always)]
 pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
     const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);
-    const HUGE: f64 = 1.0e300;
-    const TINY: f64 = 1.0e-300;
 
     if n == 0 {
         return if x.is_nan() { x + x } else { x };
@@ -272,10 +270,10 @@ pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
         return x + x;
     }
     if n < -50000 {
-        return TINY * copysign(TINY, x);
+        return underflow(x.is_sign_negative());
     }
     if n > 50000 || (k as i64 + n as i64) > 0x7fe {
-        return HUGE * copysign(HUGE, x);
+        return overflow(x.is_sign_negative());
     }
 
     k += n;
@@ -283,7 +281,7 @@ pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
         return f64_from_bits((ix & 0x800f_ffff_ffff_ffffu64) | ((k as u64) << 52));
     }
     if k <= -54 {
-        return TINY * copysign(TINY, x);
+        return underflow(x.is_sign_negative());
     }
     k += 54;
     let res_bits = (ix & 0x800f_ffff_ffff_ffffu64) | ((k as u64) << 52);

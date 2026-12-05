@@ -194,23 +194,33 @@ pub(super) fn div_by_zero(x: f64) -> f64 {
     x / unsafe { core::ptr::read_volatile(&ZERO) }
 }
 
+// A volatile load prevents constant folding. The store preserves the
+// floating-point exceptions if the caller discards the returned value.
+#[inline(always)]
+fn range_product(scale: &'static f64, negative: bool) -> f64 {
+    let mut sink = 0.0;
+    // SAFETY: both pointers refer to valid initialized storage.
+    unsafe {
+        let x = core::ptr::read_volatile(scale);
+        let product = (if negative { -x } else { x }) * *scale;
+        core::ptr::write_volatile(&mut sink, product);
+        product
+    }
+}
+
 /// An overflowing result, rounded in the current mode (+-inf, or +-DBL_MAX
 /// when rounding toward zero), raising OVERFLOW and INEXACT. The volatile
 /// read keeps LLVM from folding the product to inf, which raises nothing.
 #[cold]
 pub(crate) fn overflow(negative: bool) -> f64 {
-    // SAFETY: a read of a valid static.
-    let h = unsafe { core::ptr::read_volatile(&OVERFLOW_SCALE) };
-    (if negative { -h } else { h }) * OVERFLOW_SCALE
+    range_product(&OVERFLOW_SCALE, negative)
 }
 
 /// A result too small for any subnormal, rounded in the current mode (+-0,
 /// or +-2^-1074 when rounding away from zero), raising UNDERFLOW and INEXACT.
 #[cold]
 pub(crate) fn underflow(negative: bool) -> f64 {
-    // SAFETY: a read of a valid static.
-    let t = unsafe { core::ptr::read_volatile(&UNDERFLOW_SCALE) };
-    (if negative { -t } else { t }) * UNDERFLOW_SCALE
+    range_product(&UNDERFLOW_SCALE, negative)
 }
 
 /// Raise INVALID when returning a result determined without FP arithmetic.
@@ -230,9 +240,7 @@ pub(super) fn raise_invalid() {
 #[cold]
 #[inline(never)]
 pub(super) fn raise_underflow() {
-    let mut sink = 0.0;
-    // SAFETY: a write to a valid local. Keep the product even though its value is unused.
-    unsafe { core::ptr::write_volatile(&mut sink, underflow(false)) };
+    underflow(false);
 }
 
 /// Round a result less than half a step from x in the direction of `delta`.

@@ -384,10 +384,12 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
                 f64::INFINITY
             };
         }
-        if x > EXP_HI {
+        // A pow product can straddle the range boundary with its tail.
+        // Leave a guard band for the full reduction and final scaling.
+        if x > (if TAIL { 710.0 } else { EXP_HI }) {
             return super::overflow(negative);
         }
-        if x < EXP_LO {
+        if x < (if TAIL { -746.0 } else { EXP_LO }) {
             return super::underflow(negative);
         }
     }
@@ -397,7 +399,8 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
         return super::exp_precision::exp_directed::<HW>(x, super::fixed::Base::Natural);
     }
 
-    // As glibc, k ignores the tail (|xtail| <= 2^-60 |x|): r just grows
+    // k ignores the tail (the split non-FMA product can leave about
+    // 2^-25 |x| in it): the reduced argument just grows
     // by xtail, which the polynomial covers.
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;

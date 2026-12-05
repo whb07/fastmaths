@@ -9,12 +9,11 @@
 //! `(mantissa, exponent)`, `modf(x)` `(fractional, integral)`, `remquo(x,
 //! y)` `(remainder, quotient bits)`, `sincos(x)` `(sin, cos)`.
 //!
-//! Accuracy, measured against MPFR: in round-to-nearest every function is
-//! within 1 ULP (most within about 0.5, several correctly rounded); in the
-//! directed rounding modes, the tests use a 1 ULP bound. `sin`, `cos`, and `tan`
-//! round to nearest in every mode, as glibc does, within 0.6 ULP. The exact
-//! operations (rounding, scaling, remainders, `fma`, `sqrt`, ...) are exact
-//! or correctly rounded in every mode.
+//! The MPFR tests target error below 1 ULP in all four rounding modes.
+//! The directed-mode tests for `sin`, `cos`, `tan`, and both outputs of
+//! `sincos` use a 0.6 ULP bound. Their last bit can depend on the mode.
+//! The exact operations and correctly rounded functions (including
+//! `sqrt`, `cbrt`, and `fma`) are checked bit for bit.
 //!
 //! Features: `soft-fma` forces the software (non-FMA) code paths; by
 //! default hardware FMA is used where the target guarantees it or the CPU
@@ -28,6 +27,16 @@
 extern crate std;
 
 mod math;
+#[cfg(all(test, feature = "mpfr"))]
+#[path = "../tests/support/mpfr.rs"]
+mod mpfr;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "../tests/support/rounding.rs"]
+mod test_rounding;
 #[cfg(test)]
 mod worst_cases;
 
@@ -35,13 +44,23 @@ pub use self::math::*;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "mpfr")]
+    mod boundaries;
     use crate as fastmaths;
+    #[cfg(feature = "mpfr")]
+    use crate::mpfr::{PREC as MPFR_PREC, Reference};
     #[cfg(not(target_family = "wasm"))]
     use libloading::Library;
     #[cfg(feature = "mpfr")]
-    use rug::{Float, ops::Pow};
-    #[cfg(not(target_family = "wasm"))]
-    use std::eprintln;
+    use rug::{
+        Float,
+        float::Round,
+        ops::{Pow, PowAssignRound},
+    };
+    #[cfg(feature = "mpfr")]
+    type ApproxRef = Reference;
+    #[cfg(not(feature = "mpfr"))]
+    type ApproxRef = f64;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
     use std::format;
     #[cfg(not(target_family = "wasm"))]
@@ -53,7 +72,7 @@ mod tests {
     use std::vec::Vec;
 
     const MAX_ULP_TOL: f64 = 1.0;
-    // With MPFR this bounds the true error (see true_ulp_error). Without it
+    // With MPFR this bounds the true error (see mpfr::Reference). Without it
     // the reference is the system libm, and glibc's sinh/asinh/acosh are
     // themselves up to ~1.6 ULP off, so allow 2 representable steps there.
     #[cfg(feature = "mpfr")]
@@ -70,72 +89,13 @@ mod tests {
     const ATANH_ULP_TOL: f64 = 1.0;
     #[cfg(not(feature = "mpfr"))]
     const ATANH_ULP_TOL: f64 = 2.0;
-    #[cfg(feature = "mpfr")]
-    const MPFR_PREC: u32 = 256;
     const ROUNDTRIP_EXP_MIN_ABS: f64 = 0.5;
 
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    unsafe extern "C" {
-        fn fegetround() -> i32;
-        fn fesetround(round: i32) -> i32;
-    }
-
-    // glibc's <fenv.h> values: the MXCSR/x87 rounding-control bits on x86_64,
-    // FPCR's RMode bits on aarch64.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    const FE_TONEAREST: i32 = 0x0000;
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    const FE_DOWNWARD: i32 = 0x0400;
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    const FE_UPWARD: i32 = 0x0800;
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    const FE_TOWARDZERO: i32 = 0x0c00;
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    const FE_TONEAREST: i32 = 0x0000;
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    const FE_UPWARD: i32 = 0x40_0000;
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    const FE_DOWNWARD: i32 = 0x80_0000;
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    const FE_TOWARDZERO: i32 = 0xc0_0000;
-
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    struct RoundingModeGuard(i32);
-
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    impl Drop for RoundingModeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = fesetround(self.0);
-            }
-        }
-    }
-
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    fn with_rounding_mode<T>(mode: i32, f: impl FnOnce() -> T) -> T {
-        unsafe {
-            let old = fegetround();
-            assert_eq!(fesetround(mode), 0, "failed to set rounding mode {mode:#x}");
-            let _guard = RoundingModeGuard(old);
-            // black_box: LLVM assumes the default rounding mode and could
-            // otherwise compute f's (pure) result after the mode is restored.
-            let out = core::hint::black_box(f());
-            assert_eq!(fegetround(), mode, "rounding mode changed during test");
-            out
-        }
-    }
+    use crate::test_rounding::*;
 
     fn ulp_size(x: f64) -> f64 {
         if x == 0.0 {
@@ -164,61 +124,6 @@ mod tests {
         diff / ulp
     }
 
-    // ---- true ULP error against MPFR ----
-    //
-    // The mpfr_* reference helpers round MPFR's result to f64, and comparing
-    // against that rounded value can only count representable steps: one
-    // step means a true error anywhere in (0.5, 1.5) ULP, so a "1 ULP"
-    // tolerance let errors up to 1.5 ULP pass. The helpers therefore also
-    // record the exact value, keyed by the rounded bits, and assert_ulp_eq
-    // measures the true error |actual - exact| / ulp(exact) when it finds it.
-
-    #[cfg(feature = "mpfr")]
-    std::thread_local! {
-        static RECENT_EXACT: core::cell::RefCell<Vec<(u64, Float)>> =
-            const { core::cell::RefCell::new(Vec::new()) };
-    }
-
-    /// Round an MPFR reference value to f64, remembering the exact value.
-    #[cfg(feature = "mpfr")]
-    fn exact_f64(v: Float) -> f64 {
-        let r = v.to_f64();
-        RECENT_EXACT.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() >= 8 {
-                c.remove(0);
-            }
-            c.push((r.to_bits(), v));
-        });
-        r
-    }
-
-    /// True error of `actual` in ULPs of the exact reference whose rounding
-    /// is `expected`, if that reference was recorded by `exact_f64`.
-    #[cfg(feature = "mpfr")]
-    fn true_ulp_error(actual: f64, expected: f64) -> Option<f64> {
-        if !expected.is_finite() || !actual.is_finite() {
-            return None;
-        }
-        let exact = RECENT_EXACT.with(|c| {
-            c.borrow()
-                .iter()
-                .rev()
-                .find(|(bits, _)| *bits == expected.to_bits())
-                .map(|(_, v)| v.clone())
-        })?;
-        if exact.is_zero() {
-            return Some(if actual == 0.0 { 0.0 } else { f64::INFINITY });
-        }
-        // ulp(exact) = 2^(max(floor(log2|exact|), -1022) - 52); rug's exponent
-        // e has |exact| in [2^(e-1), 2^e).
-        let e = exact.get_exp().unwrap_or(0);
-        let ulp_exp = (e - 1).max(-1022) - 52;
-        let mut diff = Float::with_val(MPFR_PREC, actual) - &exact;
-        diff.abs_mut();
-        Some((diff >> ulp_exp).to_f64())
-    }
-
     /// Representable values between a and b (adjacent values: 1; +0 and
     /// -0: 1).
     fn ulp_steps_between(a: f64, b: f64) -> u128 {
@@ -227,18 +132,6 @@ mod tests {
             if u < 0 { i64::MIN - u } else { u }
         };
         (i128::from(key(a)) - i128::from(key(b))).unsigned_abs()
-    }
-
-    /// Error of `got` in ULPs of the MPFR result `want` just computed (the
-    /// true error when its exact value was recorded); infinite for a NaN
-    /// where a number was expected.
-    #[cfg(feature = "mpfr")]
-    fn mpfr_error(got: f64, want: f64) -> f64 {
-        if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
-            return 0.0;
-        }
-        let err = true_ulp_error(got, want).unwrap_or_else(|| ulp_error(got, want));
-        if err.is_nan() { f64::INFINITY } else { err }
     }
 
     /// sin, cos, tan and the halves of sincos, by name.
@@ -252,11 +145,11 @@ mod tests {
     ];
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_trig(name: &str, x: f64) -> f64 {
+    fn mpfr_trig(name: &str, x: f64) -> Reference {
         match name {
-            "sin" | "sincos.sin" => mpfr_sin_f64(x),
-            "cos" | "sincos.cos" => mpfr_cos_f64(x),
-            "tan" => mpfr_tan_f64(x),
+            "sin" | "sincos.sin" => mpfr_sin(x),
+            "cos" | "sincos.cos" => mpfr_cos(x),
+            "tan" => mpfr_tan(x),
             _ => panic!("no trig function {name}"),
         }
     }
@@ -301,52 +194,38 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_exp_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.exp_mut();
-        exact_f64(v)
+    fn mpfr_exp(x: f64) -> Reference {
+        Reference::unary(x, Float::exp_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_exp2_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.exp2_mut();
-        exact_f64(v)
+    fn mpfr_exp2(x: f64) -> Reference {
+        Reference::unary(x, Float::exp2_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_expm1_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.exp_m1_mut();
-        exact_f64(v)
+    fn mpfr_expm1(x: f64) -> Reference {
+        Reference::unary(x, Float::exp_m1_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_ln_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.ln_mut();
-        exact_f64(v)
+    fn mpfr_ln(x: f64) -> Reference {
+        Reference::unary(x, Float::ln_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_log2_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.log2_mut();
-        exact_f64(v)
+    fn mpfr_log2(x: f64) -> Reference {
+        Reference::unary(x, Float::log2_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_log10_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.log10_mut();
-        exact_f64(v)
+    fn mpfr_log10(x: f64) -> Reference {
+        Reference::unary(x, Float::log10_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_log1p_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.ln_1p_mut();
-        exact_f64(v)
+    fn mpfr_log1p(x: f64) -> Reference {
+        Reference::unary(x, Float::ln_1p_round)
     }
 
     #[cfg(feature = "mpfr")]
@@ -386,7 +265,9 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn mpfr_fma_f64(x: f64, y: f64, z: f64) -> f64 {
-        let mut a = Float::with_val(MPFR_PREC, x);
+        // The lowest possible product bit is 2^-2148 and the largest
+        // product is below 2^2048. This holds the exact finite sum.
+        let mut a = Float::with_val(4200, x);
         let b = Float::with_val(MPFR_PREC, y);
         let c = Float::with_val(MPFR_PREC, z);
         a.mul_add_mut(&b, &c);
@@ -460,159 +341,121 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_sin_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.sin_mut();
-        exact_f64(v)
+    fn mpfr_sin(x: f64) -> Reference {
+        Reference::unary(x, Float::sin_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_cos_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.cos_mut();
-        exact_f64(v)
+    fn mpfr_cos(x: f64) -> Reference {
+        Reference::unary(x, Float::cos_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_tan_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.tan_mut();
-        exact_f64(v)
+    fn mpfr_tan(x: f64) -> Reference {
+        Reference::unary(x, Float::tan_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_asin_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.asin_mut();
-        exact_f64(v)
+    fn mpfr_asin(x: f64) -> Reference {
+        Reference::unary(x, Float::asin_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_acos_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.acos_mut();
-        exact_f64(v)
+    fn mpfr_acos(x: f64) -> Reference {
+        Reference::unary(x, Float::acos_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_atan_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.atan_mut();
-        exact_f64(v)
+    fn mpfr_atan(x: f64) -> Reference {
+        Reference::unary(x, Float::atan_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_atan2_f64(y: f64, x: f64) -> f64 {
-        let mut vy = Float::with_val(MPFR_PREC, y);
-        let vx = Float::with_val(MPFR_PREC, x);
-        vy.atan2_mut(&vx);
-        exact_f64(vy)
+    fn mpfr_atan2(y: f64, x: f64) -> Reference {
+        let mut value = Float::with_val(MPFR_PREC, y);
+        let direction = value.atan2_round(&Float::with_val(MPFR_PREC, x), Round::Nearest);
+        Reference::new(value, direction)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_sqrt_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.sqrt_mut();
-        exact_f64(v)
+    fn mpfr_sqrt(x: f64) -> Reference {
+        Reference::unary(x, Float::sqrt_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_cbrt_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.cbrt_mut();
-        exact_f64(v)
+    fn mpfr_cbrt(x: f64) -> Reference {
+        Reference::unary(x, Float::cbrt_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_hypot_f64(x: f64, y: f64) -> f64 {
-        let mut vx = Float::with_val(MPFR_PREC, x);
-        let vy = Float::with_val(MPFR_PREC, y);
-        vx.hypot_mut(&vy);
-        exact_f64(vx)
+    fn mpfr_hypot(x: f64, y: f64) -> Reference {
+        let mut value = Float::with_val(MPFR_PREC, x);
+        let direction = value.hypot_round(&Float::with_val(MPFR_PREC, y), Round::Nearest);
+        Reference::new(value, direction)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_pow_f64(x: f64, y: f64) -> f64 {
-        let base = Float::with_val(MPFR_PREC, x);
-        let exp = Float::with_val(MPFR_PREC, y);
-        exact_f64(base.pow(exp))
+    fn mpfr_pow(x: f64, y: f64) -> Reference {
+        let mut value = Float::with_val(MPFR_PREC, x);
+        let direction = value.pow_assign_round(&Float::with_val(MPFR_PREC, y), Round::Nearest);
+        Reference::new(value, direction)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_sinh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.sinh_mut();
-        exact_f64(v)
+    fn mpfr_sinh(x: f64) -> Reference {
+        Reference::unary(x, Float::sinh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_cosh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.cosh_mut();
-        exact_f64(v)
+    fn mpfr_cosh(x: f64) -> Reference {
+        Reference::unary(x, Float::cosh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_tanh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.tanh_mut();
-        exact_f64(v)
+    fn mpfr_tanh(x: f64) -> Reference {
+        Reference::unary(x, Float::tanh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_asinh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.asinh_mut();
-        exact_f64(v)
+    fn mpfr_asinh(x: f64) -> Reference {
+        Reference::unary(x, Float::asinh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_acosh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.acosh_mut();
-        exact_f64(v)
+    fn mpfr_acosh(x: f64) -> Reference {
+        Reference::unary(x, Float::acosh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_atanh_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.atanh_mut();
-        exact_f64(v)
+    fn mpfr_atanh(x: f64) -> Reference {
+        Reference::unary(x, Float::atanh_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_erf_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.erf_mut();
-        exact_f64(v)
+    fn mpfr_erf(x: f64) -> Reference {
+        Reference::unary(x, Float::erf_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_erfc_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.erfc_mut();
-        exact_f64(v)
+    fn mpfr_erfc(x: f64) -> Reference {
+        Reference::unary(x, Float::erfc_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_exp10_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.exp10_mut();
-        exact_f64(v)
+    fn mpfr_exp10(x: f64) -> Reference {
+        Reference::unary(x, Float::exp10_round)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_lgamma_f64(x: f64) -> f64 {
-        let v = Float::with_val(MPFR_PREC, x);
-        let (lg, _) = v.ln_abs_gamma();
-        exact_f64(lg)
+    fn mpfr_lgamma(x: f64) -> Reference {
+        let mut value = Float::with_val(MPFR_PREC, x);
+        let (_, direction) = value.ln_abs_gamma_round(Round::Nearest);
+        Reference::new(value, direction)
     }
 
     #[cfg(feature = "mpfr")]
-    fn mpfr_tgamma_f64(x: f64) -> f64 {
-        let mut v = Float::with_val(MPFR_PREC, x);
-        v.gamma_mut();
-        exact_f64(v)
+    fn mpfr_tgamma(x: f64) -> Reference {
+        Reference::unary(x, Float::gamma_round)
     }
 
     #[cfg(feature = "mpfr")]
@@ -724,8 +567,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn ln_reference(x: f64) -> f64 {
-        mpfr_ln_f64(x)
+    fn ln_reference(x: f64) -> ApproxRef {
+        mpfr_ln(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -734,8 +577,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn exp2_reference(x: f64) -> f64 {
-        mpfr_exp2_f64(x)
+    fn exp2_reference(x: f64) -> ApproxRef {
+        mpfr_exp2(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -744,8 +587,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn expm1_reference(x: f64) -> f64 {
-        mpfr_expm1_f64(x)
+    fn expm1_reference(x: f64) -> ApproxRef {
+        mpfr_expm1(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -754,8 +597,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn log2_reference(x: f64) -> f64 {
-        mpfr_log2_f64(x)
+    fn log2_reference(x: f64) -> ApproxRef {
+        mpfr_log2(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -764,8 +607,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn log10_reference(x: f64) -> f64 {
-        mpfr_log10_f64(x)
+    fn log10_reference(x: f64) -> ApproxRef {
+        mpfr_log10(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -794,8 +637,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn log1p_reference(x: f64) -> f64 {
-        mpfr_log1p_f64(x)
+    fn log1p_reference(x: f64) -> ApproxRef {
+        mpfr_log1p(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1203,8 +1046,8 @@ mod tests {
     // MPFR is correctly rounded for any argument (its own argument
     // reduction), so it is the reference at every magnitude.
     #[cfg(feature = "mpfr")]
-    fn sin_reference(x: f64) -> f64 {
-        mpfr_sin_f64(x)
+    fn sin_reference(x: f64) -> ApproxRef {
+        mpfr_sin(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1213,8 +1056,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn cos_reference(x: f64) -> f64 {
-        mpfr_cos_f64(x)
+    fn cos_reference(x: f64) -> ApproxRef {
+        mpfr_cos(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1223,8 +1066,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn tan_reference(x: f64) -> f64 {
-        mpfr_tan_f64(x)
+    fn tan_reference(x: f64) -> ApproxRef {
+        mpfr_tan(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1233,8 +1076,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn asin_reference(x: f64) -> f64 {
-        mpfr_asin_f64(x)
+    fn asin_reference(x: f64) -> ApproxRef {
+        mpfr_asin(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1243,8 +1086,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn acos_reference(x: f64) -> f64 {
-        mpfr_acos_f64(x)
+    fn acos_reference(x: f64) -> ApproxRef {
+        mpfr_acos(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1253,8 +1096,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn atan_reference(x: f64) -> f64 {
-        mpfr_atan_f64(x)
+    fn atan_reference(x: f64) -> ApproxRef {
+        mpfr_atan(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1263,8 +1106,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn atan2_reference(y: f64, x: f64) -> f64 {
-        mpfr_atan2_f64(y, x)
+    fn atan2_reference(y: f64, x: f64) -> ApproxRef {
+        mpfr_atan2(y, x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1273,8 +1116,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn sinh_reference(x: f64) -> f64 {
-        mpfr_sinh_f64(x)
+    fn sinh_reference(x: f64) -> ApproxRef {
+        mpfr_sinh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1298,8 +1141,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn cosh_reference(x: f64) -> f64 {
-        mpfr_cosh_f64(x)
+    fn cosh_reference(x: f64) -> ApproxRef {
+        mpfr_cosh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1308,8 +1151,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn tanh_reference(x: f64) -> f64 {
-        mpfr_tanh_f64(x)
+    fn tanh_reference(x: f64) -> ApproxRef {
+        mpfr_tanh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1322,8 +1165,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn asinh_reference(x: f64) -> f64 {
-        mpfr_asinh_f64(x)
+    fn asinh_reference(x: f64) -> ApproxRef {
+        mpfr_asinh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1336,8 +1179,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn acosh_reference(x: f64) -> f64 {
-        mpfr_acosh_f64(x)
+    fn acosh_reference(x: f64) -> ApproxRef {
+        mpfr_acosh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1350,8 +1193,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn atanh_reference(x: f64) -> f64 {
-        mpfr_atanh_f64(x)
+    fn atanh_reference(x: f64) -> ApproxRef {
+        mpfr_atanh(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1364,18 +1207,18 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn erf_reference(x: f64) -> f64 {
-        mpfr_erf_f64(x)
+    fn erf_reference(x: f64) -> ApproxRef {
+        mpfr_erf(x)
     }
 
     #[cfg(feature = "mpfr")]
-    fn erfc_reference(x: f64) -> f64 {
-        mpfr_erfc_f64(x)
+    fn erfc_reference(x: f64) -> ApproxRef {
+        mpfr_erfc(x)
     }
 
     #[cfg(feature = "mpfr")]
-    fn exp10_reference(x: f64) -> f64 {
-        mpfr_exp10_f64(x)
+    fn exp10_reference(x: f64) -> ApproxRef {
+        mpfr_exp10(x)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1384,13 +1227,13 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn lgamma_reference(x: f64) -> f64 {
-        mpfr_lgamma_f64(x)
+    fn lgamma_reference(x: f64) -> ApproxRef {
+        mpfr_lgamma(x)
     }
 
     #[cfg(feature = "mpfr")]
-    fn tgamma_reference(x: f64) -> f64 {
-        mpfr_tgamma_f64(x)
+    fn tgamma_reference(x: f64) -> ApproxRef {
+        mpfr_tgamma(x)
     }
 
     #[cfg(feature = "mpfr")]
@@ -1529,7 +1372,7 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn sqrt_reference(x: f64) -> f64 {
-        mpfr_sqrt_f64(x)
+        mpfr_sqrt(x).rounded(Round::Nearest)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1539,7 +1382,7 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn cbrt_reference(x: f64) -> f64 {
-        mpfr_cbrt_f64(x)
+        mpfr_cbrt(x).rounded(Round::Nearest)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1548,8 +1391,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn hypot_reference(x: f64, y: f64) -> f64 {
-        mpfr_hypot_f64(x, y)
+    fn hypot_reference(x: f64, y: f64) -> ApproxRef {
+        mpfr_hypot(x, y)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1558,8 +1401,8 @@ mod tests {
     }
 
     #[cfg(feature = "mpfr")]
-    fn pow_reference(x: f64, y: f64) -> f64 {
-        mpfr_pow_f64(x, y)
+    fn pow_reference(x: f64, y: f64) -> ApproxRef {
+        mpfr_pow(x, y)
     }
 
     #[cfg(not(feature = "mpfr"))]
@@ -1582,7 +1425,41 @@ mod tests {
         );
     }
 
-    fn assert_ulp_eq(actual: f64, expected: f64, max_ulps: f64, context: &str) {
+    #[cfg(not(feature = "mpfr"))]
+    type Expected = f64;
+    #[cfg(feature = "mpfr")]
+    enum Expected {
+        Rounded(f64),
+        Mpfr(Reference),
+    }
+    #[cfg(feature = "mpfr")]
+    impl From<f64> for Expected {
+        fn from(x: f64) -> Self {
+            Self::Rounded(x)
+        }
+    }
+    #[cfg(feature = "mpfr")]
+    impl From<Reference> for Expected {
+        fn from(x: Reference) -> Self {
+            Self::Mpfr(x)
+        }
+    }
+
+    fn assert_ulp_eq(actual: f64, expected: impl Into<Expected>, max_ulps: f64, context: &str) {
+        let expected = expected.into();
+        #[cfg(feature = "mpfr")]
+        let expected = match expected {
+            Expected::Rounded(x) => x,
+            Expected::Mpfr(reference) => {
+                assert!(
+                    reference.within(actual, max_ulps),
+                    "{context}: got {actual:e}, reference {:e}, error {:.17} ULP (limit {max_ulps})",
+                    reference.rounded(Round::Nearest),
+                    reference.error(actual)
+                );
+                return;
+            }
+        };
         if actual.is_nan() && expected.is_nan() {
             return;
         }
@@ -1601,14 +1478,6 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "{context}: expected {expected}, got {actual}"
-            );
-            return;
-        }
-        #[cfg(feature = "mpfr")]
-        if let Some(err) = true_ulp_error(actual, expected) {
-            assert!(
-                err <= max_ulps,
-                "{context}: expected {expected}, got {actual} (true error {err:.3} ULP)"
             );
             return;
         }
@@ -1633,7 +1502,7 @@ mod tests {
     /// let true errors up to 1.5 ULP pass); otherwise against the system exp.
     fn assert_ulp_eq_exp(actual: f64, x: f64, max_ulps: f64, context: &str) {
         #[cfg(feature = "mpfr")]
-        assert_ulp_eq(actual, mpfr_exp_f64(x), max_ulps, context);
+        assert_ulp_eq(actual, mpfr_exp(x), max_ulps, context);
         #[cfg(not(feature = "mpfr"))]
         assert_ulp_eq(actual, x.exp(), max_ulps, context);
     }
@@ -2643,31 +2512,20 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn glibc_libm_path() -> Option<String> {
-        if std::env::var("FASTMATHS_GLIBC_TEST").is_err() {
-            return None;
-        }
-        let path = std::env::var("FASTMATHS_GLIBC_LIBM")
-            .unwrap_or_else(|_| String::from("/tmp/maths/glibc-build/math/libm.so"));
-        if !Path::new(&path).exists() {
-            eprintln!("glibc libm not found at {path}");
-            return None;
-        }
-        Some(path)
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn glibc_libm_path_dist() -> Option<String> {
-        if std::env::var("FASTMATHS_GLIBC_DIST").is_err() {
-            return None;
-        }
-        let path = std::env::var("FASTMATHS_GLIBC_LIBM")
-            .unwrap_or_else(|_| String::from("/tmp/maths/glibc-build/math/libm.so"));
-        if !Path::new(&path).exists() {
-            eprintln!("glibc libm not found at {path}");
-            return None;
-        }
-        Some(path)
+    fn glibc_for_test(enable_var: &str) -> Option<Library> {
+        std::env::var_os(enable_var)?;
+        let path = std::env::var_os("FASTMATHS_GLIBC_LIBM").unwrap_or_else(|| {
+            let local = Path::new("/tmp/maths/glibc-build/math/libm.so");
+            if local.exists() {
+                local.into()
+            } else {
+                "libm.so.6".into()
+            }
+        });
+        Some(
+            unsafe { Library::new(&path) }
+                .unwrap_or_else(|err| panic!("load glibc {path:?}: {err}")),
+        )
     }
 
     #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
@@ -3026,13 +2884,7 @@ mod tests {
         for &x in &log1p_inputs() {
             let expected = log1p_reference(x);
             let actual = fastmaths::log1p(x);
-            if expected.is_nan() {
-                assert!(actual.is_nan(), "log1p({x}) expected NaN, got {actual}");
-            } else if expected.is_infinite() {
-                assert_eq!(actual, expected, "log1p({x}) expected {expected}");
-            } else {
-                assert_ulp_eq(actual, expected, DERIVED_ULP_TOL, &format!("log1p({x})"));
-            }
+            assert_ulp_eq(actual, expected, DERIVED_ULP_TOL, &format!("log1p({x})"));
         }
     }
 
@@ -3545,11 +3397,15 @@ mod tests {
             #[cfg(feature = "mpfr")]
             {
                 let mp = match name {
-                    "sin" => mpfr_sin_f64(x),
-                    "cos" => mpfr_cos_f64(x),
-                    _ => mpfr_tan_f64(x),
+                    "sin" => mpfr_sin(x),
+                    "cos" => mpfr_cos(x),
+                    _ => mpfr_tan(x),
                 };
-                assert_eq!(mp.to_bits(), wb, "{name}({xb:#018x}): stored result");
+                assert_eq!(
+                    mp.rounded(Round::Nearest).to_bits(),
+                    wb,
+                    "{name}({xb:#018x}): stored result"
+                );
             }
         }
         assert!(bad.is_empty(), "trig report vectors:\n{}", bad.join("\n"));
@@ -3566,7 +3422,10 @@ mod tests {
     #[test]
     fn trig_directed_rounding_regressions() {
         use core::hint::black_box;
-        let inputs: [u64; 11] = [
+        let inputs: [u64; 14] = [
+            19.0f64.to_bits(),
+            83.0f64.to_bits(),
+            5.0f64.to_bits(),
             0x4113_2ce9_0b32_173e,
             0xc0fe_2d0a_dd56_84a0,
             0x3fec_8afe_2727_5484,
@@ -3596,8 +3455,8 @@ mod tests {
                         }
                         #[cfg(feature = "mpfr")]
                         {
-                            let err = mpfr_error(got, want);
-                            if err > 0.6 {
+                            let err = want.error(got);
+                            if !want.within(got, 0.6) {
                                 bad.push(format!(
                                     "{name}({x:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP"
                                 ));
@@ -3657,19 +3516,14 @@ mod tests {
         match name {
             // glibc: exp 1.18, exp2 1.21, exp10 1.13, pow 1.21, sinh 2.70,
             // cosh 2.11, tgamma 4.53, log1p 1.16
-            // Rounded to nearest in every mode, as glibc.
+            // Trig targets near-nearest accuracy in every mode.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
             _ => 1.0,
         }
     }
 
-    /// Every function in the three directed rounding modes against MPFR, over
-    /// its whole domain (log-uniform where it spans many binades). The bound
-    /// is the true error in ULP: below 1 for most functions; above it where
-    /// the result is not computed with extra precision and the directed final
-    /// rounding adds a full ULP (glibc's errors in these modes are listed for
-    /// comparison; glibc's sin/cos/tan/tgamma, and fastmaths' sin/cos/tan,
-    /// round to nearest in every mode).
+    /// Sample each distribution in all three directed modes. Correctly
+    /// rounded functions and exceptional results must match the mode's bits.
     #[cfg(all(
         feature = "mpfr",
         target_os = "linux",
@@ -3680,7 +3534,13 @@ mod tests {
         use core::hint::black_box;
         // (lo, hi, log-uniform, both signs)
         type Dist = (f64, f64, bool, bool);
-        type Unary = (&'static str, fn(f64) -> f64, fn(f64) -> f64, Dist, f64);
+        type Unary = (
+            &'static str,
+            fn(f64) -> f64,
+            fn(f64) -> Reference,
+            Dist,
+            f64,
+        );
         const N: usize = 1500;
         let unary: [Unary; 41] = [
             // name, f, MPFR reference, inputs, bound (// glibc's max error in
@@ -3688,119 +3548,113 @@ mod tests {
             (
                 "exp",
                 fastmaths::exp,
-                mpfr_exp_f64,
+                mpfr_exp,
                 (-745.0, 709.7, false, false),
                 1.0,
             ), // glibc 1.18
             (
                 "exp2",
                 fastmaths::exp2,
-                mpfr_exp2_f64,
+                mpfr_exp2,
                 (-1074.0, 1023.9, false, false),
                 1.0,
             ), // glibc 1.21
             (
                 "exp10",
                 fastmaths::exp10,
-                mpfr_exp10_f64,
+                mpfr_exp10,
                 (-323.0, 308.2, false, false),
                 1.0,
             ), // glibc 1.13
             (
                 "expm1",
                 fastmaths::expm1,
-                mpfr_expm1_f64,
+                mpfr_expm1,
                 (1e-20, 709.0, true, true),
                 1.0,
             ),
             (
                 "expm1",
                 fastmaths::expm1,
-                mpfr_expm1_f64,
+                mpfr_expm1,
                 (-50.0, 2.0, false, false),
                 1.0,
             ),
             (
                 "ln",
                 fastmaths::ln,
-                mpfr_ln_f64,
+                mpfr_ln,
                 (1e-307, 1e308, true, false),
                 1.0,
             ), // glibc 1.00
             (
                 "log2",
                 fastmaths::log2,
-                mpfr_log2_f64,
+                mpfr_log2,
                 (1e-307, 1e308, true, false),
                 1.0,
             ),
             (
                 "log10",
                 fastmaths::log10,
-                mpfr_log10_f64,
+                mpfr_log10,
                 (1e-307, 1e308, true, false),
                 1.0,
             ),
             (
                 "log1p",
                 fastmaths::log1p,
-                mpfr_log1p_f64,
+                mpfr_log1p,
                 (1e-20, 1e300, true, false),
                 1.0,
             ), // glibc 1.16
             (
                 "log1p",
                 fastmaths::log1p,
-                mpfr_log1p_f64,
+                mpfr_log1p,
                 (-0.999, 0.0, false, false),
                 1.0,
             ), // glibc 1.16
-            (
-                "ln",
-                fastmaths::ln,
-                mpfr_ln_f64,
-                (0.3, 3.0, false, false),
-                1.0,
-            ), // near 1
+            ("ln", fastmaths::ln, mpfr_ln, (0.3, 3.0, false, false), 1.0), // near 1
             (
                 "log2",
                 fastmaths::log2,
-                mpfr_log2_f64,
+                mpfr_log2,
                 (0.3, 3.0, false, false),
                 1.0,
             ), // near 1
             (
                 "log10",
                 fastmaths::log10,
-                mpfr_log10_f64,
+                mpfr_log10,
                 (0.3, 3.0, false, false),
                 1.0,
             ), // near 1
             (
                 "log1p",
                 fastmaths::log1p,
-                mpfr_log1p_f64,
+                mpfr_log1p,
                 (-0.07, 0.07, false, false),
                 1.0,
             ), // near 1
             (
                 "sin",
                 fastmaths::sin,
-                mpfr_sin_f64,
+                mpfr_sin,
                 (1e-10, 1e6, true, true),
                 0.6,
             ), // glibc 0.51
             (
                 "cos",
                 fastmaths::cos,
-                mpfr_cos_f64,
+                mpfr_cos,
                 (1e-10, 1e6, true, true),
                 0.6,
             ), // glibc 0.51
             (
                 "tan",
                 fastmaths::tan,
-                mpfr_tan_f64,
+                mpfr_tan,
                 (1e-10, 1e6, true, true),
                 0.6,
             ), // glibc 0.54
@@ -3808,168 +3662,168 @@ mod tests {
             (
                 "sin",
                 fastmaths::sin,
-                mpfr_sin_f64,
+                mpfr_sin,
                 (1e-10, 1.7e308, true, true),
                 directed_bound("sin"),
             ),
             (
                 "cos",
                 fastmaths::cos,
-                mpfr_cos_f64,
+                mpfr_cos,
                 (1e-10, 1.7e308, true, true),
                 directed_bound("cos"),
             ),
             (
                 "tan",
                 fastmaths::tan,
-                mpfr_tan_f64,
+                mpfr_tan,
                 (1e-10, 1.7e308, true, true),
                 directed_bound("tan"),
             ),
             (
                 "sincos.sin",
                 |x| fastmaths::sincos(x).0,
-                mpfr_sin_f64,
+                mpfr_sin,
                 (1e-10, 1.7e308, true, true),
                 directed_bound("sin"),
             ),
             (
                 "sincos.cos",
                 |x| fastmaths::sincos(x).1,
-                mpfr_cos_f64,
+                mpfr_cos,
                 (1e-10, 1.7e308, true, true),
                 directed_bound("cos"),
             ),
             (
                 "asin",
                 fastmaths::asin,
-                mpfr_asin_f64,
+                mpfr_asin,
                 (-1.0, 1.0, false, false),
                 1.0,
             ),
             (
                 "acos",
                 fastmaths::acos,
-                mpfr_acos_f64,
+                mpfr_acos,
                 (-1.0, 1.0, false, false),
                 1.0,
             ),
             (
                 "atan",
                 fastmaths::atan,
-                mpfr_atan_f64,
+                mpfr_atan,
                 (1e-20, 1e20, true, true),
                 1.0,
             ),
             (
                 "sinh",
                 fastmaths::sinh,
-                mpfr_sinh_f64,
+                mpfr_sinh,
                 (1e-10, 709.0, true, true),
                 1.0,
             ), // glibc 2.70
             (
                 "cosh",
                 fastmaths::cosh,
-                mpfr_cosh_f64,
+                mpfr_cosh,
                 (1e-10, 709.0, true, true),
                 1.0,
             ), // glibc 2.11
             (
                 "tanh",
                 fastmaths::tanh,
-                mpfr_tanh_f64,
+                mpfr_tanh,
                 (1e-20, 20.0, true, true),
                 1.0,
             ),
             (
                 "asinh",
                 fastmaths::asinh,
-                mpfr_asinh_f64,
+                mpfr_asinh,
                 (1e-20, 1e300, true, true),
                 1.0,
             ),
             (
                 "acosh",
                 fastmaths::acosh,
-                mpfr_acosh_f64,
+                mpfr_acosh,
                 (1.0, 1e300, true, false),
                 1.0,
             ),
             (
                 "atanh",
                 fastmaths::atanh,
-                mpfr_atanh_f64,
+                mpfr_atanh,
                 (-1.0, 1.0, false, false),
                 1.0,
             ), // glibc 2.75
             (
                 "erf",
                 fastmaths::erf,
-                mpfr_erf_f64,
+                mpfr_erf,
                 (1e-20, 6.0, true, true),
                 1.0,
             ),
             (
                 "erfc",
                 fastmaths::erfc,
-                mpfr_erfc_f64,
+                mpfr_erfc,
                 (-6.0, 27.0, false, false),
                 1.0,
             ),
             (
                 "cbrt",
                 fastmaths::cbrt,
-                mpfr_cbrt_f64,
+                mpfr_cbrt,
                 (1e-300, 1e300, true, true),
                 1.0,
             ),
             (
                 "sqrt",
                 fastmaths::sqrt,
-                mpfr_sqrt_f64,
+                mpfr_sqrt,
                 (1e-300, 1e300, true, false),
                 1.0,
             ),
             (
                 "lgamma",
                 fastmaths::lgamma,
-                mpfr_lgamma_f64,
+                mpfr_lgamma,
                 (-50.0, 100.0, false, false),
                 1.0,
             ),
             (
                 "tgamma",
                 fastmaths::tgamma,
-                mpfr_tgamma_f64,
+                mpfr_tgamma,
                 (-184.0, 171.62, false, false),
                 1.0,
             ), // glibc 4.53
             (
                 "atan2",
                 |x| fastmaths::atan2(x, 0.75),
-                |x| mpfr_atan2_f64(x, 0.75),
+                |x| mpfr_atan2(x, 0.75),
                 (1e-20, 1e20, true, true),
                 1.0,
             ),
             (
                 "hypot",
                 |x| fastmaths::hypot(x, 3.5),
-                |x| mpfr_hypot_f64(x, 3.5),
+                |x| mpfr_hypot(x, 3.5),
                 (1e-20, 1e20, true, true),
                 1.0,
             ), // glibc 1.00
             (
                 "pow",
                 |y| fastmaths::pow(2.75, y),
-                |y| mpfr_pow_f64(2.75, y),
+                |y| mpfr_pow(2.75, y),
                 (-600.0, 600.0, false, false),
                 1.0,
             ), // glibc 1.21
             (
                 "pow",
                 |x| fastmaths::pow(x, -3.3),
-                |x| mpfr_pow_f64(x, -3.3),
+                |x| mpfr_pow(x, -3.3),
                 (1e-80, 1e80, true, false),
                 1.0,
             ), // glibc 1.21
@@ -3988,37 +3842,35 @@ mod tests {
                 v
             }
         };
-        let mut report = Vec::new();
-        let mut failed = false;
         for (name, f, mp, dist, bound) in unary {
-            let mut max = 0f64;
-            let mut at = (0.0, 0);
             for _ in 0..N {
                 let x = draw(dist);
                 let want = mp(x);
-                if !want.is_finite() {
-                    continue;
-                }
+
                 for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
                     let got = with_rounding_mode(mode, || f(black_box(x)));
                     // (A NaN result counts as an infinite error.)
-                    let err = mpfr_error(got, want);
-                    if err > max {
-                        max = err;
-                        at = (x, mode);
+                    let err = want.error(got);
+                    let round = match mode {
+                        FE_UPWARD => Round::Up,
+                        FE_DOWNWARD => Round::Down,
+                        _ => Round::Zero,
+                    };
+                    let directed = want.rounded(round);
+                    if !directed.is_finite()
+                        || !want.rounded(Round::Nearest).is_finite()
+                        || matches!(name, "sqrt" | "cbrt")
+                    {
+                        assert_bits_eq(got, directed, &format!("{name}({x:e}), mode {mode:#x}"));
+                        continue;
                     }
+                    assert!(
+                        want.within(got, bound),
+                        "{name}({x:e}) mode {mode:#x}: {err:.17} ULP"
+                    );
                 }
             }
-            let bad = max > bound;
-            failed |= bad;
-            report.push(format!(
-                "{}{name:10} max {max:.4} ULP (bound {bound}) at {:e} mode {:#x}",
-                if bad { "FAIL " } else { "     " },
-                at.0,
-                at.1
-            ));
         }
-        assert!(!failed, "directed rounding errors:\n{}", report.join("\n"));
     }
 
     #[cfg(all(
@@ -4398,17 +4250,16 @@ mod tests {
     /// The exception flags fastmaths raises never go beyond glibc's: no
     /// INVALID, DIVBYZERO, OVERFLOW or UNDERFLOW glibc does not raise, and no
     /// INEXACT from the exact functions (rounding, scaling, remainders, ...)
-    /// where glibc raises none. (Missing flags are allowed; see the flags
-    /// policy.) Opt-in: needs the glibc libm (FASTMATHS_GLIBC_DIST).
+    /// where glibc raises none. FMA, nextafter and the scaling routines
+    /// must match all five flags. Opt-in: needs the glibc libm (FASTMATHS_GLIBC_DIST).
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]
     fn fp_flags_within_glibc() {
         use crate::math::test_fenv::with_ieee_flags;
         use core::hint::black_box;
-        let Some(path) = glibc_libm_path_dist() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_DIST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         type CFn = unsafe extern "C" fn(f64) -> f64;
         type CFn2 = unsafe extern "C" fn(f64, f64) -> f64;
         let get1 = |n: &[u8]| -> CFn { unsafe { *lib.get::<CFn>(n).unwrap() } };
@@ -4497,7 +4348,10 @@ mod tests {
         let mut cmp = |name: &str, exact: bool, args: String, ours: u32, theirs: u32| {
             let extra_hard = ours & HARD & !theirs;
             let extra_inexact = exact && ours & INEXACT != 0 && theirs & INEXACT == 0;
-            if (extra_hard != 0 || extra_inexact) && bad.len() < 40 {
+            let require_all = matches!(name, "fma" | "nextafter" | "ldexp" | "scalbn" | "scalbln");
+            if (extra_hard != 0 || extra_inexact || (require_all && ours != theirs))
+                && bad.len() < 40
+            {
                 bad.push(format!("{name}({args}): ours {ours:#x}, glibc {theirs:#x}"));
             }
         };
@@ -4889,33 +4743,33 @@ mod tests {
             }
         };
         #[cfg(feature = "mpfr")]
-        let mpfr = |name: &str, x: f64, y: f64| -> f64 {
+        let mpfr = |name: &str, x: f64, y: f64| -> Reference {
             match name {
-                "cbrt" => mpfr_cbrt_f64(x),
-                "asin" => mpfr_asin_f64(x),
-                "acos" => mpfr_acos_f64(x),
-                "atan" => mpfr_atan_f64(x),
-                "atan2" => mpfr_atan2_f64(x, y),
-                "expm1" => mpfr_expm1_f64(x),
-                "hypot" => mpfr_hypot_f64(x, y),
-                "tanh" => mpfr_tanh_f64(x),
-                "atanh" => mpfr_atanh_f64(x),
-                "erf" => mpfr_erf_f64(x),
-                "erfc" => mpfr_erfc_f64(x),
-                "exp" => mpfr_exp_f64(x),
-                "exp2" => mpfr_exp2_f64(x),
-                "exp10" => mpfr_exp10_f64(x),
-                "log" => mpfr_ln_f64(x),
-                "log2" => mpfr_log2_f64(x),
-                "log10" => mpfr_log10_f64(x),
-                "log1p" => mpfr_log1p_f64(x),
-                "sinh" => mpfr_sinh_f64(x),
-                "cosh" => mpfr_cosh_f64(x),
-                "asinh" => mpfr_asinh_f64(x),
-                "acosh" => mpfr_acosh_f64(x),
-                "lgamma" => mpfr_lgamma_f64(x),
-                "tgamma" => mpfr_tgamma_f64(x),
-                "pow" => mpfr_pow_f64(x, y),
+                "cbrt" => mpfr_cbrt(x),
+                "asin" => mpfr_asin(x),
+                "acos" => mpfr_acos(x),
+                "atan" => mpfr_atan(x),
+                "atan2" => mpfr_atan2(x, y),
+                "expm1" => mpfr_expm1(x),
+                "hypot" => mpfr_hypot(x, y),
+                "tanh" => mpfr_tanh(x),
+                "atanh" => mpfr_atanh(x),
+                "erf" => mpfr_erf(x),
+                "erfc" => mpfr_erfc(x),
+                "exp" => mpfr_exp(x),
+                "exp2" => mpfr_exp2(x),
+                "exp10" => mpfr_exp10(x),
+                "log" => mpfr_ln(x),
+                "log2" => mpfr_log2(x),
+                "log10" => mpfr_log10(x),
+                "log1p" => mpfr_log1p(x),
+                "sinh" => mpfr_sinh(x),
+                "cosh" => mpfr_cosh(x),
+                "asinh" => mpfr_asinh(x),
+                "acosh" => mpfr_acosh(x),
+                "lgamma" => mpfr_lgamma(x),
+                "tgamma" => mpfr_tgamma(x),
+                "pow" => mpfr_pow(x, y),
                 _ => mpfr_trig(name, x),
             }
         };
@@ -4939,7 +4793,11 @@ mod tests {
                 #[cfg(feature = "mpfr")]
                 {
                     let mp = mpfr(name, x, y);
-                    assert_eq!(mp.to_bits(), wb, "{name}({x:e}, {y:e}): stored result");
+                    assert_eq!(
+                        mp.rounded(Round::Nearest).to_bits(),
+                        wb,
+                        "{name}({x:e}, {y:e}): stored result"
+                    );
                     // Worst-case true errors over the full CORE-MATH lists:
                     // about 1/2 ULP (correctly rounded but for the hardest
                     // cases) except for these.
@@ -4947,8 +4805,8 @@ mod tests {
                         "acosh" => 0.52,
                         _ => 0.502,
                     };
-                    let err = mpfr_error(got, mp);
-                    if err > bound {
+                    let err = mp.error(got);
+                    if !mp.within(got, bound) {
                         bad.push(format!(
                             "{name}({x:e}, {y:e}): error {err:.4} ULP > {bound}"
                         ));
@@ -4961,9 +4819,23 @@ mod tests {
                         use core::hint::black_box;
                         let got =
                             with_rounding_mode(mode, || eval(name, black_box(x), black_box(y)));
-                        let err = mpfr_error(got, mp);
+                        let err = mp.error(got);
+                        if name == "cbrt" {
+                            let round = if mode == FE_UPWARD {
+                                Round::Up
+                            } else if mode == FE_DOWNWARD {
+                                Round::Down
+                            } else {
+                                Round::Zero
+                            };
+                            assert_bits_eq(
+                                got,
+                                mp.rounded(round),
+                                &format!("cbrt({x:e}) mode {mode:#x}"),
+                            );
+                        }
                         let bound = directed_bound(name);
-                        if err > bound {
+                        if !mp.within(got, bound) {
                             bad.push(format!(
                                 "{name}({x:e}, {y:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP > {bound}"
                             ));
@@ -5222,19 +5094,19 @@ mod tests {
     #[test]
     fn directed_rounding_true_error_below_one_ulp() {
         use core::hint::black_box;
-        type Case = (fn(f64) -> f64, fn(f64) -> f64, &'static str, f64);
+        type Case = (fn(f64) -> f64, fn(f64) -> Reference, &'static str, f64);
         let cases: [Case; 9] = [
-            (fastmaths::asin, mpfr_asin_f64, "asin", 0.5),
-            (fastmaths::asin, mpfr_asin_f64, "asin", 0.75),
-            (fastmaths::acos, mpfr_acos_f64, "acos", 0.5),
-            (fastmaths::acos, mpfr_acos_f64, "acos", 0.75),
-            (fastmaths::expm1, mpfr_expm1_f64, "expm1", 1.0e-10),
-            (fastmaths::atan, mpfr_atan_f64, "atan", 1.0e-8),
+            (fastmaths::asin, mpfr_asin, "asin", 0.5),
+            (fastmaths::asin, mpfr_asin, "asin", 0.75),
+            (fastmaths::acos, mpfr_acos, "acos", 0.5),
+            (fastmaths::acos, mpfr_acos, "acos", 0.75),
+            (fastmaths::expm1, mpfr_expm1, "expm1", 1.0e-10),
+            (fastmaths::atan, mpfr_atan, "atan", 1.0e-8),
             // tanh: the tiny path (x (1 + x) once rounded up two steps, up
             // to three below 2^-960) and the top of the series path.
-            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 1.5e-17),
-            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 1.03e-289),
-            (fastmaths::tanh, mpfr_tanh_f64, "tanh", 0.2377),
+            (fastmaths::tanh, mpfr_tanh, "tanh", 1.5e-17),
+            (fastmaths::tanh, mpfr_tanh, "tanh", 1.03e-289),
+            (fastmaths::tanh, mpfr_tanh, "tanh", 0.2377),
         ];
         for (f, mp, name, center) in cases {
             for k in -400i64..=400 {
@@ -5243,12 +5115,9 @@ mod tests {
                     let want = mp(x);
                     for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
                         let got = with_rounding_mode(mode, || f(black_box(x)));
-                        let err = true_ulp_error(got, want).unwrap_or_else(|| ulp_error(got, want));
-                        // <= rather than <: a correctly rounded result of
-                        // a tiny x is 1 - 1e-18 ULP away, which the f64
-                        // measure rounds to 1.
+                        let err = want.error(got);
                         assert!(
-                            err <= 1.0,
+                            want.within(got, 1.0),
                             "{name}({x:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP"
                         );
                     }
@@ -5840,7 +5709,7 @@ mod tests {
     /// reference without MPFR, is 1.9 ULP off there.
     #[test]
     fn sinh_acosh_atanh_regression_inputs() {
-        type Case = (&'static str, fn(f64) -> f64, fn(f64) -> f64, f64, f64);
+        type Case = (&'static str, fn(f64) -> f64, fn(f64) -> ApproxRef, f64, f64);
         let mut cases: Vec<Case> = Vec::new();
         for x in [
             0.869_703_472_662_915_1,
@@ -6577,10 +6446,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn exp_matches_glibc_ulps() {
-        let Some(path) = glibc_libm_path() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_TEST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         let exp: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
             unsafe { lib.get(b"exp").expect("load exp") };
 
@@ -6595,10 +6463,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn ln_matches_glibc_ulps() {
-        let Some(path) = glibc_libm_path() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_TEST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         let log: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
             unsafe { lib.get(b"log").expect("load log") };
 
@@ -6613,10 +6480,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn sin_cos_match_glibc_ulps() {
-        let Some(path) = glibc_libm_path() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_TEST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         let sin: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
             unsafe { lib.get(b"sin").expect("load sin") };
         let cos: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
@@ -6649,10 +6515,9 @@ mod tests {
     #[test]
     #[ignore = "report only, asserts nothing"]
     fn compare_glibc_fastmaths() {
-        let Some(path) = glibc_libm_path() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_TEST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         unsafe {
             let g_exp: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
                 lib.get(b"exp").unwrap();
@@ -6707,11 +6572,10 @@ mod tests {
             let (f, g): (f64, f64) = ($f, $g);
             #[cfg(feature = "mpfr")]
             if f.is_finite() && g.is_finite() && ulp_error(f, g) > 1.0 {
-                let mp: f64 = $mp;
-                let err = |v: f64| true_ulp_error(v, mp).unwrap_or_else(|| ulp_error(v, mp));
-                let (ef, eg) = (err(f), err(g));
+                let mp = Reference::from($mp);
+                let (ef, eg) = (mp.error(f), mp.error(g));
                 assert!(
-                    ef <= 1.0 && ef <= eg,
+                    mp.within(f, 1.0) && ef <= eg,
                     "{}: fast {f} (error {ef:.3} ULP) vs glibc {g} ({eg:.3} ULP)",
                     $ctx
                 );
@@ -6726,10 +6590,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn glibc_distribution_ulps() {
-        let Some(path) = glibc_libm_path_dist() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_DIST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
 
         type CFn = unsafe extern "C" fn(f64) -> f64;
         type CFn2 = unsafe extern "C" fn(f64, f64) -> f64;
@@ -6767,49 +6630,49 @@ mod tests {
             let x = rand_range(&mut state, -100.0, 100.0);
             let g = unsafe { exp(x) };
             let f = fastmaths::exp(x);
-            assert_glibc_parity!(f, g, mpfr_exp_f64(x), &format!("glibc dist exp({x})"));
+            assert_glibc_parity!(f, g, mpfr_exp(x), &format!("glibc dist exp({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -100.0, 100.0);
             let g = unsafe { exp2(x) };
             let f = fastmaths::exp2(x);
-            assert_glibc_parity!(f, g, mpfr_exp2_f64(x), &format!("glibc dist exp2({x})"));
+            assert_glibc_parity!(f, g, mpfr_exp2(x), &format!("glibc dist exp2({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
             let g = unsafe { expm1(x) };
             let f = fastmaths::expm1(x);
-            assert_glibc_parity!(f, g, mpfr_expm1_f64(x), &format!("glibc dist expm1({x})"));
+            assert_glibc_parity!(f, g, mpfr_expm1(x), &format!("glibc dist expm1({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
             let g = unsafe { log(x) };
             let f = fastmaths::ln(x);
-            assert_glibc_parity!(f, g, mpfr_ln_f64(x), &format!("glibc dist ln({x})"));
+            assert_glibc_parity!(f, g, mpfr_ln(x), &format!("glibc dist ln({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
             let g = unsafe { log2(x) };
             let f = fastmaths::log2(x);
-            assert_glibc_parity!(f, g, mpfr_log2_f64(x), &format!("glibc dist log2({x})"));
+            assert_glibc_parity!(f, g, mpfr_log2(x), &format!("glibc dist log2({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
             let g = unsafe { log10(x) };
             let f = fastmaths::log10(x);
-            assert_glibc_parity!(f, g, mpfr_log10_f64(x), &format!("glibc dist log10({x})"));
+            assert_glibc_parity!(f, g, mpfr_log10(x), &format!("glibc dist log10({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -0.9, 1e6);
             let g = unsafe { log1p(x) };
             let f = fastmaths::log1p(x);
-            assert_glibc_parity!(f, g, mpfr_log1p_f64(x), &format!("glibc dist log1p({x})"));
+            assert_glibc_parity!(f, g, mpfr_log1p(x), &format!("glibc dist log1p({x})"));
         }
 
         for _ in 0..samples {
@@ -6819,7 +6682,7 @@ mod tests {
             }
             let g = unsafe { lgamma(x) };
             let f = fastmaths::lgamma(x);
-            assert_glibc_parity!(f, g, mpfr_lgamma_f64(x), &format!("glibc dist lgamma({x})"));
+            assert_glibc_parity!(f, g, mpfr_lgamma(x), &format!("glibc dist lgamma({x})"));
         }
 
         for _ in 0..samples {
@@ -6829,70 +6692,70 @@ mod tests {
             }
             let g = unsafe { tgamma(x) };
             let f = fastmaths::tgamma(x);
-            assert_glibc_parity!(f, g, mpfr_tgamma_f64(x), &format!("glibc dist tgamma({x})"));
+            assert_glibc_parity!(f, g, mpfr_tgamma(x), &format!("glibc dist tgamma({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
             let g = unsafe { sin(x) };
             let f = fastmaths::sin(x);
-            assert_glibc_parity!(f, g, mpfr_sin_f64(x), &format!("glibc dist sin({x})"));
+            assert_glibc_parity!(f, g, mpfr_sin(x), &format!("glibc dist sin({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
             let g = unsafe { cos(x) };
             let f = fastmaths::cos(x);
-            assert_glibc_parity!(f, g, mpfr_cos_f64(x), &format!("glibc dist cos({x})"));
+            assert_glibc_parity!(f, g, mpfr_cos(x), &format!("glibc dist cos({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
             let g = unsafe { tan(x) };
             let f = fastmaths::tan(x);
-            assert_glibc_parity!(f, g, mpfr_tan_f64(x), &format!("glibc dist tan({x})"));
+            assert_glibc_parity!(f, g, mpfr_tan(x), &format!("glibc dist tan({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
             let g = unsafe { asin(x) };
             let f = fastmaths::asin(x);
-            assert_glibc_parity!(f, g, mpfr_asin_f64(x), &format!("glibc dist asin({x})"));
+            assert_glibc_parity!(f, g, mpfr_asin(x), &format!("glibc dist asin({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
             let g = unsafe { acos(x) };
             let f = fastmaths::acos(x);
-            assert_glibc_parity!(f, g, mpfr_acos_f64(x), &format!("glibc dist acos({x})"));
+            assert_glibc_parity!(f, g, mpfr_acos(x), &format!("glibc dist acos({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
             let g = unsafe { atan(x) };
             let f = fastmaths::atan(x);
-            assert_glibc_parity!(f, g, mpfr_atan_f64(x), &format!("glibc dist atan({x})"));
+            assert_glibc_parity!(f, g, mpfr_atan(x), &format!("glibc dist atan({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
             let g = unsafe { sinh(x) };
             let f = fastmaths::sinh(x);
-            assert_glibc_parity!(f, g, mpfr_sinh_f64(x), &format!("glibc dist sinh({x})"));
+            assert_glibc_parity!(f, g, mpfr_sinh(x), &format!("glibc dist sinh({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
             let g = unsafe { cosh(x) };
             let f = fastmaths::cosh(x);
-            assert_glibc_parity!(f, g, mpfr_cosh_f64(x), &format!("glibc dist cosh({x})"));
+            assert_glibc_parity!(f, g, mpfr_cosh(x), &format!("glibc dist cosh({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
             let g = unsafe { tanh(x) };
             let f = fastmaths::tanh(x);
-            assert_glibc_parity!(f, g, mpfr_tanh_f64(x), &format!("glibc dist tanh({x})"));
+            assert_glibc_parity!(f, g, mpfr_tanh(x), &format!("glibc dist tanh({x})"));
         }
 
         for _ in 0..samples {
@@ -6906,7 +6769,7 @@ mod tests {
             assert_glibc_parity!(
                 f,
                 g,
-                mpfr_atan2_f64(y, x),
+                mpfr_atan2(y, x),
                 &format!("glibc dist atan2({y},{x})")
             );
         }
@@ -6919,7 +6782,7 @@ mod tests {
             assert_glibc_parity!(
                 f,
                 g,
-                mpfr_hypot_f64(x, y),
+                mpfr_hypot(x, y),
                 &format!("glibc dist hypot({x},{y})")
             );
         }
@@ -6961,26 +6824,21 @@ mod tests {
             let y = rand_range(&mut state, -10.0, 10.0);
             let g = unsafe { pow(x, y) };
             let f = fastmaths::pow(x, y);
-            assert_glibc_parity!(
-                f,
-                g,
-                mpfr_pow_f64(x, y),
-                &format!("glibc dist pow({x},{y})")
-            );
+            assert_glibc_parity!(f, g, mpfr_pow(x, y), &format!("glibc dist pow({x},{y})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, 0.0, 1e300);
             let g = unsafe { sqrt(x) };
             let f = fastmaths::sqrt(x);
-            assert_glibc_parity!(f, g, mpfr_sqrt_f64(x), &format!("glibc dist sqrt({x})"));
+            assert_glibc_parity!(f, g, mpfr_sqrt(x), &format!("glibc dist sqrt({x})"));
         }
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e300, 1e300);
             let g = unsafe { cbrt(x) };
             let f = fastmaths::cbrt(x);
-            assert_glibc_parity!(f, g, mpfr_cbrt_f64(x), &format!("glibc dist cbrt({x})"));
+            assert_glibc_parity!(f, g, mpfr_cbrt(x), &format!("glibc dist cbrt({x})"));
         }
     }
 
@@ -7021,13 +6879,21 @@ mod tests {
         /// Records fastmaths' `f` and glibc's `g` at one input, with `mp`
         /// the correctly rounded MPFR result just computed (its exact value
         /// gives the true errors).
-        fn add(&mut self, name: &'static str, at: core::fmt::Arguments, f: f64, g: f64, mp: f64) {
-            let err = |v: f64| true_ulp_error(v, mp).unwrap_or_else(|| ulp_error(v, mp));
-            let (err_f, err_g) = (err(f), err(g));
+        fn add(
+            &mut self,
+            name: &'static str,
+            at: core::fmt::Arguments,
+            f: f64,
+            g: f64,
+            mp: impl Into<Reference>,
+        ) {
+            let mp = mp.into();
+            let (err_f, err_g) = (mp.error(f), mp.error(g));
             assert!(
-                err_f <= 1.0,
-                "mpfr {name} true error {err_f} > 1 ULP at {at}"
+                mp.within(f, 1.0),
+                "mpfr {name} true error {err_f} reaches or exceeds 1 ULP at {at}"
             );
+            let mp = mp.rounded(Round::Nearest);
             let same = |v: f64| v.to_bits() == mp.to_bits() || (v.is_nan() && mp.is_nan());
             let t = self.funcs.entry(name).or_default();
             t.n += 1;
@@ -7086,10 +6952,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn glibc_distribution_accuracy() {
-        let Some(path) = glibc_libm_path_dist() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_DIST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
 
         type CFn = unsafe extern "C" fn(f64) -> f64;
         type CFn2 = unsafe extern "C" fn(f64, f64) -> f64;
@@ -7132,7 +6997,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -100.0, 100.0);
-            let mp = mpfr_exp_f64(x);
+            let mp = mpfr_exp(x);
             let g = unsafe { exp(x) };
             let f = fastmaths::exp(x);
             cmp.add("exp", format_args!("{x}"), f, g, mp);
@@ -7140,7 +7005,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
-            let mp = mpfr_ln_f64(x);
+            let mp = mpfr_ln(x);
             let g = unsafe { log(x) };
             let f = fastmaths::ln(x);
             cmp.add("ln", format_args!("{x}"), f, g, mp);
@@ -7148,7 +7013,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
-            let mp = mpfr_sin_f64(x);
+            let mp = mpfr_sin(x);
             let g = unsafe { sin(x) };
             let f = fastmaths::sin(x);
             cmp.add("sin", format_args!("{x}"), f, g, mp);
@@ -7156,7 +7021,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
-            let mp = mpfr_cos_f64(x);
+            let mp = mpfr_cos(x);
             let g = unsafe { cos(x) };
             let f = fastmaths::cos(x);
             cmp.add("cos", format_args!("{x}"), f, g, mp);
@@ -7164,7 +7029,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
-            let mp = mpfr_tan_f64(x);
+            let mp = mpfr_tan(x);
             let g = unsafe { tan(x) };
             let f = fastmaths::tan(x);
             cmp.add("tan", format_args!("{x}"), f, g, mp);
@@ -7172,7 +7037,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -100.0, 100.0);
-            let mp = mpfr_exp2_f64(x);
+            let mp = mpfr_exp2(x);
             let g = unsafe { exp2(x) };
             let f = fastmaths::exp2(x);
             cmp.add("exp2", format_args!("{x}"), f, g, mp);
@@ -7180,7 +7045,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
-            let mp = mpfr_expm1_f64(x);
+            let mp = mpfr_expm1(x);
             let g = unsafe { expm1(x) };
             let f = fastmaths::expm1(x);
             cmp.add("expm1", format_args!("{x}"), f, g, mp);
@@ -7188,7 +7053,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
-            let mp = mpfr_log2_f64(x);
+            let mp = mpfr_log2(x);
             let g = unsafe { log2(x) };
             let f = fastmaths::log2(x);
             cmp.add("log2", format_args!("{x}"), f, g, mp);
@@ -7196,7 +7061,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_f64_pos(&mut state);
-            let mp = mpfr_log10_f64(x);
+            let mp = mpfr_log10(x);
             let g = unsafe { log10(x) };
             let f = fastmaths::log10(x);
             cmp.add("log10", format_args!("{x}"), f, g, mp);
@@ -7204,7 +7069,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -0.9, 1e6);
-            let mp = mpfr_log1p_f64(x);
+            let mp = mpfr_log1p(x);
             let g = unsafe { log1p(x) };
             let f = fastmaths::log1p(x);
             cmp.add("log1p", format_args!("{x}"), f, g, mp);
@@ -7215,7 +7080,7 @@ mod tests {
             if x <= 0.0 && x == x.trunc() {
                 continue;
             }
-            let mp = mpfr_lgamma_f64(x);
+            let mp = mpfr_lgamma(x);
             let g = unsafe { lgamma(x) };
             let f = fastmaths::lgamma(x);
             cmp.add("lgamma", format_args!("{x}"), f, g, mp);
@@ -7226,7 +7091,7 @@ mod tests {
             if x <= 0.0 && x == x.trunc() {
                 continue;
             }
-            let mp = mpfr_tgamma_f64(x);
+            let mp = mpfr_tgamma(x);
             let g = unsafe { tgamma(x) };
             let f = fastmaths::tgamma(x);
             cmp.add("tgamma", format_args!("{x}"), f, g, mp);
@@ -7235,7 +7100,7 @@ mod tests {
         for _ in 0..samples {
             let x = rand_range(&mut state, 0.1, 10.0);
             let y = rand_range(&mut state, -10.0, 10.0);
-            let mp = mpfr_pow_f64(x, y);
+            let mp = mpfr_pow(x, y);
             let g = unsafe { pow(x, y) };
             let f = fastmaths::pow(x, y);
             cmp.add("pow", format_args!("{x},{y}"), f, g, mp);
@@ -7243,7 +7108,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e6, 1e6);
-            let mp = mpfr_atan_f64(x);
+            let mp = mpfr_atan(x);
             let g = unsafe { atan(x) };
             let f = fastmaths::atan(x);
             cmp.add("atan", format_args!("{x}"), f, g, mp);
@@ -7251,7 +7116,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
-            let mp = mpfr_asin_f64(x);
+            let mp = mpfr_asin(x);
             let g = unsafe { asin(x) };
             let f = fastmaths::asin(x);
             cmp.add("asin", format_args!("{x}"), f, g, mp);
@@ -7259,7 +7124,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1.0, 1.0);
-            let mp = mpfr_acos_f64(x);
+            let mp = mpfr_acos(x);
             let g = unsafe { acos(x) };
             let f = fastmaths::acos(x);
             cmp.add("acos", format_args!("{x}"), f, g, mp);
@@ -7271,7 +7136,7 @@ mod tests {
             if x == 0.0 && y == 0.0 {
                 continue;
             }
-            let mp = mpfr_atan2_f64(y, x);
+            let mp = mpfr_atan2(y, x);
             let g = unsafe { atan2(y, x) };
             let f = fastmaths::atan2(y, x);
             cmp.add("atan2", format_args!("{y},{x}"), f, g, mp);
@@ -7279,7 +7144,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
-            let mp = mpfr_sinh_f64(x);
+            let mp = mpfr_sinh(x);
             let g = unsafe { sinh(x) };
             let f = fastmaths::sinh(x);
             cmp.add("sinh", format_args!("{x}"), f, g, mp);
@@ -7287,7 +7152,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
-            let mp = mpfr_cosh_f64(x);
+            let mp = mpfr_cosh(x);
             let g = unsafe { cosh(x) };
             let f = fastmaths::cosh(x);
             cmp.add("cosh", format_args!("{x}"), f, g, mp);
@@ -7295,7 +7160,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
-            let mp = mpfr_tanh_f64(x);
+            let mp = mpfr_tanh(x);
             let g = unsafe { tanh(x) };
             let f = fastmaths::tanh(x);
             cmp.add("tanh", format_args!("{x}"), f, g, mp);
@@ -7303,7 +7168,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -20.0, 20.0);
-            let mp = mpfr_asinh_f64(x);
+            let mp = mpfr_asinh(x);
             let g = unsafe { asinh(x) };
             let f = fastmaths::asinh(x);
             cmp.add("asinh", format_args!("{x}"), f, g, mp);
@@ -7311,7 +7176,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, 1.0, 1e6);
-            let mp = mpfr_acosh_f64(x);
+            let mp = mpfr_acosh(x);
             let g = unsafe { acosh(x) };
             let f = fastmaths::acosh(x);
             cmp.add("acosh", format_args!("{x}"), f, g, mp);
@@ -7319,7 +7184,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -0.99, 0.99);
-            let mp = mpfr_atanh_f64(x);
+            let mp = mpfr_atanh(x);
             let g = unsafe { atanh(x) };
             let f = fastmaths::atanh(x);
             cmp.add("atanh", format_args!("{x}"), f, g, mp);
@@ -7327,7 +7192,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -3.0, 3.0);
-            let mp = mpfr_erf_f64(x);
+            let mp = mpfr_erf(x);
             let g = unsafe { erf(x) };
             let f = fastmaths::erf(x);
             cmp.add("erf", format_args!("{x}"), f, g, mp);
@@ -7335,7 +7200,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -3.0, 3.0);
-            let mp = mpfr_erfc_f64(x);
+            let mp = mpfr_erfc(x);
             let g = unsafe { erfc(x) };
             let f = fastmaths::erfc(x);
             cmp.add("erfc", format_args!("{x}"), f, g, mp);
@@ -7343,7 +7208,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -50.0, 50.0);
-            let mp = mpfr_exp10_f64(x);
+            let mp = mpfr_exp10(x);
             let g = unsafe { exp10(x) };
             let f = fastmaths::exp10(x);
             cmp.add("exp10", format_args!("{x}"), f, g, mp);
@@ -7352,7 +7217,7 @@ mod tests {
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e200, 1e200);
             let y = rand_range(&mut state, -1e200, 1e200);
-            let mp = mpfr_hypot_f64(x, y);
+            let mp = mpfr_hypot(x, y);
             let g = unsafe { hypot(x, y) };
             let f = fastmaths::hypot(x, y);
             cmp.add("hypot", format_args!("{x},{y}"), f, g, mp);
@@ -7384,7 +7249,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, 0.0, 1e300);
-            let mp = mpfr_sqrt_f64(x);
+            let mp = mpfr_sqrt(x);
             let g = unsafe { sqrt(x) };
             let f = fastmaths::sqrt(x);
             cmp.add("sqrt", format_args!("{x}"), f, g, mp);
@@ -7392,7 +7257,7 @@ mod tests {
 
         for _ in 0..samples {
             let x = rand_range(&mut state, -1e300, 1e300);
-            let mp = mpfr_cbrt_f64(x);
+            let mp = mpfr_cbrt(x);
             let g = unsafe { cbrt(x) };
             let f = fastmaths::cbrt(x);
             cmp.add("cbrt", format_args!("{x}"), f, g, mp);
@@ -7404,26 +7269,18 @@ mod tests {
             &'static str,
             &'static [u8],
             fn(f64) -> f64,
-            fn(f64) -> f64,
+            fn(f64) -> Reference,
             f64,
             f64,
             bool,
         );
         let logged: [Logged; 24] = [
-            (
-                "exp",
-                b"exp",
-                fastmaths::exp,
-                mpfr_exp_f64,
-                1e-20,
-                709.0,
-                true,
-            ),
+            ("exp", b"exp", fastmaths::exp, mpfr_exp, 1e-20, 709.0, true),
             (
                 "exp2",
                 b"exp2",
                 fastmaths::exp2,
-                mpfr_exp2_f64,
+                mpfr_exp2,
                 1e-20,
                 1023.0,
                 true,
@@ -7432,7 +7289,7 @@ mod tests {
                 "exp10",
                 b"exp10",
                 fastmaths::exp10,
-                mpfr_exp10_f64,
+                mpfr_exp10,
                 1e-20,
                 308.0,
                 true,
@@ -7441,61 +7298,29 @@ mod tests {
                 "expm1",
                 b"expm1",
                 fastmaths::expm1,
-                mpfr_expm1_f64,
+                mpfr_expm1,
                 1e-20,
                 709.0,
                 true,
             ),
-            (
-                "ln",
-                b"log",
-                fastmaths::ln,
-                mpfr_ln_f64,
-                1e-307,
-                1e308,
-                false,
-            ),
+            ("ln", b"log", fastmaths::ln, mpfr_ln, 1e-307, 1e308, false),
             (
                 "log1p",
                 b"log1p",
                 fastmaths::log1p,
-                mpfr_log1p_f64,
+                mpfr_log1p,
                 1e-20,
                 1e300,
                 false,
             ),
-            (
-                "sin",
-                b"sin",
-                fastmaths::sin,
-                mpfr_sin_f64,
-                1e-20,
-                1e6,
-                true,
-            ),
-            (
-                "cos",
-                b"cos",
-                fastmaths::cos,
-                mpfr_cos_f64,
-                1e-20,
-                1e6,
-                true,
-            ),
-            (
-                "tan",
-                b"tan",
-                fastmaths::tan,
-                mpfr_tan_f64,
-                1e-20,
-                1e6,
-                true,
-            ),
+            ("sin", b"sin", fastmaths::sin, mpfr_sin, 1e-20, 1e6, true),
+            ("cos", b"cos", fastmaths::cos, mpfr_cos, 1e-20, 1e6, true),
+            ("tan", b"tan", fastmaths::tan, mpfr_tan, 1e-20, 1e6, true),
             (
                 "asin",
                 b"asin",
                 fastmaths::asin,
-                mpfr_asin_f64,
+                mpfr_asin,
                 1e-20,
                 1.0,
                 true,
@@ -7504,7 +7329,7 @@ mod tests {
                 "acos",
                 b"acos",
                 fastmaths::acos,
-                mpfr_acos_f64,
+                mpfr_acos,
                 1e-20,
                 1.0,
                 true,
@@ -7513,7 +7338,7 @@ mod tests {
                 "atan",
                 b"atan",
                 fastmaths::atan,
-                mpfr_atan_f64,
+                mpfr_atan,
                 1e-20,
                 1e20,
                 true,
@@ -7522,7 +7347,7 @@ mod tests {
                 "sinh",
                 b"sinh",
                 fastmaths::sinh,
-                mpfr_sinh_f64,
+                mpfr_sinh,
                 1e-20,
                 709.0,
                 true,
@@ -7531,7 +7356,7 @@ mod tests {
                 "cosh",
                 b"cosh",
                 fastmaths::cosh,
-                mpfr_cosh_f64,
+                mpfr_cosh,
                 1e-20,
                 709.0,
                 true,
@@ -7540,7 +7365,7 @@ mod tests {
                 "tanh",
                 b"tanh",
                 fastmaths::tanh,
-                mpfr_tanh_f64,
+                mpfr_tanh,
                 1e-20,
                 20.0,
                 true,
@@ -7549,7 +7374,7 @@ mod tests {
                 "asinh",
                 b"asinh",
                 fastmaths::asinh,
-                mpfr_asinh_f64,
+                mpfr_asinh,
                 1e-20,
                 1e300,
                 true,
@@ -7558,7 +7383,7 @@ mod tests {
                 "acosh",
                 b"acosh",
                 fastmaths::acosh,
-                mpfr_acosh_f64,
+                mpfr_acosh,
                 1.0,
                 1e300,
                 false,
@@ -7567,25 +7392,17 @@ mod tests {
                 "atanh",
                 b"atanh",
                 fastmaths::atanh,
-                mpfr_atanh_f64,
+                mpfr_atanh,
                 1e-20,
                 1.0,
                 true,
             ),
-            (
-                "erf",
-                b"erf",
-                fastmaths::erf,
-                mpfr_erf_f64,
-                1e-20,
-                6.0,
-                true,
-            ),
+            ("erf", b"erf", fastmaths::erf, mpfr_erf, 1e-20, 6.0, true),
             (
                 "erfc",
                 b"erfc",
                 fastmaths::erfc,
-                mpfr_erfc_f64,
+                mpfr_erfc,
                 1e-20,
                 27.0,
                 true,
@@ -7594,7 +7411,7 @@ mod tests {
                 "cbrt",
                 b"cbrt",
                 fastmaths::cbrt,
-                mpfr_cbrt_f64,
+                mpfr_cbrt,
                 1e-300,
                 1e300,
                 true,
@@ -7603,7 +7420,7 @@ mod tests {
                 "sqrt",
                 b"sqrt",
                 fastmaths::sqrt,
-                mpfr_sqrt_f64,
+                mpfr_sqrt,
                 1e-300,
                 1e300,
                 false,
@@ -7612,7 +7429,7 @@ mod tests {
                 "lgamma",
                 b"lgamma",
                 fastmaths::lgamma,
-                mpfr_lgamma_f64,
+                mpfr_lgamma,
                 1e-20,
                 1e300,
                 true,
@@ -7621,7 +7438,7 @@ mod tests {
                 "tgamma",
                 b"tgamma",
                 fastmaths::tgamma,
-                mpfr_tgamma_f64,
+                mpfr_tgamma,
                 1e-20,
                 171.0,
                 true,
@@ -7636,7 +7453,9 @@ mod tests {
                     x = -x;
                 }
                 let m = mp(x);
-                if !m.is_finite() || (x <= 0.0 && x == x.floor() && name.ends_with("gamma")) {
+                if !m.rounded(Round::Nearest).is_finite()
+                    || (x <= 0.0 && x == x.floor() && name.ends_with("gamma"))
+                {
                     continue;
                 }
                 let g = unsafe { g(x) };
@@ -8336,14 +8155,14 @@ mod tests {
         }
         let mut bad = Vec::new();
         for (x, only) in xs {
-            let want = mpfr_sinh_f64(x);
+            let want = mpfr_sinh(x);
             for mode in [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
                 if only.is_some_and(|m| m != mode) {
                     continue;
                 }
                 let got = with_rounding_mode(mode, || fastmaths::sinh(black_box(x)));
-                let err = mpfr_error(got, want);
-                if err > 1.0 {
+                let err = want.error(got);
+                if !want.within(got, 1.0) {
                     bad.push(format!("sinh({x:e}) in mode {mode:#x}: error {err:.4} ULP"));
                 }
             }
@@ -8563,14 +8382,14 @@ mod tests {
         }
         for xb in xs {
             let x = f64::from_bits(xb);
-            let want = mpfr_tgamma_f64(x);
+            let want = mpfr_tgamma(x);
             #[cfg(target_arch = "x86_64")]
             let (got, flags) = crate::math::test_fenv::with_ieee_flags(|| {
                 fastmaths::tgamma(core::hint::black_box(x))
             });
             #[cfg(not(target_arch = "x86_64"))]
             let (got, flags) = (fastmaths::tgamma(x), 0);
-            let err = mpfr_error(got, want);
+            let err = want.error(got);
             assert!(err <= 0.51, "tgamma({xb:#x}) = {got:e}: error {err:.4} ULP");
             assert_eq!(flags & 1, 0, "tgamma({xb:#x}) raised INVALID");
         }
@@ -8628,10 +8447,9 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn remquo_matches_glibc() {
-        let Some(path) = glibc_libm_path_dist() else {
+        let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_DIST") else {
             return;
         };
-        let lib = unsafe { Library::new(&path).expect("load glibc libm") };
         let remquo: unsafe extern "C" fn(f64, f64, *mut i32) -> f64 =
             unsafe { *lib.get(b"remquo").unwrap() };
         let mut cases = remquo_inputs();
@@ -9595,14 +9413,20 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn ptest_erf_inputs() -> BoxedStrategy<f64> {
-        range_with_edges(-6.0, 6.0)
+        prop_oneof![
+            5 => range_with_edges(-6.0, 6.0),
+            2 => range_with_edges(6.0, 28.0),
+            1 => subnormal_f64(),
+        ]
+        .boxed()
     }
 
     #[cfg(feature = "mpfr")]
     fn gamma_inputs() -> BoxedStrategy<f64> {
         let pos = f64::MIN_POSITIVE..20.0_f64;
+        let tails = -184.0..172.0_f64;
         let neg_non_int =
-            (-20i32..=-1i32, 1u32..=NEAR_ONE_MAX_POW, any::<bool>()).prop_map(|(n, k, sign)| {
+            (-184i32..=-1i32, 1u32..=NEAR_ONE_MAX_POW, any::<bool>()).prop_map(|(n, k, sign)| {
                 let delta = 2.0f64.powi(-(k as i32));
                 let base = n as f64;
                 let mut x = if sign { base + delta } else { base - delta };
@@ -9623,6 +9447,7 @@ mod tests {
             });
         prop_oneof![
             4 => pos,
+            2 => tails,
             3 => neg_non_int,
             2 => near_int,
             1 => near_one_both(),
@@ -9917,11 +9742,7 @@ mod tests {
         fn ptest_log1p(x in ptest_log1p_inputs()) {
             let actual = fastmaths::log1p(x);
             let expected = log1p_reference(x);
-            if expected.is_nan() {
-                assert!(actual.is_nan(), "log1p({x}) expected NaN");
-            } else {
-                assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("log1p({x})"));
-            }
+            assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("log1p({x})"));
         }
 
         #[test]
@@ -10141,11 +9962,7 @@ mod tests {
         fn ptest_pow_thresholds(((x, y), bucket) in ptest_pow_threshold_inputs()) {
             let actual = fastmaths::pow(x, y);
             let expected = pow_reference(x, y);
-            if expected.is_nan() {
-                assert!(actual.is_nan(), "{}", format_case2("pow", x, y, bucket));
-            } else {
-                assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format_case2("pow", x, y, bucket));
-            }
+            assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format_case2("pow", x, y, bucket));
         }
 
         #[test]

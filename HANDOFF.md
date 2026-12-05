@@ -364,6 +364,21 @@ The full four-round benchmark against `75dcfa8` at the same revision measured 31
 
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
 
+The comparison with `4ab4b0f` below used the same updated benchmark harness
+for both versions on a Ryzen 9 5950X with glibc 2.39. Each cell gives median
+ns/call across three runs pinned to CPU 2, before → after.
+
+| Workload | Generic | Native | Software FMA |
+|---|---:|---:|---:|
+| Positive `lgamma` throughput | 14.49 → 13.30 | 12.58 → 11.35 | 20.08 → 16.52 |
+| Positive `lgamma` latency | 22.41 → 17.72 | 21.23 → 17.56 | 28.41 → 23.69 |
+| Subnormal `hypot` throughput | 32.39 → 21.46 | 22.40 → 21.44 | 34.54 → 22.39 |
+| Subnormal `hypot` latency | 30.25 → 21.53 | 29.51 → 23.75 | 34.95 → 23.88 |
+
+On the extended native `atan2` workload, one input in 64 is the reproduced
+rounding-boundary case. Median throughput was 0.77 times glibc's ns/call in
+round-to-nearest and 1.22–1.23 times glibc's in the three directed modes.
+
 ## Validation
 
 - A later full set of 50 generic and 50 `soft-fma` MPFR iterations passed with 100,000 proptest cases per test at `802b5d8`. The inverse trigonometric and hyperbolic changes each passed focused 50-run loops in both configurations.
@@ -417,11 +432,24 @@ The directed `sinh` and `cosh` results matched 256-bit MPFR bit for bit on 400,0
 
 Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise replace the executable while the loop still points to it.
 
+The output-boundary regressions run with `cargo test --release --features mpfr boundaries`.
+They include an upward-rounded `atan2(253669785601, 32469071955840)` that previously
+missed by more than 2 ULP, a finite `pow(3, 646.0720676571724)` that previously
+overflowed, and a tiny `erf` hard case whose error rounded to exactly 1.0 when
+measured in binary64. The MPFR helper compares against the strict cutoff before
+discarding the extra precision. `cargo test --release --test range_flags` exercises
+exception flags through public functions, including optimized calls with constant
+signs or unused return values. Run it with `--features soft-fma` as well.
+Both generic and software-FMA release builds passed 50 MPFR runs at 100,000
+cases per property. An independent MPFR comparison found zero result-bit
+differences in 320,000 calls each for tiny `erf`, subnormal `hypot`, and
+positive `lgamma` in each of the generic, native, and software-FMA builds.
+
 ## Remaining work
 
 - Software-FMA `asin` and `acos` still trail glibc. The difference is largest in throughput. Generic throughput and latency for both functions also trail glibc on [-1, 1].
 - Software-FMA `erfc` still trails glibc in throughput on [8, 10].
-- Generic and software-FMA `hypot` still trail glibc in ordinary throughput. Subnormal inputs also cost more in all three builds. Earlier prototypes used unconditional MXCSR reads, residue checks before the floating-point kernel, or a fully integer Newton kernel. Their timings are in `git show dc4bcb6:HANDOFF.md`.
+- Ordinary `hypot` throughput was close to glibc in the generic build and slower with software FMA. The subnormal path now beats glibc on latency in all three builds. Throughput on this workload varies between runs and still trails glibc in the median. Earlier prototypes are documented in `git show dc4bcb6:HANDOFF.md`.
 - The full benchmark shows software-FMA gaps for `cosh`, `lgamma`, `log2`, `atan`, `atan2`, and `tan`. The generic `lgamma` and the latency of `remainder` also trail glibc.
 - Native AArch64 MPFR and performance runs still need physical hardware. The emulated tests exercise both FMA configurations and all four rounding modes.
 

@@ -216,13 +216,19 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn hypot_tininess_boundary(ax: f64, ay: f64) -> f64 {
-    use super::arch::{Rounding, rounding_mode};
-
     const TO_GRID_UNITS: f64 = f64::from_bits(1497u64 << 52); // 2^474
+    hypot_grid((ax * TO_GRID_UNITS) as u64, (ay * TO_GRID_UNITS) as u64)
+}
+
+// Squared coordinates fit in u128, and the rounded length in units of
+// 2^-1074 is also its binary64 encoding throughout the first normal binade.
+#[inline]
+fn hypot_grid(x: u64, y: u64) -> f64 {
+    use super::arch::{Rounding, rounding_mode};
     const MIN_NORMAL: u128 = 1 << 52;
     const MIN_NORMAL_SQUARED: u128 = MIN_NORMAL * MIN_NORMAL;
-    let x = u128::from((ax * TO_GRID_UNITS) as u64);
-    let y = u128::from((ay * TO_GRID_UNITS) as u64);
+    let x = u128::from(x);
+    let y = u128::from(y);
     let sum = x * x + y * y;
     let root = sum.isqrt();
     let rem = sum - root * root;
@@ -324,6 +330,11 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
     if ay == 0.0 {
         return ax;
     }
+    // Both coordinates are already integers on the subnormal grid. Below
+    // half the least normal, every inexact norm must raise UNDERFLOW.
+    if hi < (1 << 51) {
+        return hypot_small_subnormal::<HW>(hi, ix.min(iy));
+    }
     // For ay <= 2^-27 ax, hypot(ax, ay) = ax (1 + d) with 0 <= d < 2^-55,
     // which rounds in every mode as ax plus any positive amount below
     // ulp(ax)/2 does (to ax, or to its successor rounding up; ay == 0 gives
@@ -362,6 +373,46 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
         return kernel::<HW, true>(ax, ay);
     }
     ax + f64::min(ay, ax * EPS60)
+}
+
+/// Both legs are nonzero integers below 2^51 in units of 2^-1074.
+#[cold]
+#[inline(never)]
+fn hypot_small_subnormal<const HW: bool>(x: u64, y: u64) -> f64 {
+    use super::arch::{Rounding, rounding_mode};
+    // An integer hypotenuse requires one odd leg and one divisible by
+    // four after cancelling powers of two. Preserve clear INEXACT and
+    // enabled traps on these candidates by avoiding the floating estimate.
+    if x.trailing_zeros().abs_diff(y.trailing_zeros()) >= 2 && !inexact_is_masked_and_set() {
+        return hypot_grid(x, y);
+    }
+    let (a, b) = (x as i64 as f64, y as i64 as f64);
+    let mut root = sqrt(mla::<HW>(a, a, b * b)) as i64;
+    // The two squares, sum and square root introduce less than two grid
+    // units of error. The residual therefore fits in i64 even when the
+    // individual squares need 102 bits.
+    let mut rem = x
+        .wrapping_mul(x)
+        .wrapping_add(y.wrapping_mul(y))
+        .wrapping_sub((root as u64).wrapping_mul(root as u64)) as i64;
+    while rem < 0 {
+        root -= 1;
+        rem += 2 * root + 1;
+    }
+    while rem > 2 * root {
+        rem -= 2 * root + 1;
+        root += 1;
+    }
+    if rem == 0 {
+        return f64::from_bits(root as u64);
+    }
+    super::utils::raise_underflow();
+    let up = match rounding_mode() {
+        Rounding::Nearest => rem > root,
+        Rounding::Up => true,
+        Rounding::Down | Rounding::TowardZero => false,
+    };
+    f64::from_bits(root as u64 + u64::from(up))
 }
 
 #[cold]

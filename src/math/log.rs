@@ -1791,7 +1791,7 @@ fn ln_parts<const HW: bool>(x: f64) -> (u64, (f64, f64)) {
 /// k ln2 + log(c) + log1p(r). `ACC` (|k| <= 1) corrects the reduced
 /// argument's rounding.
 #[inline(always)]
-fn ln_table<const HW: bool, const ACC: bool>(ix: u64) -> (f64, f64) {
+pub(super) fn ln_table<const HW: bool, const ACC: bool>(ix: u64) -> (f64, f64) {
     let tmp = ix.wrapping_sub(OFF);
     let i = ((tmp >> (52 - LOG_TABLE_BITS)) & (N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;

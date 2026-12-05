@@ -29,14 +29,15 @@ bits)`, `sincos(x) -> (sin, cos)`.
 
 ## Accuracy
 
-Measured against MPFR (true error in ULP):
+The accuracy tests measure error against MPFR in units of the spacing at the
+mathematical result, including subnormal spacing. The target is strictly below
+1 ULP for finite results in all four rounding modes. Tests for `sin`, `cos`,
+`tan`, and both outputs of `sincos` use a 0.6 ULP bound in directed modes.
+Their last bit can depend on the mode.
 
-- **Round-to-nearest:** every function within 1 ULP, most within about 0.5.
-  `cbrt`, `sqrt` and `fma` are correctly rounded; the rounding, scaling,
-  remainder, min/max and classification functions are exact.
-- **Directed rounding modes.** The tests use a 1 ULP bound. `sin`, `cos`, and
-  `tan` round to nearest in every mode, as glibc does, within 0.6 ULP.
-  Exact functions stay exact. Overflow and underflow follow the active mode.
+`sqrt`, `cbrt`, and `fma` target correct rounding. Tests for these functions
+and the exact operations compare result bits, including the sign of zero.
+Range tests also check overflow, underflow, and exception flags.
 
 Results may differ from glibc's where they are closer to the exact value.
 
@@ -70,13 +71,18 @@ cargo test                                    # system-libm references
 scripts/run_mpfr_proptest_loop.sh 50          # repeated proptest runs
 ```
 
-The MPFR-based tests (unit, property-based and worst-case inputs from
-CORE-MATH's lists, in all four rounding modes) cover the transcendental
-functions; the exact functions are compared bit for bit with exact
-references. Comparisons with glibc (results and exception flags) are
-opt-in: `FASTMATHS_GLIBC_TEST=1 FASTMATHS_GLIBC_DIST=1
+The test suite includes CORE-MATH hard cases, property tests, and generated
+inputs on either side of output rounding boundaries. For example, the
+`atan2` tests use continued fractions to construct integer argument pairs
+whose angle nearly equals a binary64 value. The MPFR oracle retains the
+direction of its own rounding when checking a strict boundary. The public
+scaling functions are also tested in optimized callers with a known sign.
+
+Run the opt-in glibc result and exception-flag comparisons with
+`FASTMATHS_GLIBC_TEST=1 FASTMATHS_GLIBC_DIST=1
 FASTMATHS_GLIBC_LIBM=/usr/lib/x86_64-linux-gnu/libm.so.6 cargo test --release
 --features mpfr glibc`.
+An enabled comparison fails if the selected library cannot be loaded.
 
 ## Performance
 
@@ -86,6 +92,11 @@ glibc loaded with dlopen):
 ```bash
 RUSTFLAGS="-C target-cpu=native" taskset -c 2 cargo bench --bench vs_glibc
 ```
+
+The harness alternates implementation order and reports median throughput
+and latency, with the interquartile range of paired fastmaths/glibc ratios.
+Set `FASTMATHS_BENCH_RANGES=1` to include huge trig arguments, gamma
+reflection, subnormal norms, and an `atan2` workload in each rounding mode.
 
 Results depend on the machine and toolchain; run them locally. The
 per-function Criterion benches (`cargo bench --bench bench_exp`, ...) take

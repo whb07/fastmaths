@@ -158,6 +158,18 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
         if e == -1022 - 63 {
             // 52 result bits: add a top bit so the conversion rounds at the
             // right position, then remove it again (exactly).
+            // One subnormal unit is 2^11 here. The integer conversion below
+            // raises INEXACT but its subsequent scaling is exact. Raise the
+            // accompanying UNDERFLOW when the full-precision result is tiny.
+            // x86 detects tininess after rounding to an unbounded exponent.
+            if rhi & 0x7ff != 0 {
+                let signed = if sign { -i } else { i };
+                if !cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+                    || (signed as f64).abs() < 9_223_372_036_854_775_808.0
+                {
+                    super::utils::raise_underflow();
+                }
+            }
             let c = if sign {
                 -9_223_372_036_854_775_808.0
             } else {

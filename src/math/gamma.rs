@@ -6005,8 +6005,15 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
         let ax = x.abs();
         if au >= UBRD[19] {
             // |x| >= 8.29541
-            let mut ll = 0.0;
-            let mut lh = as_logd::<HW>(ax, &mut ll);
+            // In this range the log kernel needs only one table index.
+            // Keep the original extended log for reflection and huge x.
+            let table_log = !negative && ax < 1_048_576.0;
+            let (mut lh, mut ll) = if table_log {
+                super::log::ln_table::<HW, true>(ax.to_bits())
+            } else {
+                let mut tail = 0.0;
+                (as_logd::<HW>(ax, &mut tail), tail)
+            };
             lh -= 1.0;
             if au >= 0x2198000 {
                 if au >= 0x3fabaa6 {
@@ -6040,6 +6047,11 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
             // plus dropping the low coefficient. The higher polynomial
             // terms are below 2^-11 of the correction on this interval.
             eps = fh.abs() * 4.5e-20 + correction * 1.0e-15;
+            if table_log {
+                // Allow 2^-62 absolute log error for the reduced product,
+                // polynomial and split table constants, amplified by x-1/2.
+                eps += ax * f64::from_bits(0x3c10_0000_0000_0000);
+            }
         } else {
             // x in [0.5, 8.29541]
             let ou = au - UBRD[0];

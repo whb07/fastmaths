@@ -11,6 +11,8 @@
 //! Optional: a substring filter as the first argument, and
 //! FASTMATHS_MAX_RATIO=<r> to exit non-zero when a fastmaths/glibc ratio
 //! (throughput or latency) exceeds r.
+//! Times are medians of interleaved samples. Ratios are paired and include
+//! their interquartile range.
 //! Set FASTMATHS_BENCH_RANGES=1 to include the narrower and wider input ranges
 //! discussed in HANDOFF.md.
 
@@ -38,34 +40,83 @@ fn inputs(lo: f64, hi: f64, seed: u64) -> Vec<f64> {
         .collect()
 }
 
-/// Best of REPEATS, in ns per call: (throughput, latency).
-fn time(call: &dyn Fn(f64, f64) -> f64, xs: &[f64], ys: &[f64]) -> (f64, f64) {
+/// One throughput and one dependent-call latency sample, in ns/call.
+fn time(call: &impl Fn(f64, f64) -> f64, xs: &[f64], ys: &[f64]) -> (f64, f64) {
     let per_call = |t: Instant| t.elapsed().as_nanos() as f64 / (ROUNDS * N) as f64;
-    let (mut thr, mut lat) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..REPEATS {
-        let t = Instant::now();
-        let mut acc = 0.0;
-        for _ in 0..ROUNDS {
-            for (&x, &y) in xs.iter().zip(ys) {
-                acc += call(black_box(x), black_box(y));
-            }
+    let t = Instant::now();
+    let mut acc = 0.0;
+    for _ in 0..ROUNDS {
+        for (&x, &y) in xs.iter().zip(ys) {
+            acc += call(black_box(x), black_box(y));
         }
-        black_box(acc);
-        thr = thr.min(per_call(t));
-
-        let t = Instant::now();
-        let mut prev = 0.0f64;
-        for _ in 0..ROUNDS {
-            for (&x, &y) in xs.iter().zip(ys) {
-                // prev * 0.0 is 0 but makes each call wait for the last.
-                prev = call(x + prev * 0.0, y);
-            }
-        }
-        black_box(prev);
-        lat = lat.min(per_call(t));
     }
-    (thr, lat)
+    black_box(acc);
+    let throughput = per_call(t);
+    let t = Instant::now();
+    let mut prev = 0.0f64;
+    for _ in 0..ROUNDS {
+        for (&x, &y) in xs.iter().zip(ys) {
+            // All latency workloads produce finite results.
+            prev = call(x + prev * 0.0, y);
+        }
+    }
+    black_box(prev);
+    (throughput, per_call(t))
 }
+
+struct Samples {
+    fast: f64,
+    glibc: f64,
+    ratio: f64,
+    q1: f64,
+    q3: f64,
+}
+
+impl Samples {
+    fn paired(mut fast: [f64; REPEATS], mut glibc: [f64; REPEATS]) -> Self {
+        let mut ratios: [f64; REPEATS] = core::array::from_fn(|i| fast[i] / glibc[i]);
+        ratios.sort_by(f64::total_cmp);
+        fast.sort_by(f64::total_cmp);
+        glibc.sort_by(f64::total_cmp);
+        Self {
+            fast: fast[REPEATS / 2],
+            glibc: glibc[REPEATS / 2],
+            ratio: ratios[REPEATS / 2],
+            q1: ratios[REPEATS / 4],
+            q3: ratios[3 * REPEATS / 4],
+        }
+    }
+}
+
+fn measure(
+    f: &impl Fn(f64, f64) -> f64,
+    g: &impl Fn(f64, f64) -> f64,
+    xs: &[f64],
+    ys: &[f64],
+) -> (Samples, Samples) {
+    let mut fast = [(0.0, 0.0); REPEATS];
+    let mut glibc = fast;
+    for i in 0..REPEATS {
+        if i % 2 == 0 {
+            fast[i] = time(f, xs, ys);
+            glibc[i] = time(g, xs, ys);
+        } else {
+            glibc[i] = time(g, xs, ys);
+            fast[i] = time(f, xs, ys);
+        }
+    }
+    (
+        Samples::paired(fast.map(|s| s.0), glibc.map(|s| s.0)),
+        Samples::paired(fast.map(|s| s.1), glibc.map(|s| s.1)),
+    )
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "../tests/support/rounding.rs"]
+mod rounding;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -109,7 +160,7 @@ fn main() {
         ("lgamma", fastmaths::lgamma, "lgamma", 0.1, 50.0),
         ("tgamma", fastmaths::tgamma, "tgamma", 0.1, 50.0),
     ];
-    let unary_ranges: [(&str, F1, &str, f64, f64); 6] = [
+    let unary_ranges: [(&str, F1, &str, f64, f64); 11] = [
         (
             "expm1_tiny",
             fastmaths::expm1,
@@ -122,6 +173,11 @@ fn main() {
         ("erfc_near", fastmaths::erfc, "erfc", 0.0, 2.0),
         ("erfc_direct", fastmaths::erfc, "erfc", 2.0, 8.0),
         ("erfc_tail", fastmaths::erfc, "erfc", 8.0, 10.0),
+        ("sin_huge", fastmaths::sin, "sin", 1e200, 1e300),
+        ("cos_huge", fastmaths::cos, "cos", 1e200, 1e300),
+        ("tan_huge", fastmaths::tan, "tan", 1e200, 1e300),
+        ("lgamma_reflect", fastmaths::lgamma, "lgamma", -7.99, -7.01),
+        ("tgamma_reflect", fastmaths::tgamma, "tgamma", -7.99, -7.01),
     ];
     let binary: [(&str, F2, &str, f64, f64, f64, f64); 5] = [
         ("atan2", fastmaths::atan2, "atan2", -10.0, 10.0, -10.0, 10.0),
@@ -160,17 +216,25 @@ fn main() {
     ];
 
     println!(
-        "{:10} {:>9} {:>9} {:>7}   {:>9} {:>9} {:>7}",
+        "{:10} {:>9} {:>9} {:>7}   {:>9} {:>9} {:>7}   ratio Q1..Q3 (thr, lat)",
         "ns/call", "thr fast", "glibc", "ratio", "lat fast", "glibc", "ratio"
     );
     let mut over = Vec::new();
-    let mut report = |name: &str, fast: (f64, f64), glibc: (f64, f64)| {
-        let (rt, rl) = (fast.0 / glibc.0, fast.1 / glibc.1);
+    let mut report = |name: &str, (thr, lat): (Samples, Samples)| {
         println!(
-            "{name:10} {:9.2} {:9.2} {rt:7.2}   {:9.2} {:9.2} {rl:7.2}",
-            fast.0, glibc.0, fast.1, glibc.1
+            "{name:10} {:9.2} {:9.2} {:7.2}   {:9.2} {:9.2} {:7.2}   {:.2}..{:.2}, {:.2}..{:.2}",
+            thr.fast,
+            thr.glibc,
+            thr.ratio,
+            lat.fast,
+            lat.glibc,
+            lat.ratio,
+            thr.q1,
+            thr.q3,
+            lat.q1,
+            lat.q3
         );
-        if max_ratio.is_some_and(|m| rt > m || rl > m) {
+        if max_ratio.is_some_and(|m| thr.ratio > m || lat.ratio > m) {
             over.push(name.to_string());
         }
     };
@@ -186,9 +250,10 @@ fn main() {
         }
         let xs = inputs(lo, hi, 1 + i as u64);
         let (f, g) = (black_box(f), black_box(c1(sym)));
-        let fast = time(&|x, _| f(x), &xs, &zeros);
-        let glibc = time(&|x, _| unsafe { g(x) }, &xs, &zeros);
-        report(name, fast, glibc);
+        report(
+            name,
+            measure(&|x, _| f(x), &|x, _| unsafe { g(x) }, &xs, &zeros),
+        );
     }
     let binary_ranges = extended_ranges
         .then_some(binary_ranges)
@@ -205,9 +270,55 @@ fn main() {
             inputs(ylo, yhi, 200 + i as u64),
         );
         let (f, g) = (black_box(f), black_box(c2(sym)));
-        let fast = time(&|x, y| f(x, y), &xs, &ys);
-        let glibc = time(&|x, y| unsafe { g(x, y) }, &xs, &ys);
-        report(name, fast, glibc);
+        report(name, measure(&f, &|x, y| unsafe { g(x, y) }, &xs, &ys));
+    }
+    if wanted("sincos") {
+        type CSinCos = unsafe extern "C" fn(f64, *mut f64, *mut f64);
+        let g = black_box(unsafe { *lib.get::<CSinCos>(b"sincos").unwrap() });
+        let f = black_box(fastmaths::sincos as fn(f64) -> (f64, f64));
+        let xs = inputs(-10.0, 10.0, 9);
+        report(
+            "sincos",
+            measure(
+                &|x, _| {
+                    let (s, c) = f(x);
+                    s + c
+                },
+                &|x, _| {
+                    let (mut s, mut c) = (0.0, 0.0);
+                    unsafe { g(x, &mut s, &mut c) };
+                    s + c
+                },
+                &xs,
+                &zeros,
+            ),
+        );
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if extended_ranges {
+        use rounding::*;
+        let mut ys = inputs(-10.0, 10.0, 100);
+        let mut xs = inputs(-10.0, 10.0, 200);
+        // One known rounding-boundary input per 64 ordinary pairs.
+        for i in (0..N).step_by(64) {
+            ys[i] = 253669785601.0;
+            xs[i] = 32469071955840.0;
+        }
+        let f = black_box(fastmaths::atan2 as F2);
+        let g = black_box(c2("atan2"));
+        for (name, mode) in [
+            ("atan2_mix_nearest", FE_TONEAREST),
+            ("atan2_mix_down", FE_DOWNWARD),
+            ("atan2_mix_up", FE_UPWARD),
+            ("atan2_mix_zero", FE_TOWARDZERO),
+        ] {
+            if wanted(name) {
+                report(
+                    name,
+                    with_rounding_mode(mode, || measure(&f, &|y, x| unsafe { g(y, x) }, &ys, &xs)),
+                );
+            }
+        }
     }
     if !over.is_empty() {
         eprintln!("ratio above FASTMATHS_MAX_RATIO for: {}", over.join(", "));

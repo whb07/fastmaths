@@ -1,44 +1,17 @@
 #![cfg(feature = "mpfr")]
 
-use rug::Float;
+#[path = "support/mpfr.rs"]
+mod mpfr;
+use mpfr::Reference;
+use rug::{Float, float::Round};
 use std::env;
 
-const MPFR_PREC: u32 = 256;
-
-fn mpfr_exp_f64(x: f64) -> f64 {
-    let mut v = Float::with_val(MPFR_PREC, x);
-    v.exp_mut();
-    v.to_f64()
-}
-
-fn ulp_size(x: f64) -> f64 {
-    if x == 0.0 {
-        return f64::from_bits(1);
-    }
-    if x.is_nan() || x.is_infinite() {
-        return f64::NAN;
-    }
-    let next = if x.is_sign_negative() {
-        x.next_down()
-    } else {
-        x.next_up()
-    };
-    (next - x).abs()
-}
-
-fn ulp_error(actual: f64, expected: f64) -> f64 {
-    let diff = (actual - expected).abs();
-    if diff == 0.0 {
-        return 0.0;
-    }
-    let ulp = ulp_size(expected);
-    if !ulp.is_finite() || ulp == 0.0 {
-        return f64::INFINITY;
-    }
-    diff / ulp
+fn exp_reference(x: f64) -> Reference {
+    Reference::unary(x, Float::exp_round)
 }
 
 struct LibmFns {
+    _lib: libloading::Library,
     exp: unsafe extern "C" fn(f64) -> f64,
 }
 
@@ -55,12 +28,10 @@ fn glibc_exp_opt() -> Option<LibmFns> {
             }
         })?;
 
-    let lib = unsafe { libloading::Library::new(&path).ok()? };
-    let lib = Box::leak(Box::new(lib));
-    unsafe {
-        let exp: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> = lib.get(b"exp").ok()?;
-        Some(LibmFns { exp: *exp })
-    }
+    let lib = unsafe { libloading::Library::new(&path) }
+        .unwrap_or_else(|err| panic!("load glibc {path:?}: {err}"));
+    let exp = unsafe { *lib.get(b"exp").expect("load glibc exp") };
+    Some(LibmFns { _lib: lib, exp })
 }
 
 fn sweep_offsets(radius: i64, stride: i64) -> Vec<i64> {
@@ -86,12 +57,13 @@ struct ReportRow {
 }
 
 fn push_report(rows: &mut Vec<ReportRow>, label: &'static str, x: f64, glibc: Option<&LibmFns>) {
-    let mpfr = mpfr_exp_f64(x);
+    let reference = exp_reference(x);
+    let mpfr = reference.rounded(Round::Nearest);
     let fast = fastmaths::exp(x);
-    let fast_ulps = ulp_error(fast, mpfr);
+    let fast_ulps = reference.error(fast);
     let glibc_row = glibc
         .map(|g| unsafe { (g.exp)(x) })
-        .map(|v| (v, ulp_error(v, mpfr)));
+        .map(|v| (v, reference.error(v)));
     rows.push(ReportRow {
         label,
         x,
@@ -122,8 +94,7 @@ fn print_report(rows: &[ReportRow]) {
 /// Sweeps the inputs around x0 (FASTMATHS_MPFR_X, radius
 /// FASTMATHS_MPFR_RADIUS, stride FASTMATHS_MPFR_STRIDE; by default a few
 /// centers: near 0, the table and path boundaries, the overflow and
-/// underflow thresholds) and asserts fastmaths' exp is within one step of
-/// MPFR's correctly rounded result everywhere. With FASTMATHS_MPFR_X set it
+/// underflow thresholds) and requires < 1 ULP against MPFR. With FASTMATHS_MPFR_X set it
 /// also prints a report (FASTMATHS_MPFR_REPORT=0 disables it).
 #[test]
 fn mpfr_exp_sweep() {
@@ -132,12 +103,20 @@ fn mpfr_exp_sweep() {
         .map(|v| v.parse::<f64>().expect("FASTMATHS_MPFR_X must be f64"));
     let radius = env::var("FASTMATHS_MPFR_RADIUS")
         .ok()
-        .and_then(|v| v.parse::<i64>().ok())
+        .map(|v| {
+            v.parse::<i64>()
+                .expect("FASTMATHS_MPFR_RADIUS must be an integer")
+        })
         .unwrap_or(if custom.is_some() { 10_000 } else { 2_000 });
     let stride = env::var("FASTMATHS_MPFR_STRIDE")
         .ok()
-        .and_then(|v| v.parse::<i64>().ok())
+        .map(|v| {
+            v.parse::<i64>()
+                .expect("FASTMATHS_MPFR_STRIDE must be an integer")
+        })
         .unwrap_or(1);
+    assert!(radius >= 0, "FASTMATHS_MPFR_RADIUS must be nonnegative");
+    assert!(stride > 0, "FASTMATHS_MPFR_STRIDE must be positive");
     let centers = match custom {
         Some(x0) => vec![x0],
         None => vec![
@@ -150,20 +129,16 @@ fn mpfr_exp_sweep() {
             -708.39,
             709.78,
             -745.13,
+            710.0,
         ],
     };
     for x0 in centers {
-        let max_ulps = sweep(x0, radius, stride, custom.is_some());
-        assert!(
-            max_ulps <= 1.0,
-            "exp around {x0}: {max_ulps} ULP from MPFR's correctly rounded result"
-        );
+        sweep(x0, radius, stride, custom.is_some());
     }
 }
 
-/// Largest error (in representable steps' size of the correctly rounded
-/// result) of fastmaths' exp over the sweep around x0.
-fn sweep(x0: f64, radius: i64, stride: i64, report: bool) -> f64 {
+/// Assert each result before reducing the errors to a diagnostic maximum.
+fn sweep(x0: f64, radius: i64, stride: i64, report: bool) {
     // glibc's errors are only for the report.
     let glibc = if report { glibc_exp_opt() } else { None };
     let base_bits = x0.to_bits();
@@ -176,27 +151,35 @@ fn sweep(x0: f64, radius: i64, stride: i64, report: bool) -> f64 {
 
     push_report(&mut report_rows, "x0", x0, glibc.as_ref());
 
-    for offset in sweep_offsets(radius, stride.max(1)) {
+    for offset in sweep_offsets(radius, stride) {
         let bits = if offset < 0 {
             base_bits.wrapping_sub((-offset) as u64)
         } else {
             base_bits.wrapping_add(offset as u64)
         };
         let x = f64::from_bits(bits);
-        let expected = mpfr_exp_f64(x);
+        let reference = exp_reference(x);
+        let expected = reference.rounded(Round::Nearest);
         let actual = fastmaths::exp(x);
-        let ulps = ulp_error(actual, expected);
+        let ulps = reference.error(actual);
+        assert!(
+            reference.within(actual, 1.0),
+            "exp({x:e}, bits {bits:#018x}): got {actual:e}, expected {expected:e}, error {ulps:.17} ULP"
+        );
         if ulps > max_ulps {
             max_ulps = ulps;
             max_x = x;
         }
-        if first_mismatch.is_none() && ulps != 0.0 {
+        if first_mismatch.is_none()
+            && actual.to_bits() != expected.to_bits()
+            && !(actual.is_nan() && expected.is_nan())
+        {
             first_mismatch = Some((x, actual, expected));
         }
 
         if let Some(ref glibc) = glibc {
             let g = unsafe { (glibc.exp)(x) };
-            let gulps = ulp_error(g, expected);
+            let gulps = reference.error(g);
             if gulps > max_glibc_ulps {
                 max_glibc_ulps = gulps;
                 max_glibc_x = x;
@@ -205,14 +188,14 @@ fn sweep(x0: f64, radius: i64, stride: i64, report: bool) -> f64 {
     }
 
     if !report {
-        return max_ulps;
+        return;
     }
     println!("MPFR sweep around x0={x0} (radius={radius} stride={stride})");
     println!("fastmaths max ulp error vs MPFR: ulps={max_ulps} at x={max_x}");
     if let Some((x, actual, expected)) = first_mismatch {
         println!(
             "first fastmaths mismatch: x={x} actual={actual:.17e} expected={expected:.17e} ulps={}",
-            ulp_error(actual, expected)
+            exp_reference(x).error(actual)
         );
     } else {
         println!("no mismatches against MPFR in sweep range");
@@ -237,5 +220,4 @@ fn sweep(x0: f64, radius: i64, stride: i64, report: bool) -> f64 {
     if report_enabled {
         print_report(&report_rows);
     }
-    max_ulps
 }

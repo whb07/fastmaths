@@ -12,7 +12,7 @@
 //! - |x| > 128: atan(|x|) = pi/2 - atan(1/|x|) with c = 0.
 
 use super::invtrig_data::{ACOT_I64, ATAN_GRID, ATAN_I64};
-use super::utils::{round_constant_away, round_tiny, signed_sum};
+use super::utils::{round_constant_away, round_tiny};
 use super::{PIO2_HI, fasttwosum, mla, mul_err, residual, two_sum};
 
 const C3: f64 = 1.0 / 3.0;
@@ -139,5 +139,5 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
         // atan(|x|) = pi/2 - atan(1/|x|), with 1/|x| < 1/128 used directly.
         atan_frac_dd::<HW>(1.0, 0.0, ax, 0.0, 0.0, true)
     };
-    signed_sum(h, l, ux & (1 << 63))
+    super::arc_precision::finish_atan(x, 1.0, h, l)
 }

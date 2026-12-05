@@ -196,19 +196,7 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
         return os - f64::from_bits(0x3c90000000000000) * os;
     }
     if z < f64::from_bits(0x3c20000000000000) {
-        if x == 0.0 {
-            return x;
-        }
-        let y = erf_data::C0[0] * x;
-        let sx = x * f64::from_bits(0x4690000000000000);
-        let mut h = 0.0;
-        let mut l = 0.0;
-        a_mul::<HW>(&mut h, &mut l, erf_data::C0[0], sx);
-        l = mla::<HW>(erf_data::C0[1], sx, l);
-        l += h - y * f64::from_bits(0x4690000000000000);
-        // The final rounding stays fused: l 2^-106 is subnormal (inexact)
-        // for the smallest x. Only |x| < 2^-61 comes here.
-        return fma_t::<HW>(l, f64::from_bits(0x3950000000000000), y);
+        return erf_tiny::<HW>(x, ux);
     }
 
     let mut h = 0.0;
@@ -228,6 +216,37 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
     }
     cr_erf_accurate::<HW>(&mut h, &mut l, z);
     if x >= 0.0 { h + l } else { (-h) + (-l) }
+}
+
+/// For |x| < 2^-61, locate erf(x) on the quarter-ULP grid before
+/// rounding once. The fused operation also implements the hardware's
+/// tininess rule at the normal/subnormal boundary.
+#[cold]
+fn erf_tiny<const HW: bool>(x: f64, magnitude: u64) -> f64 {
+    if magnitude == 0 {
+        return x;
+    }
+    let field = (magnitude >> 52) as i32;
+    let mantissa = (magnitude & ((1 << 52) - 1)) | (u64::from(field != 0) << 52);
+    // Consecutive Farey bounds of order 2^53-1 around 8/sqrt(pi):
+    //   15411707698831188 / 3414567582477941
+    //   34592579899853465 / 7664218932031503
+    // Their cross determinant is one and their denominators sum to >2^53.
+    // 4 erf(x)/x remains between them: the lower margin exceeds 1e-32
+    // and the cubic correction is < 2 |x|^2. Therefore multiplying the
+    // lower bound by any binary64 mantissa gives the same integer floor.
+    let quarters = (u128::from(mantissa) * 15_411_707_698_831_188 / 3_414_567_582_477_941) as u64;
+    let mut whole = quarters / 4;
+    if whole >= 1 << 53 {
+        whole &= !1; // The next binade can represent only even units.
+    }
+    let fraction = ((quarters - 4 * whole) * 2 + 1) as f64 * 0.125;
+    let unit = super::scalbn_internal(1.0, field.max(1) - 1075);
+    fma_t::<HW>(
+        fraction.copysign(x),
+        unit,
+        (whole as f64 * unit).copysign(x),
+    )
 }
 
 #[inline(always)]

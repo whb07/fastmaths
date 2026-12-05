@@ -6,7 +6,7 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::atan::atan_frac_dd;
-use super::utils::{raise_underflow, round_constant_away, round_tiny, signed_sum};
+use super::utils::{raise_underflow, round_constant_away, round_tiny};
 use super::{PIO2_HI, fasttwosum};
 
 const PI: f64 = core::f64::consts::PI;
@@ -130,13 +130,12 @@ fn atan2_common<const HW: bool>(y: f64, x: f64, ex: i32) -> f64 {
     };
     // pi - theta for x < 0. (A branch-free select of 0 or pi measured
     // slower here, even with random signs.)
-    let sign = y.to_bits() & (1 << 63);
     if x.is_sign_positive() {
-        signed_sum(h, l, sign)
+        super::arc_precision::finish_atan(y, x, h, l)
     } else {
         let mut e = 0.0;
         let sh = fasttwosum(PI, -h, &mut e);
-        signed_sum(sh, e + (PI_LO - l), sign)
+        super::arc_precision::finish_atan(y, x, sh, e + (PI_LO - l))
     }
 }
 

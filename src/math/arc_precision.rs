@@ -155,3 +155,94 @@ fn sqrt<const M: usize>(z: Fixed<M>) -> Fixed<M> {
     }
     root
 }
+
+/// Finish a positive angle hi + lo with the sign of y. In directed modes
+/// a residual on the wrong side of a representable angle can cost a full
+/// ULP, or two across a power of two. Resolve those intervals from the inputs.
+#[inline(always)]
+pub(super) fn finish_atan(y: f64, x: f64, hi: f64, lo: f64) -> f64 {
+    let sign = y.to_bits() & (1 << 63);
+    if rounds_to_nearest() {
+        return super::utils::signed_sum(hi, lo, sign);
+    }
+    atan_directed(y, x, hi, lo)
+}
+
+#[cold]
+#[inline(never)]
+fn atan_directed(y: f64, x: f64, hi: f64, lo: f64) -> f64 {
+    let sign = y.to_bits() & (1 << 63);
+    // Directed table selection leaves |t| <= 1/64. The omitted atan
+    // term is <= |t|^11/11, and coefficient rounding contributes less
+    // than 2^-53 |t|^3. The zero table point uses |t| <= 1/128.
+    // Allow 2^-60 relative including reduction and quadrant arithmetic.
+    let eps = hi * f64::from_bits(0x3c30_0000_0000_0000);
+    let lower = super::utils::signed_sum(hi, lo - eps, sign);
+    let upper = super::utils::signed_sum(hi, lo + eps, sign);
+    if lower == upper {
+        return lower;
+    }
+
+    // Normalize the two magnitudes as integer significands. The callers
+    // already handled subnormals, axes, and extreme exponent differences.
+    type F = Fixed<4>;
+    let a = y.abs().to_bits();
+    let b = x.abs().to_bits();
+    let small = a.min(b);
+    let large = a.max(b);
+    let gap = ((large >> 52) - (small >> 52)) as i32;
+    let significand = |bits: u64| (bits & ((1 << 52) - 1)) | (1 << 52);
+    let p = significand(small);
+    let q = significand(large);
+    // For p/q > 1/2, atan(r) = pi/4 - atan((1-r)/(1+r)).
+    // The aligned sum and difference are exact integers of at most 55 bits.
+    let near_one = gap <= 1 && 2 * p > q << gap;
+    let ratio = if near_one {
+        let q = q << gap;
+        F::shifted(q - p, F::FRAC).div_word(u128::from(q + p))
+    } else {
+        F::shifted(p, F::FRAC - gap).div_word(u128::from(q))
+    };
+    let square = ratio.mul(ratio);
+    let mut power = ratio;
+    let mut angle = ratio;
+    for k in 1u128.. {
+        power = power.mul(square);
+        let term = power.div_word(2 * k + 1);
+        if term.0 == [0; 4] {
+            break;
+        }
+        angle = if k % 2 == 1 {
+            angle.sub(term).0
+        } else {
+            angle.add(term)
+        };
+    }
+    let pi = F::from_192(&PI);
+    if near_one {
+        angle = pi.shr(2).sub(angle).0;
+    }
+    if a > b {
+        angle = pi.shr(1).sub(angle).0;
+    }
+    if x.is_sign_negative() {
+        angle = pi.sub(angle).0;
+    }
+    // |r| <= 1/2 damps errors in consecutive powers by at least four.
+    // Fewer than 100 terms each lose < 4 fixed-point units, including
+    // the division. Allow also for truncating the ratio, pi and the tail.
+    let error = F::shifted(1024, 0);
+    let up = rounding_mode()
+        == if sign == 0 {
+            Rounding::Up
+        } else {
+            Rounding::Down
+        };
+    // If the bounds straddle one rounding boundary, return that boundary.
+    let bound = if up {
+        angle.sub(error).0
+    } else {
+        angle.add(error)
+    };
+    f64::from_bits(sign | bound.rounded_bits(0, up))
+}
