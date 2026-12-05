@@ -3456,7 +3456,6 @@ mod tests {
             "pow" | "tgamma" => 1.02,
             // Rounded to nearest in every mode, as glibc.
             "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
-            "atanh" => 1.01, // glibc 2.75
             _ => 1.0,
         }
     }
@@ -3699,7 +3698,7 @@ mod tests {
                 fastmaths::atanh,
                 mpfr_atanh_f64,
                 (-1.0, 1.0, false, false),
-                1.01,
+                1.0,
             ), // glibc 2.75
             (
                 "erf",
@@ -7414,6 +7413,27 @@ mod tests {
         ] {
             let got = with_rounding_mode(mode, || fastmaths::cosh(core::hint::black_box(x)));
             assert_eq!(got.to_bits(), want, "cosh({x:e}) mode {mode:#x}");
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn atanh_rounds_with_its_sign() {
+        // The directed MPFR neighbors for a negative input in the log path.
+        let x = f64::from_bits(0xbfd8_4496_4f3f_fdd8);
+        let down = 0xbfd9_8aff_f897_10d1;
+        let up = 0xbfd9_8aff_f897_10d0;
+        for (mode, want) in [
+            (FE_TONEAREST, up),
+            (FE_DOWNWARD, down),
+            (FE_UPWARD, up),
+            (FE_TOWARDZERO, up),
+        ] {
+            let got = with_rounding_mode(mode, || fastmaths::atanh(core::hint::black_box(x)));
+            assert_eq!(got.to_bits(), want, "atanh({x:e}) mode {mode:#x}");
         }
     }
 

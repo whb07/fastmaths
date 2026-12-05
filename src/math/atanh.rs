@@ -2,12 +2,14 @@
 //!
 //! |x| < 0.25: CORE-MATH's polynomial with double-double correction.
 //! 0.25 <= |x| < 1: ln((1 + |x|) / (1 - |x|)) / 2, with the quotient and its
-//! logarithm in double-double.
+//! logarithm in double-double. Directed rounding near a representable result
+//! uses the fixed-point difference of ln(1 + x) and ln(1 - x).
 
 use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
-use super::utils::div_by_zero;
-use super::{asdouble, copysign, fasttwosum, fma_t, mla, mul_err, residual, two_sum};
+use super::log_precision::atanh_directed;
+use super::utils::{div_by_zero, rounds_to_nearest};
+use super::{asdouble, copysign, fasttwosum, fma_t, mla, mul_err, residual};
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
 const SMALL_BITS: u64 = 0x3fd0_0000_0000_0000; // 0x1p-2
@@ -187,10 +189,19 @@ fn atanh_impl<const HW: bool>(x: f64) -> f64 {
     // numerator, denominator and quotient as double-doubles and the log taken
     // of the double-double quotient (a log1p difference or a single-double
     // log reaches 1.3 ULP).
-    let (nh, nl) = two_sum(1.0, ax);
-    let (dh, dl) = two_sum(1.0, -ax);
+    // nh - 1 and dh - 1 are exact by Sterbenz, or because dh = 1 - ax is
+    // already exact when ax >= 0.5.
+    let nh = 1.0 + ax;
+    let nl = ax - (nh - 1.0);
+    let dh = 1.0 - ax;
+    let dl = -ax - (dh - 1.0);
     let qh = nh / dh;
     let ql = (residual::<HW>(qh, dh, nh) + nl - qh * dl) / dh;
     let (lh, ll) = ln_of_dd::<HW>(qh, ql);
-    copysign(0.5 * (lh + ll), x)
+    if rounds_to_nearest() {
+        return copysign(0.5 * (lh + ll), x);
+    }
+    // Round the sum with its final sign in the active mode.
+    let scale = copysign(0.5, x);
+    atanh_directed(x, lh * scale, ll * scale)
 }

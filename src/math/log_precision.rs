@@ -1,4 +1,4 @@
-//! Directed rounding for the logarithms of positive binary64 values.
+//! Directed rounding for binary64 logarithms and inverse hyperbolic tangent.
 
 use super::arch::{Rounding, rounding_mode};
 use super::fixed::{Base, Fixed, LN2};
@@ -25,7 +25,7 @@ pub(super) fn finish_log(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
     if rounds_to_nearest() {
         return hi + lo;
     }
-    log_near_boundary::<false>(ix, hi, lo, base)
+    log_near_boundary(LogInput::Encoded(ix, base), hi, lo)
 }
 
 /// Round an inexact finite log1p, with |x| >= 2^-54.
@@ -39,22 +39,33 @@ pub(super) fn finish_log1p(x: f64, hi: f64, lo: f64) -> f64 {
 
 #[inline(always)]
 pub(super) fn log1p_directed(x: f64, hi: f64, lo: f64) -> f64 {
-    log_near_boundary::<true>(x.to_bits(), hi, lo, Base::Natural)
+    log_near_boundary(LogInput::OnePlus(x), hi, lo)
+}
+
+#[inline(always)]
+pub(super) fn atanh_directed(x: f64, hi: f64, lo: f64) -> f64 {
+    log_near_boundary(LogInput::Atanh(x), hi, lo)
+}
+
+#[derive(Clone, Copy)]
+enum LogInput {
+    Encoded(u64, Base),
+    OnePlus(f64),
+    Atanh(f64),
 }
 
 #[cold]
 #[inline(never)]
-fn log_near_boundary<const ONE_PLUS: bool>(ix: u64, hi: f64, lo: f64, base: Base) -> f64 {
+fn log_near_boundary(input: LogInput, hi: f64, lo: f64) -> f64 {
     let error = hi.abs() * f64::from_bits(0x3c60_0000_0000_0000); // 2^-57
     let lower = hi + (lo - error);
     let upper = hi + (lo + error);
     if lower == upper {
         return lower;
     }
-    let negative = if ONE_PLUS {
-        (ix as i64) < 0
-    } else {
-        (ix as i64) < (1.0f64.to_bits() as i64)
+    let negative = match input {
+        LogInput::Encoded(ix, _) => (ix as i64) < (1.0f64.to_bits() as i64),
+        LogInput::OnePlus(x) | LogInput::Atanh(x) => x.is_sign_negative(),
     };
     let up = rounding_mode()
         == if negative {
@@ -62,11 +73,11 @@ fn log_near_boundary<const ONE_PLUS: bool>(ix: u64, hi: f64, lo: f64, base: Base
         } else {
             Rounding::Up
         };
-    let (lo, hi) = log_interval::<3, ONE_PLUS>(ix, up, base);
+    let (lo, hi) = log_interval::<3>(input, up);
     let bits = if lo == hi {
         lo
     } else {
-        let (lo, hi) = log_interval::<4, ONE_PLUS>(ix, up, base);
+        let (lo, hi) = log_interval::<4>(input, up);
         // When the narrower interval still crosses a representable value,
         // return that boundary as the faithful rounding.
         if up { lo } else { hi }
@@ -74,16 +85,20 @@ fn log_near_boundary<const ONE_PLUS: bool>(ix: u64, hi: f64, lo: f64, base: Base
     f64::from_bits(bits | (u64::from(negative) << 63))
 }
 
-fn log_interval<const M: usize, const ONE_PLUS: bool>(ix: u64, up: bool, base: Base) -> (u64, u64) {
-    let log = if ONE_PLUS {
-        log1p_magnitude::<M>(f64::from_bits(ix))
-    } else {
-        log_magnitude::<M>(ix)
-    };
-    let log = match base {
-        Base::Two => log.mul(Fixed::from_log(&INV_LN2)),
-        Base::Natural => log,
-        Base::Ten => log.mul(Fixed::from_log(&INV_LN10)),
+fn log_interval<const M: usize>(input: LogInput, up: bool) -> (u64, u64) {
+    let log = match input {
+        LogInput::Encoded(ix, base) => {
+            let log = log_magnitude::<M>(ix);
+            match base {
+                Base::Two => log.mul(Fixed::from_log(&INV_LN2)),
+                Base::Natural => log,
+                Base::Ten => log.mul(Fixed::from_log(&INV_LN10)),
+            }
+        }
+        LogInput::OnePlus(x) => log1p_magnitude::<M>(x),
+        // atanh(x) = (ln(1 + x) - ln(1 - x))/2. The logarithms
+        // have opposite signs, so add their magnitudes.
+        LogInput::Atanh(x) => log1p_magnitude::<M>(x).add(log1p_magnitude::<M>(-x)).shr(1),
     };
 
     // |r| <= 1/3 limits propagation of Taylor-term truncation to a
