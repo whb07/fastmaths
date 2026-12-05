@@ -20,6 +20,7 @@ The numerical review starts at `75dcfa8`.
 - `7222f91` shares the argument reduction for `exp(x)` and `exp(-x)` in `sinh` and `cosh`. The `cosh` path below 0.5 uses a compensated reciprocal to preserve monotonicity near 1.
 - `e466c58` uses a double-double interval and 128- or 192-bit fixed-point fallback in the directed `sinh` and `cosh` paths. The tests enforce a 1 ULP bound against the true result in those modes.
 - `14be714` uses the same fixed-point arithmetic for directed `ln`, `log2`, and `log10`. The round-to-nearest paths keep their existing approximations. The directed regression bounds are now 1 ULP.
+- `fc253c5` extends the directed-rounding interval to `log1p`. The fallback keeps the residual of `1 + x`, including when the sum rounds to 1. The ordinary path recovers that residual with two subtractions.
 
 ## Benchmark
 
@@ -72,6 +73,13 @@ A four-round comparison of `14be714` against `75dcfa8` measured the following lo
 | `log10` throughput | 4.08 → 4.46 (7.39) | 4.79 → 5.23 (7.46) | 6.95 → 6.72 (7.39) |
 | `log10` latency | 11.66 → 11.09 (16.78) | 11.72 → 11.79 (16.80) | 17.54 → 15.55 (16.81) |
 
+The same comparison at `fc253c5` measured the following `log1p` timings.
+
+| Metric | Native FMA | Generic | `soft-fma` |
+|---|---:|---:|---:|
+| Throughput | 5.45 → 5.84 (6.34) | 6.03 → 6.43 (6.45) | 6.05 → 7.50 (6.46) |
+| Latency | 16.50 → 13.49 (17.30) | 16.65 → 13.25 (17.58) | 15.60 → 16.44 (16.68) |
+
 Run both snapshots with the same `benches/vs_glibc.rs`, explicit `FASTMATHS_GLIBC_LIBM`, and distinct target directories. Build the native (`RUSTFLAGS="-C target-cpu=native"`), generic, and `soft-fma` variants. Pin the resulting binaries to the same quiet core and alternate order across at least four rounds. Use the minimum per function. If using `git archive`, extract with `tar -m` or refresh the source mtimes. Using one target directory across archives can reuse an old executable.
 
 Latency is the more repeatable metric. Throughput can vary with CPU frequency, contention, and code placement. Compare the glibc columns from the same run and inspect the function bodies with `objdump -d -C` and the counters with `perf stat -e instructions,cycles` when a regression persists.
@@ -80,6 +88,7 @@ Latency is the more repeatable metric. Throughput can vary with CPU frequency, c
 
 - A later full set of 50 generic and 50 `soft-fma` MPFR iterations passed with 100,000 proptest cases per test at `802b5d8`. The inverse trigonometric and hyperbolic changes each passed focused 50-run loops in both configurations.
 - The `ln`, `log2`, and `log10` changes passed focused 50-run MPFR loops in both configurations. A 256-bit MPFR survey matched all three directed modes bit for bit on 464,115 inputs per function and build. It included subnormals, values near powers of two and ten, and samples near one and across the input range.
+- `log1p` passed its focused 50-run loops in both configurations. A separate MPFR survey matched all directed results bit for bit on 520,270 inputs per build, with up to 1,200 bits of reference precision for tiny inputs.
 - The final release MPFR suites passed on generic and native x86-64, `soft-fma` x86-64, and AArch64 Linux under QEMU 8.2.2 with hardware and software FMA. The emulated non-MPFR suite also passed. This exercises numerical behavior on AArch64. Native AArch64 timings are still pending.
 - Release MPFR suites passed in generic, native FMA, and `soft-fma` builds. The generic and `soft-fma` suites each passed all 50 full iterations at `2908630`. After the final performance adjustments, the `sinh` and `pow` tests each passed another 50 iterations in both configurations.
 - Debug tests, both wasm profiles under wasmtime, and the MPFR-backed opt-in glibc checks passed on the final tree. Formatting, docs with warnings denied, and the generic, x86-64-v3, wasm, and aarch64 Clippy checks passed.
@@ -93,7 +102,7 @@ Give each repeated test loop a dedicated `CARGO_TARGET_DIR`. Cargo can otherwise
 
 ## Remaining work
 
-- The strict directed 1 ULP target still needs work for `pow`, `tgamma`, `log1p`, and inverse hyperbolics. The relaxed regression bounds in `src/lib.rs` record the current limits.
+- The strict directed 1 ULP target still needs work for `pow`, `tgamma`, and `atanh`. The relaxed regression bounds in `src/lib.rs` record the current limits.
 - `asin`/`acos` still have a dependent square-root and residual division. An x86 reciprocal square-root approximation with refinement produced mixed speed results. The existing CORE-MATH worst cases cover precision in this path.
 - Check the remaining no-FMA costs in `hypot`, `log1p`, and `erfc`. The `erfc` accurate fallback relies on software FMA to preserve its small error bound. The wasm `f64_sqrt` intrinsic remains unstable on stable Rust, so wasm continues to use the portable square root.
 - Some exact `hypot` cases still raise `INEXACT` when intermediate squares round. An integer precheck for exact roots more than doubled throughput time in the prototype. Saving the status register on every call also slowed native throughput substantially.
