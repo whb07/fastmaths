@@ -1,6 +1,10 @@
 //! ln, log2 and log10, and the double-double logarithms other functions use
 //! (`ln_dd`, `ln_of_dd`, `ln_sum_with_sqrt_corr`).
 //!
+//! SPDX-License-Identifier: MIT
+//! Algorithm structure adapted from Arm `optimized-routines`
+//! (Copyright (c) 2018-2024, Arm Limited.). See `THIRD_PARTY_NOTICES`.
+//!
 //! x = 2^k z, z near a table point c (128 entries), r = z/c - 1:
 //! ln x = k ln2 + ln c + log1p(r) with a polynomial for log1p, in
 //! double-double; near 1 a direct polynomial in x - 1 (`ln1p_near1`, which

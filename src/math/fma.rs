@@ -1,5 +1,9 @@
 //! Fused multiply-add helper.
 //!
+//! SPDX-License-Identifier: MIT
+//! Software FMA (`fma_soft`) follows the musl libc algorithm
+//! (Copyright © 2005-2020 Rich Felker, et al.). See `THIRD_PARTY_NOTICES`.
+//!
 //! Uses hardware FMA where available (see `fma_available`), otherwise a
 //! correctly rounded integer implementation (musl's algorithm).
 

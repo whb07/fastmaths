@@ -1,8 +1,7 @@
 //! sin(x) implementation.
 //!
-//! Thin wrapper around trig.rs: table-driven kernels for small |x|, and
-//! Cody-Waite / Payne-Hanek range reduction (`reduce_sincos`,
-//! `reduce_large_ph`, `rem_pio2`) for larger arguments.
+//! Thin wrapper around `trig.rs`: unified `pi / 64` Cody-Waite / 64-bit
+//! integer Payne-Hanek range reduction and double-double table kernels.
 
 /// Sine (x in radians).
 #[inline(always)]

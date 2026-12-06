@@ -59,8 +59,8 @@ let (s, c) = fastmaths::sincos(0.5);
   hardware FMA is used where the target guarantees it (aarch64, or x86 built
   with the `fma` target feature) and otherwise detected at run time, so a
   generic x86-64 build runs on CPUs without FMA.
-- `mpfr`: test-only; makes the test suite use MPFR reference values (needs
-  GMP/MPFR to build, through `rug`). Not for use as a dependency feature.
+- `mpfr`: test-only; makes the test suite use MPFR reference values (`rug` is
+  a dev-only dependency and is never linked into the library itself).
 
 ## Testing
 
@@ -105,4 +105,6 @@ the libm to compare against from `FASTMATHS_GLIBC_LIBM` (e.g. one built with
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Third-party attributions and
+notices for permissively licensed upstream algorithms and test vectors are
+recorded in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

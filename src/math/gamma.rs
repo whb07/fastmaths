@@ -1,5 +1,9 @@
 //! lgamma and tgamma, ported from CORE-MATH, in double-double arithmetic.
 //!
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2024-2025 Alexei Sibidanov (CORE-MATH `tgamma`/`lgamma`).
+//! See `THIRD_PARTY_NOTICES`.
+//!
 //! lgamma: table-driven log and sinpi reductions, the reflection formula and
 //! asymptotic expansions. tgamma: a fast path (exact factorials, a
 //! polynomial around [2, 4] with recurrences, exp of the asymptotic lgamma

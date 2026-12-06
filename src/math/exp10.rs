@@ -1,5 +1,9 @@
 //! exp10(x) implementation.
 //!
+//! SPDX-License-Identifier: MIT
+//! Algorithm structure adapted from Arm `optimized-routines`
+//! (Copyright (c) 2018-2024, Arm Limited.). See `THIRD_PARTY_NOTICES`.
+//!
 //! Reduces x by k * log10(2) / N (split into high and low parts), evaluates
 //! its own short polynomial, and scales by 2^(k/N) from the table shared with
 //! exp/exp2 (`EXP_TAB_U64`); extreme results use exp2's `specialcase`.

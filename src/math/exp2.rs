@@ -1,5 +1,9 @@
 //! exp2(x) implementation.
 //!
+//! SPDX-License-Identifier: MIT
+//! Algorithm structure adapted from Arm `optimized-routines`
+//! (Copyright (c) 2018-2024, Arm Limited.). See `THIRD_PARTY_NOTICES`.
+//!
 //! Splits x into integer k and fractional r, uses a 2^(i/N) lookup table (N=128)
 //! and a polynomial for 2^r on a small interval. Handles overflow/underflow
 //! boundaries explicitly; polynomial coefficients are generated with MPFR by

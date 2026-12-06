@@ -1,5 +1,9 @@
 //! exp(x) implementation.
 //!
+//! SPDX-License-Identifier: MIT
+//! Algorithm structure adapted from Arm `optimized-routines`
+//! (Copyright (c) 2018-2024, Arm Limited.). See `THIRD_PARTY_NOTICES`.
+//!
 //! Uses k+r decomposition: x ≈ k*ln2/N + r, with N=128 table entries of 2^(i/N).
 //! The small remainder r is approximated with a degree-5 polynomial.
 //! Tables and polynomial coefficients are generated with MPFR by

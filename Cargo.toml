@@ -11,23 +11,36 @@ homepage = "https://github.com/whb07/fastmaths"
 documentation = "https://docs.rs/fastmaths"
 keywords = ["math", "libm", "no-std", "f64", "numerics"]
 categories = ["mathematics", "algorithms", "no-std"]
-exclude = ["proptest-runs/**", "runner.log", "glibc/**", "target/**"]
+exclude = [
+    "proptest-runs/**",
+    "runner.log",
+    "glibc/**",
+    "target/**",
+    "scripts/**",
+    "build_libm.sh",
+    "HANDOFF.md",
+    "AGENTS.md",
+    "RELEASE_AUDIT.md",
+]
 
-[dependencies]
-rug = { version = "1.24", optional = true, default-features = true }
+[package.metadata.docs.rs]
+features = []
 
 [features]
-mpfr = ["rug"]
+# Enables MPFR reference validation in the crate's test suite (`rug` is a
+# dev-only dependency and is never linked into the library itself).
+mpfr = []
 soft-fma = []
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
-# Benchmarks and the glibc comparisons (which load the system libm) do not
-# build for wasm; the rest of the test suite runs there under wasmtime.
+# Benchmarks, glibc comparisons, and MPFR reference tests do not build for
+# wasm; the rest of the test suite runs there under wasmtime.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = "0.5"
 libloading = "0.8"
+rug = { version = "1.24", default-features = true }
 
 [[bench]]
 name = "bench_exp"

@@ -75,13 +75,12 @@ mod remquo;
 mod rounding;
 mod scaling;
 mod sin;
-mod sincos_tab;
 mod sinh;
 mod sqrt;
 mod tan;
-mod tan_tables;
 mod tanh;
 mod trig;
+mod trig_data;
 mod utils;
 
 pub use acos::acos;
@@ -131,8 +130,8 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, SPLIT, asdouble, domain_nan, domain_nan2, fasttwosum, fma_t,
-    mla, mul_err, overflow, residual, roundeven_finite, two_sum, underflow,
+    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, asdouble, domain_nan, domain_nan2, fasttwosum, fma_t, mla,
+    mul_err, overflow, residual, roundeven_finite, two_sum, underflow,
 };
 
 // For tests: the rounding-mode reader and the bit-level nearbyint, which
@@ -198,19 +197,6 @@ fn fma_available() -> bool {
     }
 }
 
-#[inline(always)]
-fn hi_word(x: f64) -> u32 {
-    (f64_to_bits(x) >> 32) as u32
-}
-#[inline(always)]
-fn lo_word(x: f64) -> u32 {
-    (f64_to_bits(x) & 0xffff_ffffu64) as u32
-}
-#[inline(always)]
-fn with_hi_lo(hi: u32, lo: u32) -> f64 {
-    f64_from_bits(((hi as u64) << 32) | (lo as u64))
-}
-
 /// Whether x is a signaling NaN (quiet bit clear).
 #[inline(always)]
 fn is_snan(x: f64) -> bool {
@@ -249,6 +235,12 @@ pub(crate) fn subnormal_times_2p54_bits(ux: u64) -> u64 {
 }
 
 /// scalbn_internal(x, n): multiply by 2^n without calling any libm.
+///
+/// Follows the SunPro `fdlibm` `s_scalbn` algorithm:
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunPro, a Sun Microsystems, Inc. business.
+/// Permission to use, copy, modify, and distribute this software is freely
+/// granted, provided that this notice is preserved. See `THIRD_PARTY_NOTICES`.
 #[inline(always)]
 pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
     const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);

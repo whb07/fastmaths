@@ -1,0 +1,124 @@
+Third-Party Notices
+===================
+
+`fastmaths` is licensed under the MIT License (see `LICENSE`). Certain routines,
+tables, and test vectors in this repository incorporate or adapt permissively
+licensed upstream work whose copyright and permission notices are preserved
+below.
+
+-------------------------------------------------------------------------------
+1. CORE-MATH Project (MIT License)
+-------------------------------------------------------------------------------
+
+Portions of the following files are derived from the CORE-MATH project
+(https://core-math.gitlabpages.inria.fr/):
+
+- `src/math/erf.rs` and `src/math/erf_data.rs` (`erf`):
+  Copyright (c) 2023-2025 Paul Zimmermann
+
+- `src/math/erf.rs` and `src/math/erfc_data.rs` (`erfc`):
+  Copyright (c) 2022-2025 Alexei Sibidanov, Paul Zimmermann, Tom Hubrecht and
+  Claude-Pierre Jeannerod
+
+- `src/math/gamma.rs` (`lgamma`, `tgamma`):
+  Copyright (c) 2024-2025 Alexei Sibidanov
+
+- `src/math/atanh.rs` (`atanh` small-|x| kernel):
+  Copyright (c) 2023-2026 Alexei Sibidanov
+
+- `src/math/cbrt.rs` (`cbrt`):
+  Copyright (c) 2021-2022 Alexei Sibidanov
+  (via the Rust port in rust-lang/compiler-builtins `libm`, Trevor Gross, 2025,
+  MIT/Apache-2.0)
+
+- `src/worst_cases.rs` (hard-to-round test vectors):
+  Copyright (c) the CORE-MATH authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+2. Arm Optimized Routines (MIT License)
+-------------------------------------------------------------------------------
+
+The table-driven exponential, logarithm, and power algorithms in
+`src/math/exp.rs`, `src/math/exp2.rs`, `src/math/exp10.rs`, `src/math/log.rs`,
+and `src/math/pow.rs` are adapted from Arm's `optimized-routines`
+(https://github.com/ARM-software/optimized-routines), with lookup tables and
+polynomials independently generated via MPFR (`scripts/generate_exp_log_tables.c`):
+
+  Copyright (c) 2018-2024, Arm Limited.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+3. musl libc (MIT License)
+-------------------------------------------------------------------------------
+
+The software FMA implementation in `src/math/fma.rs` (`fma_soft`) follows the
+algorithm from musl libc (https://musl.libc.org/):
+
+  Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+4. Sun Microsystems fdlibm (SunPro Permissive License)
+-------------------------------------------------------------------------------
+
+The exponent-scaling helper `scalbn_internal` in `src/math/mod.rs` follows the
+SunPro `fdlibm` `s_scalbn` implementation:
+
+  Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+  Developed at SunPro, a Sun Microsystems, Inc. business.
+  Permission to use, copy, modify, and distribute this
+  software is freely granted, provided that this notice
+  is preserved.

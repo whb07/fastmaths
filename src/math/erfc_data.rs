@@ -1,5 +1,9 @@
 //! Coefficients for the erfc kernels (CORE-MATH MIT accurate tables and
 //! MPFR-generated direct/near/tail Taylor tables via `scripts/generate_erfc_tables.c`).
+//!
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2022-2025 Alexei Sibidanov, Paul Zimmermann, Tom Hubrecht and
+//! Claude-Pierre Jeannerod. See `THIRD_PARTY_NOTICES`.
 #![allow(clippy::excessive_precision)]
 
 // Unscaled Taylor coefficients of erfc(x) on [1/16, 2), using the same

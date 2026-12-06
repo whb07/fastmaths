@@ -23,9 +23,9 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: RUSTFLAGS="-C target-cpu=x86-64-v3" cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --target wasm32-wasip1 --lib --tests -- -D warnings
-      - run: cargo clippy --target aarch64-apple-darwin --lib --tests -- -D warnings
-      - run: cargo clippy --target aarch64-apple-darwin --lib --tests --features soft-fma -- -D warnings
-      - run: rustup target add aarch64-unknown-linux-gnu && cargo clippy --target aarch64-unknown-linux-gnu --lib --tests -- -D warnings
+      - run: cargo clippy --target aarch64-apple-darwin --lib -- -D warnings
+      - run: cargo clippy --target aarch64-apple-darwin --lib --features soft-fma -- -D warnings
+      - run: rustup target add aarch64-unknown-linux-gnu && cargo clippy --target aarch64-unknown-linux-gnu --lib -- -D warnings
 
   # The code users get (generic x86-64, FMA detected at run time), builds
   # that assume FMA (native, x86-64-v3), and the no-FMA paths (soft-fma).
@@ -82,7 +82,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y m4
+      - run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
       - run: cargo test --release --features mpfr
       - run: cargo test --release --features mpfr,soft-fma

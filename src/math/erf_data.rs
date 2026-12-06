@@ -1,4 +1,7 @@
 //! Coefficients and exceptional cases for `erf` (CORE-MATH, MIT).
+//!
+//! SPDX-License-Identifier: MIT
+//! Copyright (c) 2023-2025 Paul Zimmermann. See `THIRD_PARTY_NOTICES`.
 #![allow(clippy::excessive_precision)]
 
 pub const C0: &[f64] = &[

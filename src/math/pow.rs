@@ -1,5 +1,9 @@
 //! pow(x,y) implementation.
 //!
+//! SPDX-License-Identifier: MIT
+//! Algorithm structure adapted from Arm `optimized-routines`
+//! (Copyright (c) 2018-2024, Arm Limited.). See `THIRD_PARTY_NOTICES`.
+//!
 //! Table-driven exp(y log|x|) with log|x| in double-double from its own
 //! 128-entry MPFR-generated table (`POW_LOG_*`, see
 //! `scripts/generate_exp_log_tables.c`) and exp's core taking the low part as

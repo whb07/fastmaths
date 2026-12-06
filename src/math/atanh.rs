@@ -1,5 +1,9 @@
 //! atanh(x) implementation.
 //!
+//! SPDX-License-Identifier: MIT
+//! Small-|x| kernel derived from CORE-MATH `atanh`
+//! (Copyright (c) 2023-2026 Alexei Sibidanov). See `THIRD_PARTY_NOTICES`.
+//!
 //! |x| < 0.25: CORE-MATH's polynomial with double-double correction.
 //! 0.25 <= |x| < 1: ln((1 + |x|) / (1 - |x|)) / 2, with the quotient and its
 //! logarithm in double-double. Directed rounding near a representable result
