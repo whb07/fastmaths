@@ -132,7 +132,9 @@ impl<const M: usize> Fixed<M> {
     }
 
     pub(super) fn rounded_bits(self, scale: i32, up: bool) -> u64 {
-        let top = if self.0[M - 1] > 0 { M - 1 } else { M - 2 };
+        let Some(top) = self.0.iter().rposition(|&w| w != 0) else {
+            return 0;
+        };
         let exponent =
             scale + (top as i32 * 64 + 63) - self.0[top].leading_zeros() as i32 - Self::FRAC;
         if exponent >= 1024 {
@@ -145,17 +147,23 @@ impl<const M: usize> Fixed<M> {
         if exponent < -1074 {
             return u64::from(up);
         }
-        let shift = (Self::FRAC + exponent.max(-1022) - 52 - scale) as usize;
-        let word = shift / 64;
-        let bits = shift % 64;
-        let mut significand = self.0[word] >> bits;
-        if bits != 0 && word + 1 < M {
-            significand |= self.0[word + 1] << (64 - bits);
-        }
+        let shift = Self::FRAC + exponent.max(-1022) - 52 - scale;
+        let (significand, remainder) = if shift >= 0 {
+            let shift = shift as usize;
+            let word = shift / 64;
+            let bits = shift % 64;
+            let mut sig = self.0[word] >> bits;
+            if bits != 0 && word + 1 < M {
+                sig |= self.0[word + 1] << (64 - bits);
+            }
+            let rem =
+                self.0[word] & ((1u64 << bits) - 1) != 0 || self.0[..word].iter().any(|&w| w != 0);
+            (sig, rem)
+        } else {
+            (self.0[0] << (-shift as u32), false)
+        };
         let biased = (exponent + 1023).max(0) as u64;
         let result = (biased << 52) | (significand & SIGNIFICAND_MASK);
-        let remainder =
-            self.0[word] & ((1 << bits) - 1) != 0 || self.0[..word].iter().any(|&w| w != 0);
         result + u64::from(up && remainder)
     }
 }

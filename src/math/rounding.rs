@@ -5,13 +5,19 @@
 //! per glibc semantics.
 
 use super::arch::{Rounding, rounding_mode};
-#[cfg(not(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
+#[cfg(not(target_arch = "aarch64"))]
+use super::f64_from_bits;
+#[cfg(not(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse4.1"
+    ),
+    target_arch = "aarch64"
 )))]
 use super::floor_f64;
-use super::{copysign, f64_from_bits, f64_to_bits};
+use super::{copysign, f64_to_bits};
 
+#[cfg(not(target_arch = "aarch64"))]
 const TOINT: f64 = 4503599627370496.0; // 2^52
 #[cfg(any(
     all(test, target_arch = "aarch64"),
@@ -19,6 +25,7 @@ const TOINT: f64 = 4503599627370496.0; // 2^52
 ))]
 const TWO63: f64 = 9_223_372_036_854_775_808.0;
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn trunc_bits(x: f64) -> f64 {
     let ux = f64_to_bits(x);
@@ -36,8 +43,8 @@ fn trunc_bits(x: f64) -> f64 {
     f64_from_bits(ux & !mask)
 }
 
-// trunc/floor/ceil: one SSE4.1 `roundsd` (fixed rounding direction, no
-// INEXACT), as glibc does when SSE4.1 is available; bit-level otherwise.
+// trunc/floor/ceil/round/rint/nearbyint: single hardware instructions on
+// SSE4.1 (roundsd) and AArch64 (frintz/m/p/a/x/i); bit-level otherwise.
 
 /// x rounded toward zero to an integer.
 #[inline(always)]
@@ -49,9 +56,21 @@ pub fn trunc(x: f64) -> f64 {
     {
         roundsd::<{ ROUND_TO_ZERO | ROUND_NO_EXC }>(x)
     }
-    #[cfg(not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTZ only reads/writes the FP register and FPSR (for sNaN).
+        unsafe {
+            core::arch::asm!("frintz {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
+        }
+        r
+    }
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse4.1"
+        ),
+        target_arch = "aarch64"
     )))]
     {
         if !x.is_finite() {
@@ -71,9 +90,21 @@ pub fn floor(x: f64) -> f64 {
     {
         roundsd::<{ ROUND_DOWN | ROUND_NO_EXC }>(x)
     }
-    #[cfg(not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTM only reads/writes the FP register and FPSR (for sNaN).
+        unsafe {
+            core::arch::asm!("frintm {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
+        }
+        r
+    }
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse4.1"
+        ),
+        target_arch = "aarch64"
     )))]
     {
         floor_f64(x)
@@ -90,9 +121,21 @@ pub fn ceil(x: f64) -> f64 {
     {
         roundsd::<{ ROUND_UP | ROUND_NO_EXC }>(x)
     }
-    #[cfg(not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTP only reads/writes the FP register and FPSR (for sNaN).
+        unsafe {
+            core::arch::asm!("frintp {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
+        }
+        r
+    }
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse4.1"
+        ),
+        target_arch = "aarch64"
     )))]
     {
         if !x.is_finite() {
@@ -106,43 +149,67 @@ pub fn ceil(x: f64) -> f64 {
 /// x rounded to the nearest integer, halfway cases away from zero.
 #[inline(always)]
 pub fn round(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < TOINT {
-        let t = trunc_bits(x);
-        let frac = x - t;
-        let afrac = frac.abs();
-        let mut y = if afrac < 0.5 { t } else { t + copysign(1.0, x) };
-        if y == 0.0 {
-            y = copysign(0.0, x);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTA rounds to nearest, ties away from zero, no INEXACT.
+        unsafe {
+            core::arch::asm!("frinta {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
         }
-        return y;
+        r
     }
-    // Already an integer or inf, returned as is; a NaN, quieted. (Not
-    // x + 0.0: LLVM folds that to x, not counting the quieting.)
-    if x.is_nan() { x + x } else { x }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let ax = x.abs();
+        if ax < TOINT {
+            let t = trunc_bits(x);
+            let frac = x - t;
+            let afrac = frac.abs();
+            let mut y = if afrac < 0.5 { t } else { t + copysign(1.0, x) };
+            if y == 0.0 {
+                y = copysign(0.0, x);
+            }
+            return y;
+        }
+        // Already an integer or inf, returned as is; a NaN, quieted. (Not
+        // x + 0.0: LLVM folds that to x, not counting the quieting.)
+        if x.is_nan() { x + x } else { x }
+    }
 }
 
-/// x rounded to an integer in the current rounding mode.
+/// x rounded to an integer in the current rounding mode (raising INEXACT if changed).
 #[inline(always)]
 pub fn rint(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < TOINT {
-        let t = x + copysign(TOINT, x);
-        let t = t - copysign(TOINT, x);
-        if t == 0.0 {
-            return copysign(0.0, x);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTX rounds in the current FPCR mode and raises INEXACT.
+        unsafe {
+            core::arch::asm!("frintx {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
         }
-        return t;
+        r
     }
-    // Already an integer or inf, returned as is; a NaN, quieted. (Not
-    // x + 0.0: LLVM folds that to x, not counting the quieting.)
-    if x.is_nan() { x + x } else { x }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let ax = x.abs();
+        if ax < TOINT {
+            let t = x + copysign(TOINT, x);
+            let t = t - copysign(TOINT, x);
+            if t == 0.0 {
+                return copysign(0.0, x);
+            }
+            return t;
+        }
+        // Already an integer or inf, returned as is; a NaN, quieted. (Not
+        // x + 0.0: LLVM folds that to x, not counting the quieting.)
+        if x.is_nan() { x + x } else { x }
+    }
 }
 
 /// Round to an integer in the current rounding mode without raising INEXACT
-/// (C requires this of nearbyint, unlike rint). Uses SSE4.1 `roundsd` when
-/// available; the fallback works on the bits, with the rounding mode read
-/// from the control register.
+/// (C requires this of nearbyint, unlike rint). Uses SSE4.1 `roundsd` or
+/// AArch64 `frinti` when available; the fallback works on the bits, with the
+/// rounding mode read from the control register.
 #[inline(always)]
 pub fn nearbyint(x: f64) -> f64 {
     #[cfg(all(
@@ -155,7 +222,10 @@ pub fn nearbyint(x: f64) -> f64 {
         roundsd::<{ ROUND_CUR_DIRECTION | ROUND_NO_EXC }>(x)
     }
     #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ),
         not(target_feature = "sse4.1")
     ))]
     {
@@ -167,7 +237,20 @@ pub fn nearbyint(x: f64) -> f64 {
         }
         nearbyint_bits(x)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut r = x;
+        // SAFETY: FRINTI rounds in the current FPCR mode without raising INEXACT.
+        unsafe {
+            core::arch::asm!("frinti {0:d}, {0:d}", inout(vreg) r, options(nomem, nostack));
+        }
+        r
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    )))]
     {
         nearbyint_bits(x)
     }
@@ -176,7 +259,10 @@ pub fn nearbyint(x: f64) -> f64 {
 /// `roundsd` in the current rounding mode without INEXACT, for builds that
 /// detect SSE4.1 at run time.
 #[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ),
     not(target_feature = "sse4.1")
 ))]
 #[target_feature(enable = "sse4.1")]
@@ -239,11 +325,14 @@ pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
     }
 }
 
-/// nearbyint in integer arithmetic on the bits, for targets without SSE4.1.
+/// nearbyint in integer arithmetic on the bits, for targets without SSE4.1/FRINTI.
 #[cfg_attr(
-    all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
+    any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse4.1"
+        ),
+        target_arch = "aarch64"
     ),
     allow(dead_code)
 )]
@@ -297,7 +386,12 @@ fn clamp_i64(x: f64) -> i64 {
     }
 }
 
-/// x rounded to an integer in the current rounding mode, as i64 (C `long` on LP64).
+/// `x` rounded to an integer in the current rounding mode, returned as `i64`.
+///
+/// Always returns `i64` (even on targets where C `long` is 32-bit). For NaN or
+/// out-of-range inputs, raises `INVALID` and follows the target hardware
+/// convention (`i64::MIN` on x86/x86_64 and non-ARM targets; saturating to
+/// `i64::MIN`/`i64::MAX` or `0` for NaN on ARM/AArch64).
 #[inline(always)]
 pub fn lrint(x: f64) -> i64 {
     #[cfg(target_arch = "x86_64")]
@@ -336,7 +430,9 @@ pub fn lrint(x: f64) -> i64 {
     clamp_i64(rint(x))
 }
 
-/// x rounded to an integer in the current rounding mode, as i64.
+/// `x` rounded to an integer in the current rounding mode, returned as `i64`.
+///
+/// Identical to [`lrint`]; see [`lrint`] for out-of-range and NaN conventions.
 #[inline(always)]
 pub fn llrint(x: f64) -> i64 {
     lrint(x)
@@ -360,7 +456,12 @@ fn trunc_i64(x: f64) -> i64 {
     result
 }
 
-/// x rounded to the nearest integer, with halfway cases away from zero.
+/// `x` rounded to the nearest integer (halfway cases away from zero), returned as `i64`.
+///
+/// Always returns `i64` (even on targets where C `long` is 32-bit). For NaN or
+/// out-of-range inputs, raises `INVALID` and follows the target hardware
+/// convention (`i64::MIN` on x86/x86_64 and non-ARM targets; saturating to
+/// `i64::MIN`/`i64::MAX` or `0` for NaN on ARM/AArch64).
 #[inline(always)]
 pub fn lround(x: f64) -> i64 {
     #[cfg(target_arch = "x86_64")]
@@ -414,7 +515,9 @@ fn lround_via_round(x: f64) -> i64 {
     }
 }
 
-/// x rounded to the nearest integer (halfway away from zero), as i64.
+/// `x` rounded to the nearest integer (halfway cases away from zero), returned as `i64`.
+///
+/// Identical to [`lround`]; see [`lround`] for out-of-range and NaN conventions.
 #[inline(always)]
 pub fn llround(x: f64) -> i64 {
     lround(x)

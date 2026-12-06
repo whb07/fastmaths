@@ -2079,7 +2079,10 @@ pub fn ln(x: f64) -> f64 {
     dispatch_fma!(ln_impl, ln_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn ln_fma(x: f64) -> f64 {
     ln_impl::<true>(x)

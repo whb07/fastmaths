@@ -12,11 +12,13 @@
 use super::arch::{Rounding, rounding_mode};
 use super::exp_precision::exp_series;
 use super::expm1::exp_add_dd;
-use super::fixed::Fixed;
-use super::utils::{mul_err_approx, round_tiny, signed_sum, square_err_approx};
+use super::fixed::{Fixed, LN2};
+use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, signed_sum, square_err_approx};
 use super::{copysign, fasttwosum, mla, residual};
 
-const TINY_BITS: u64 = 0x3c80_0000_0000_0000; // 2^-55
+// For |x| < 2^-27, 0 < |x| - |tanh(x)| < x^3/3 < 2^-81/3 < 0.5 ulp_below(x),
+// so tanh(x) lies strictly between x and its midpoint toward zero in all modes.
+const TINY_BITS: u64 = 0x3e40_0000_0000_0000; // 2^-27
 const SMALL_BITS: u64 = 0x3f20_0000_0000_0000; // 2^-13
 // First binary64 input whose tanh rounds to 1 in round-to-nearest.
 const SATURATION_BITS: u64 = 0x4033_0fc1_931f_09ca;
@@ -47,7 +49,10 @@ pub fn tanh(x: f64) -> f64 {
     dispatch_fma!(tanh_impl, tanh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 #[inline]
 unsafe fn tanh_fma(x: f64) -> f64 {
@@ -62,9 +67,12 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
             if ax_bits < TINY_BITS {
                 return round_tiny(x, -x);
             }
-            // At |x| <= 2^-13 the omitted O(x^7) term is below 2^-82 |x|, and
-            // the correction is so small relative to x that a separate
-            // rounding of its product (without FMA) does not matter.
+            if !rounds_to_nearest() {
+                return tanh_series::<HW>(x);
+            }
+            // At |x| < 2^-13 in round-to-nearest, the omitted O(x^7) term is
+            // below 2^-82 |x| and single-double evaluation stays well below
+            // 0.501 ULP.
             let z = x * x;
             return mla::<HW>(x * z, mla::<HW>(z, 2.0 / 15.0, -1.0 / 3.0), x);
         }
@@ -104,7 +112,17 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
     let ql = (rem - q * l) * corrected_inverse;
     let mut e = 0.0;
     let r = fasttwosum(1.0, q, &mut e);
-    signed_sum(r, e + ql, x.to_bits() & SIGN_MASK)
+    let low = e + ql;
+    let sign = x.to_bits() & SIGN_MASK;
+    if !rounds_to_nearest() {
+        let error = f64::from_bits(0x3c10_0000_0000_0000); // 2^-62
+        let lower = signed_sum(r, low - error, sign);
+        if lower == signed_sum(r, low + error, sign) {
+            return lower;
+        }
+        return tanh_exp_accurate(x);
+    }
+    signed_sum(r, low, sign)
 }
 
 /// tanh(x) for 2^-13 <= |x| < 1/4: x + x^3 y(z), z = x^2, with y, x^3 (with
@@ -206,6 +224,55 @@ fn tanh_series_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64
         lo + u64::from(!below && (delta.0 != [0; M] || lo & 1 != 0))
     };
     (round(sum.sub(error).0), round(sum.add(error)))
+}
+
+#[cold]
+#[inline(never)]
+fn tanh_exp_accurate(x: f64) -> f64 {
+    let negative = x.is_sign_negative();
+    let mode = rounding_mode();
+    let up = matches!(
+        (negative, mode),
+        (false, Rounding::Up) | (true, Rounding::Down)
+    );
+    let ax = x.abs();
+    let (lo, hi) = tanh_exp_interval::<3>(ax, up);
+    let bits = if lo == hi {
+        lo
+    } else {
+        let (lo, hi) = tanh_exp_interval::<4>(ax, up);
+        if up { lo } else { hi }
+    };
+    f64::from_bits(bits | (x.to_bits() & SIGN_MASK))
+}
+
+fn tanh_exp_interval<const M: usize>(ax: f64, up: bool) -> (u64, u64) {
+    let two_ax = 2.0 * ax;
+    let k = (two_ax * core::f64::consts::LOG2_E) as i32;
+    let input = Fixed::<M>::from_float(two_ax);
+    let offset = Fixed::from_192(&LN2).mul(Fixed::shifted(k as u64, Fixed::<M>::FRAC));
+    let (diff, borrow) = input.sub(offset);
+    let reduced = if borrow { offset.sub(input).0 } else { diff };
+    // u = exp(-2|x|) = 2^-k * exp(+-reduced) < 0.61.
+    let u = exp_series(reduced, !borrow).shr(k as usize);
+    let one = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);
+    let two = Fixed::<M>::shifted(2, Fixed::<M>::FRAC);
+    let den = one.add(u);
+    // Start slightly below 1 / (1 + u) so Newton-Raphson approaches
+    // monotonically from below and `2 - den * inv` never borrows.
+    let u_f64 = (u.0[M - 2] as f64) * f64::from_bits(0x3bf0_0000_0000_0000);
+    let mut inv = Fixed::<M>::from_float(1.0 / (1.0 + u_f64 + 1e-12));
+    for _ in 0..3 {
+        let factor = two.sub(den.mul(inv)).0;
+        inv = inv.mul(factor);
+    }
+    let frac = u.mul(inv);
+    let sum = one.sub(frac.add(frac)).0;
+    let error = Fixed::<M>::shifted(32768, 0);
+    (
+        sum.sub(error).0.rounded_bits(0, up),
+        sum.add(error).rounded_bits(0, up),
+    )
 }
 
 #[cfg(test)]

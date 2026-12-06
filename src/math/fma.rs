@@ -199,7 +199,11 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
 /// x * y + z with a single rounding.
 #[inline(always)]
 pub fn fma(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
     if super::fma_available() {
         // SAFETY: fma_available() checked that the CPU supports FMA.
         return unsafe { super::arch::fma_hw_with_flags(a, b, c) };

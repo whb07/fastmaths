@@ -6,19 +6,23 @@
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
-// Platform FP_ILOGB0 / FP_ILOGBNAN conventions: both i32::MIN on x86,
-// and -i32::MAX / i32::MAX elsewhere. Infinity is i32::MAX everywhere.
+/// Return value of [`ilogb`] for `±0.0` (`i32::MIN` on x86/x86_64, `-i32::MAX` elsewhere).
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-pub(crate) const FP_ILOGB0: i32 = i32::MIN;
+pub const FP_ILOGB0: i32 = i32::MIN;
+/// Return value of [`ilogb`] for `NaN` (`i32::MIN` on x86/x86_64, `i32::MAX` elsewhere).
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-pub(crate) const FP_ILOGBNAN: i32 = i32::MIN;
+pub const FP_ILOGBNAN: i32 = i32::MIN;
+/// Return value of [`ilogb`] for `±0.0` (`i32::MIN` on x86/x86_64, `-i32::MAX` elsewhere).
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-pub(crate) const FP_ILOGB0: i32 = -i32::MAX;
+pub const FP_ILOGB0: i32 = -i32::MAX;
+/// Return value of [`ilogb`] for `NaN` (`i32::MIN` on x86/x86_64, `i32::MAX` elsewhere).
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-pub(crate) const FP_ILOGBNAN: i32 = i32::MAX;
+pub const FP_ILOGBNAN: i32 = i32::MAX;
 
-/// The unbiased exponent of x as an integer. As glibc: `i32::MAX` for inf;
-/// for 0 and NaN `i32::MIN` on x86, -`i32::MAX` and `i32::MAX` elsewhere.
+/// The unbiased exponent of `x` as an integer.
+///
+/// Raises `INVALID` and returns [`FP_ILOGB0`] for `±0.0`, [`FP_ILOGBNAN`] for
+/// `NaN`, and `i32::MAX` for `±∞`, matching glibc's target conventions.
 #[inline(always)]
 pub fn ilogb(x: f64) -> i32 {
     let ux = x.to_bits() & !SIGN_MASK;

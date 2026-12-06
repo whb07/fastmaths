@@ -70,9 +70,10 @@ pub fn sqrt(x: f64) -> f64 {
     sqrt_hw(x)
 }
 
-/// Correctly rounded (to nearest) sqrt for targets without a sqrt
-/// instruction wrapper. Raises INVALID for x < 0. The estimate can raise
-/// INEXACT for exact squares. WebAssembly exposes no exception flags.
+/// Correctly rounded `sqrt` in pure integer arithmetic for targets without a
+/// hardware square-root instruction wrapper. Honors the active rounding mode
+/// (where readable), raises `INVALID` for `x < 0`, raises `INEXACT` only for
+/// non-square inputs, and raises no flags for exact squares.
 #[cfg_attr(
     any(
         target_arch = "x86_64",
@@ -83,6 +84,8 @@ pub fn sqrt(x: f64) -> f64 {
     allow(dead_code)
 )]
 fn sqrt_portable(x: f64) -> f64 {
+    use super::arch::{HAS_ROUNDING_MODE, Rounding, rounding_mode};
+
     let ux = x.to_bits();
     if ux.wrapping_sub(1) >= 0x7ff0_0000_0000_0000 - 1 {
         // +-0, +inf, NaN (quieted), or negative.
@@ -107,19 +110,18 @@ fn sqrt_portable(x: f64) -> f64 {
         e -= 1;
     }
     // sqrt(x) = sqrt(n) 2^((e - 52) / 2) with n = m 2^52 in [2^104, 2^106),
-    // so r = floor(sqrt(n)) has 53 bits. r comes from a Newton estimate of
-    // sqrt(m) 2^26 (within a few units), made exact with integer squares.
+    // so r = floor(sqrt(n)) is a 53-bit integer in [2^52, 2^53). Compute r
+    // purely in integer arithmetic so exact squares never raise INEXACT.
     let n = (m as u128) << 52;
-    let mf = m as f64;
-    let [slope, intercept] = SQRT_SEED[((m >> 48) - 16) as usize];
-    let mut y = mf * slope + intercept;
-    for _ in 0..2 {
-        y = 0.5 * (y + mf / y);
-    }
-    let mut r = (y * 67_108_864.0) as u64;
+    let m10 = m << 10; // [2^62, 2^64), fits in u64.
+    let mut s = (1u64 << 31) + ((m - (1u64 << 52)) >> 23);
+    s = (s + m10 / s) >> 1;
+    s = (s + m10 / s) >> 1;
+    s = (s + m10 / s) >> 1;
+    let mut r = s << 21;
+    r = ((u128::from(r) + n / u128::from(r)) >> 1) as u64;
+
     let mut rem = n as i128 - (u128::from(r) * u128::from(r)) as i128;
-    // Updating the residual by consecutive square differences avoids
-    // recomputing the wide square while finding the integer floor.
     while rem < 0 {
         r -= 1;
         rem += i128::from(2 * r + 1);
@@ -128,40 +130,23 @@ fn sqrt_portable(x: f64) -> f64 {
         rem -= i128::from(2 * r + 1);
         r += 1;
     }
-    // Round up iff n - r^2 > r (sqrt is never exactly halfway); r = 2^53
-    // then carries into the exponent, as it should.
-    let r = r + u64::from(rem > i128::from(r));
+
     let k = (e - 52) / 2;
+    if rem == 0 {
+        return f64::from_bits((((k + 52 + 1023) as u64) << 52) + (r - (1 << 52)));
+    }
+    if HAS_ROUNDING_MODE {
+        super::utils::raise_inexact();
+    }
+    // Non-square positive root lies strictly between r and r + 1 (never a tie).
+    let round_up = match rounding_mode() {
+        Rounding::Nearest => rem > i128::from(r),
+        Rounding::Up => true,
+        Rounding::Down | Rounding::TowardZero => false,
+    };
+    let r = r + u64::from(round_up);
     f64::from_bits((((k + 52 + 1023) as u64) << 52) + (r - (1 << 52)))
 }
-
-// Secant lines for sqrt(m) on 48 subintervals of [2^52, 2^54).
-// The relative interpolation error is at most 2^-13 by the bound on
-// the second derivative. Two Newton steps reduce it below 2^-54
-// before floating-point rounding, leaving the integer correction short.
-const SQRT_SEED: [[f64; 2]; 48] = {
-    const STEP: f64 = 281_474_976_710_656.0; // 2^48
-    let mut seed = [[0.0; 2]; 48];
-    let mut left_root = 67_108_864.0; // sqrt(2^52)
-    let mut i = 0;
-    while i < seed.len() {
-        let right = (17 + i) as f64 * STEP;
-        // Generate the next endpoint's square root at compile time,
-        // starting from the previous root. Their ratio is at most sqrt(17/16).
-        let mut right_root = left_root;
-        let mut j = 0;
-        while j < 4 {
-            right_root = 0.5 * (right_root + right / right_root);
-            j += 1;
-        }
-        // (sqrt(right) - sqrt(left)) / STEP = 1 / (sqrt(right) + sqrt(left)).
-        let slope = 1.0 / (left_root + right_root);
-        seed[i] = [slope, left_root - (right - STEP) * slope];
-        left_root = right_root;
-        i += 1;
-    }
-    seed
-};
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +217,98 @@ mod tests {
                 x.to_bits()
             );
             assert_eq!(sqrt(x).to_bits(), expected, "sqrt({x:e})");
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sqrt_portable_all_rounding_modes_and_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        #[cfg(target_arch = "x86_64")]
+        const MODES: [i32; 4] = [0x000, 0x400, 0x800, 0xc00];
+        #[cfg(target_arch = "aarch64")]
+        const MODES: [i32; 4] = [0x0000_0000, 0x0080_0000, 0x0040_0000, 0x00c0_0000];
+        #[cfg(target_arch = "x86_64")]
+        const INEXACT: u32 = 1 << 5;
+        #[cfg(target_arch = "aarch64")]
+        const INEXACT: u32 = 1 << 4;
+        unsafe extern "C" {
+            fn fesetround(round: i32) -> i32;
+        }
+
+        let exact_squares = [
+            0.0,
+            -0.0,
+            f64::from_bits(1), // 2^-1074 = (2^-537)^2
+            f64::from_bits(4), // 2^-1072 = (2^-536)^2
+            1.0,
+            4.0,
+            9.0,
+            (1.0 + 2f64.powi(-26)) * (1.0 + 2f64.powi(-26)),
+            2f64.powi(1022),
+        ];
+        let inexact_inputs = [
+            f64::from_bits(2),
+            f64::from_bits(3),
+            f64::from_bits(5),
+            f64::MIN_POSITIVE.next_up(),
+            2.0,
+            3.0,
+            5.0,
+            f64::MAX,
+        ];
+        let mut s = 0x243f_6a88_85a3_08d3u64;
+        let mut random = std::vec::Vec::with_capacity(2000);
+        for _ in 0..2000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let x = f64::from_bits(s & 0x7fef_ffff_ffff_ffff);
+            if x.is_finite() {
+                random.push(x);
+            }
+        }
+
+        for mode in MODES {
+            unsafe { fesetround(mode) };
+            for &x in &exact_squares {
+                let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
+                let expected = sqrt_hw(black_box(x));
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "sqrt_portable exact({x:e}) mode {mode:#x}"
+                );
+                assert_eq!(flags, 0, "sqrt_portable exact({x:e}) mode {mode:#x} flags");
+            }
+            for &x in &inexact_inputs {
+                let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
+                let (expected, hw_flags) = with_ieee_flags(|| sqrt_hw(black_box(x)));
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "sqrt_portable inexact({x:e}) mode {mode:#x}"
+                );
+                assert_eq!(
+                    flags, INEXACT,
+                    "sqrt_portable inexact({x:e}) mode {mode:#x} flags (hw {hw_flags:#x})"
+                );
+            }
+            for &x in &random {
+                let got = sqrt_portable(black_box(x));
+                let expected = sqrt_hw(black_box(x));
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "sqrt_portable rand({x:e}) mode {mode:#x}"
+                );
+            }
+            unsafe { fesetround(MODES[0]) };
         }
     }
 }

@@ -20,7 +20,10 @@ pub fn asinh(x: f64) -> f64 {
     dispatch_fma!(asinh_impl, asinh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn asinh_fma(x: f64) -> f64 {
     asinh_impl::<true>(x)

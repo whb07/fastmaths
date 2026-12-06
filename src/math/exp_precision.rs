@@ -152,7 +152,11 @@ pub(super) fn exp_directed<const HW: bool>(x: f64, base: Base) -> f64 {
         // boundary is within the interval and is the faithful result.
         if up { lo } else { hi }
     };
-    if bits < f64::MIN_POSITIVE.to_bits() {
+    if bits < f64::MIN_POSITIVE.to_bits()
+        || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+            && up
+            && bits == f64::MIN_POSITIVE.to_bits())
+    {
         raise_underflow();
     }
     f64::from_bits(bits)
@@ -218,7 +222,11 @@ pub(super) fn pow_directed<const HW: bool>(
     if overflow {
         return super::overflow(negative);
     }
-    if bits < f64::MIN_POSITIVE.to_bits() {
+    if bits < f64::MIN_POSITIVE.to_bits()
+        || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+            && up
+            && bits == f64::MIN_POSITIVE.to_bits())
+    {
         raise_underflow();
     }
     f64::from_bits(bits | (u64::from(negative) << 63))

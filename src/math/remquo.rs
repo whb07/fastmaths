@@ -38,20 +38,24 @@ fn div_shifted(r: u64, d: u32, m: u64) -> (u64, u64) {
         let n = r << d;
         (n / m, n % m)
     } else {
-        div_shifted_wide(r, d, m)
+        // SAFETY: `r < m`, `m != 0`, and `d <= 52 <= 64`.
+        unsafe { div_shifted_wide(r, d, m) }
     }
 }
 
 /// `((r << d) / m, (r << d) % m)` as one 128/64 `div`, for `r < m` and
 /// `d <= 64` (so the quotient fits in 64 bits). Used by [`div_shifted`],
 /// [`remquo_general`], and fmod's long reduction.
+///
+/// # Safety
+/// Caller must ensure `m != 0`, `d <= 64`, and `r < m` (so `(r << d) / m`
+/// fits in 64 bits and x86_64 `div` cannot fault with `#DE`).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
+pub(super) unsafe fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
     let n = (r as u128) << d;
     let (q, rem): (u64, u64);
-    // SAFETY: the high word of r << d is <= r < m, so the quotient fits in
-    // 64 bits and the `div` cannot fault (#DE); m != 0.
+    // SAFETY: guaranteed by caller precondition (`r < m`, `d <= 64`, `m != 0`).
     unsafe {
         core::arch::asm!(
             "div {m}",
@@ -66,7 +70,7 @@ pub(super) fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
-fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
+unsafe fn div_shifted_wide(r: u64, d: u32, m: u64) -> (u64, u64) {
     div_shifted_chunked(r, d, m)
 }
 
@@ -229,7 +233,8 @@ fn remquo_general(ax: u64, ay: u64, sx: u64, qs: u64) -> (f64, i32) {
             let n = r << k;
             (n / my, n % my)
         } else {
-            div_shifted_wide(r, k, my)
+            // SAFETY: `r < my`, `my >= 2^52 != 0`, and `k <= STEP_MAX = 64`.
+            unsafe { div_shifted_wide(r, k, my) }
         };
         #[cfg(not(target_arch = "x86_64"))]
         let (qk, rk) = {
@@ -253,7 +258,12 @@ fn remquo_general(ax: u64, ay: u64, sx: u64, qs: u64) -> (f64, i32) {
     finish_remquo::<false>(r, my, q_low, be_y, sx, qs)
 }
 
-/// `remainder(x, y)` and the low bits of the quotient with its sign (glibc's convention).
+/// `remainder(x, y)` and the low quotient bits with sign (glibc's convention).
+///
+/// Returns `(r, quo)` where `r = x - n * y` is the exact IEEE 754 remainder
+/// (ties to even) and `quo` carries the sign of `x / y` with magnitude
+/// `(|trunc(x / y)| mod 8) + rounded_up` (so `quo` is in `-8..=8`, matching
+/// glibc's convention where rounding up from `7 mod 8` yields `±8`).
 #[inline(always)]
 pub fn remquo(x: f64, y: f64) -> (f64, i32) {
     let hx = x.to_bits();

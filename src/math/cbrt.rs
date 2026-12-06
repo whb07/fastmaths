@@ -14,7 +14,7 @@
 //! and a short list of exceptional cases).
 
 use super::arch::{Rounding, rounding_mode};
-use super::mul_err;
+use super::fma_t;
 use super::utils::{mul_err_approx, square_err_approx};
 
 const ESCALE: [f64; 3] = [
@@ -34,7 +34,6 @@ const U1: f64 = f64::from_bits(0x3fcc_71c7_1c71_c71c); // 2/9
 const RSC: [f64; 6] = [1.0, -1.0, 0.5, -0.5, 0.25, -0.25];
 const TWO_M52: f64 = f64::from_bits(0x3cb0_0000_0000_0000);
 const TWO_M53: f64 = f64::from_bits(0x3ca0_0000_0000_0000);
-const TWO_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
 const TWO_M75: f64 = f64::from_bits(0x3b40_0000_0000_0000);
 const TWO_M98: f64 = f64::from_bits(0x39d0_0000_0000_0000);
 const SIG_MASK: u64 = (1 << 52) - 1;
@@ -59,15 +58,20 @@ const ROOT_MOD_512: [u32; 256] = {
     table
 };
 
-const CUBE_RESIDUES_MOD_63: u64 = {
-    let mut mask = 0;
-    let mut i = 0;
-    while i < 63 {
-        mask |= 1 << ((i * i * i) % 63);
+const fn cube_residue_mask(m: u64) -> u64 {
+    let mut mask = 0u64;
+    let mut i = 0u64;
+    while i < m {
+        mask |= 1u64 << ((i * i * i) % m);
         i += 1;
     }
     mask
-};
+}
+
+const CUBE_RESIDUES_MOD_63: u64 = cube_residue_mask(63);
+const CUBE_RESIDUES_MOD_61: u64 = cube_residue_mask(61);
+const CUBE_RESIDUES_MOD_37: u64 = cube_residue_mask(37);
+const CUBE_RESIDUES_MOD_19: u64 = cube_residue_mask(19);
 
 #[cold]
 #[inline(never)]
@@ -93,7 +97,10 @@ pub fn cbrt(x: f64) -> f64 {
     dispatch_fma!(cbrt_impl, cbrt_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn cbrt_fma(x: f64) -> f64 {
     cbrt_impl::<true>(x)
@@ -124,18 +131,23 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
     let it = e % 3;
 
     // An exact cube has an exponent divisible by three after removing
-    // all powers of two. The exponent of the odd significand is
-    // e - 4147 + zeros, so it + zeros must be 1 modulo 3.
+    // all powers of two (so it + zeros == 1 mod 3), and its odd significand
+    // must be a cubic residue modulo every integer. Combining three branchless
+    // residue checks with the exponent check into one unlikely branch avoids
+    // hot-path branch mispredictions and drops false positives to ~0.57%.
     const CUBE_EXPONENTS: u64 = 0x2492_4924_9249_2492;
     let significand = (1 << 52) | mant;
     let zeros = significand.trailing_zeros();
-    if (CUBE_EXPONENTS >> (it + zeros)) & 1 != 0 {
-        let odd = significand >> zeros;
-        if (CUBE_RESIDUES_MOD_63 >> (odd % 63)) & 1 != 0 {
-            let exponent = e as i32 - 4147 + zeros as i32;
-            if let Some(exact) = exact_cube(odd, exponent, sign) {
-                return exact;
-            }
+    let odd = significand >> zeros;
+    let maybe_cube = ((CUBE_EXPONENTS >> (it + zeros))
+        & (CUBE_RESIDUES_MOD_63 >> (odd % 63))
+        & (CUBE_RESIDUES_MOD_61 >> (odd % 61))
+        & (CUBE_RESIDUES_MOD_37 >> (odd % 37)))
+        & 1;
+    if maybe_cube != 0 && (CUBE_RESIDUES_MOD_19 >> (odd % 19)) & 1 != 0 {
+        let exponent = e as i32 - 4147 + zeros as i32;
+        if let Some(exact) = exact_cube(odd, exponent, sign) {
+            return exact;
         }
     }
 
@@ -179,22 +191,12 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
     const WINDOW: u64 = 1 << 31;
     let offset = (ady + WINDOW) & ((1 << 51) - 1);
     if ady < TWO_M75.to_bits() || offset <= 2 * WINDOW {
-        (y1, dy) = cbrt_hard_case::<HW>(y1, zz, rr, sign);
+        y1 = cbrt_hard_case::<HW>(y1, zz, rr, sign);
     }
 
-    let mut cvt3 = y1.to_bits();
-    cvt3 = cvt3.wrapping_add((et.wrapping_sub(342).wrapping_sub(1023) as u64) << 52);
-    // The low 34 bits of y1 within 2^30 of a multiple of 2^34 (either side:
-    // m1 is all ones when m0 is just below one): y1 may be an exact cube
-    // root carrying a rounding error, so snap it to the 2^16 grid.
-    let m0 = cvt3 << 30;
-    let m1 = ((m0 as i64) >> 63) as u64;
-    if (m0 ^ m1) <= (1 << 30) {
-        let cvt4 = (y1.to_bits() + (1 << 15)) & 0xffff_ffff_ffff_0000;
-        if ((f64::from_bits(cvt4) - y1) - dy).abs() < TWO_M60 || zz.abs() == 1.0 {
-            cvt3 = (cvt3 + (1 << 15)) & 0xffff_ffff_ffff_0000;
-        }
-    }
+    let cvt3 = y1
+        .to_bits()
+        .wrapping_add((et.wrapping_sub(342).wrapping_sub(1023) as u64) << 52);
     f64::from_bits(cvt3)
 }
 
@@ -202,7 +204,7 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
 /// close to a rounding boundary (for the current rounding mode).
 #[cold]
 #[inline(never)]
-fn cbrt_hard_case<const HW: bool>(y1: f64, zz: f64, rr: f64, sign: u64) -> (f64, f64) {
+fn cbrt_hard_case<const HW: bool>(y1: f64, zz: f64, rr: f64, sign: u64) -> f64 {
     let mode = rounding_mode();
     let off = if mode == Rounding::Nearest {
         TWO_M53
@@ -210,9 +212,9 @@ fn cbrt_hard_case<const HW: bool>(y1: f64, zz: f64, rr: f64, sign: u64) -> (f64,
         0.0
     };
     let y2 = y1 * y1;
-    let y2l = mul_err::<HW>(y1, y1, y2);
+    let y2l = fma_t::<HW>(y1, y1, -y2);
     let y3 = y2 * y1;
-    let y3l = mul_err::<HW>(y1, y2, y3) + y1 * y2l;
+    let y3l = fma_t::<HW>(y1, y2, -y3) + y1 * y2l;
     let h = ((y3 - zz) + y3l) * rr;
     let mut dy = h * (y1 * U0);
     let y = y1 - dy;
@@ -251,7 +253,7 @@ fn cbrt_hard_case<const HW: bool>(y1: f64, zz: f64, rr: f64, sign: u64) -> (f64,
             }
         }
     }
-    (y1, dy)
+    y1
 }
 
 #[cfg(test)]

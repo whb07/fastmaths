@@ -101,7 +101,7 @@ fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
     let mut y2e = 0.0;
     let mut y1h = fasttwosum(y1e, y2v, &mut y2e);
     let mut t = (y1h).to_bits();
-    if (t & (!0u64 >> 12)) == 0 {
+    if t != 0 && (t & (!0u64 >> 12)) == 0 {
         let w = (y2e).to_bits();
         if ((w ^ t) >> 63) != 0 {
             t = t.wrapping_sub(1);
@@ -132,7 +132,10 @@ pub fn atanh(x: f64) -> f64 {
     dispatch_fma!(atanh_impl, atanh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn atanh_fma(x: f64) -> f64 {
     atanh_impl::<true>(x)

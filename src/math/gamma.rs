@@ -4774,7 +4774,7 @@ fn as_lgamma_asym_accurate<const HW: bool>(xh: f64, xl: &mut f64, e: &mut f64) -
     let mut l2x: f64;
 
     if xh < f64::from_bits(0x47b0000000000000) {
-        // 0x1p120
+        // 0x1p124
         let zh = 1.0 / xh;
         let dz = *xl * zh;
         let zl = (residual::<HW>(zh, xh, 1.0) - dz) * zh;
@@ -4943,7 +4943,9 @@ fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64, negative: bool) -> f64 {
         let correction = exp_l_corr::<HW>(eh, expm1(l), el);
         let mut sl = 0.0;
         let sh = fasttwosum(sign * eh, sign * correction, &mut sl);
-        if sh.abs() >= TWO_POW_M822 {
+        if sh.abs() > TWO_POW_M822
+            || (sh.abs() == TWO_POW_M822 && (sl == 0.0 || (sh < 0.0) == (sl < 0.0)))
+        {
             // Normal result: scaling back is exact.
             return sh * TWO_POW_M200;
         }
@@ -4973,7 +4975,7 @@ fn exp_dd_sum_tiny_safe<const HW: bool>(h: f64, l: f64, negative: bool) -> f64 {
                 k += step;
             }
         }
-        if k.abs() < ROUND_INT_SHIFT {
+        if k.abs() < ROUND_INT_SHIFT || !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
             raise_underflow();
         }
         // The product is exact. Preserve the sign if k rounded to zero.
@@ -5533,10 +5535,7 @@ fn as_lgamma_accurate_dd<const HW: bool>(mut x: f64) -> (f64, f64) {
         fl = fasttwosum(fl, fll, &mut fll);
         let mut e = 0.0;
         fasttwosum(fh, 2.0 * fl, &mut e);
-        if e == 0.0
-            && (1.0 + f64::from_bits(0x3c90000000000000))
-                == (1.0 - f64::from_bits(0x3c90000000000000))
-        {
+        if e == 0.0 && rounds_to_nearest() {
             fl *= 1.0 + copysign(f64::from_bits(0x3cb0000000000000), fl) * copysign(1.0, fll);
         }
     } else if x < f64::from_bits(0x3fd0000000000000) {
@@ -5551,10 +5550,7 @@ fn as_lgamma_accurate_dd<const HW: bool>(mut x: f64) -> (f64, f64) {
         fl = twosum(fll, fl, &mut fll);
         let mut e = 0.0;
         fasttwosum(fh, 2.0 * fl, &mut e);
-        if e == 0.0
-            && (1.0 + f64::from_bits(0x3c90000000000000))
-                == (1.0 - f64::from_bits(0x3c90000000000000))
-        {
+        if e == 0.0 && rounds_to_nearest() {
             fl *= 1.0 + copysign(f64::from_bits(0x3cb0000000000000), fl) * copysign(1.0, fll);
         }
     } else {
@@ -6034,7 +6030,7 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
 
             lh = fastsum(lh, ll, LGAMMA_ASYM_C[0][0], LGAMMA_ASYM_C[0][1], &mut ll);
             let correction = if ax < f64::from_bits(0x47b0000000000000) {
-                // 0x1p100
+                // 0x1p124
                 let zh = 1.0 / ax;
                 let z2h = zh * zh;
                 let z4h = z2h * z2h;
@@ -6109,13 +6105,20 @@ fn ieee754_lgamma_r<const HW: bool>(x: f64, signgamp: &mut i32) -> f64 {
     }
     ub
 }
-/// ln|Gamma(x)|.
+/// Natural logarithm of `|Gamma(x)|`.
+///
+/// At non-positive integers (`0, -1, -2, ...`), returns `+∞` and raises
+/// `DIVBYZERO`. Unlike C's `lgamma_r`, this function does not return or set
+/// `signgam`.
 #[inline]
 pub fn lgamma(x: f64) -> f64 {
     dispatch_fma!(lgamma_impl, lgamma_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn lgamma_fma(x: f64) -> f64 {
     lgamma_impl::<true>(x)
@@ -6183,7 +6186,10 @@ pub fn tgamma(x: f64) -> f64 {
     dispatch_fma!(tgamma_impl, tgamma_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn tgamma_fma(x: f64) -> f64 {
     tgamma_impl::<true>(x)

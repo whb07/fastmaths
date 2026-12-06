@@ -22,7 +22,10 @@ pub fn log1p(x: f64) -> f64 {
     dispatch_fma!(log1p_impl, log1p_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn log1p_fma(x: f64) -> f64 {
     log1p_impl::<true>(x)

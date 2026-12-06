@@ -14,7 +14,10 @@
 /// otherwise.
 macro_rules! dispatch_fma {
     ($impl:ident, $fma:ident, $($arg:expr),*) => {{
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(any(
+            target_arch = "x86_64",
+            all(target_arch = "x86", target_feature = "sse2")
+        ))]
         if super::fma_available() {
             // SAFETY: fma_available() checked that the CPU supports FMA.
             return unsafe { $fma($($arg),*) };
@@ -110,7 +113,7 @@ pub use fmin::fmin;
 pub use fmod::fmod;
 pub use gamma::{lgamma, tgamma};
 pub use hypot::hypot;
-pub use ilogb::ilogb;
+pub use ilogb::{FP_ILOGB0, FP_ILOGBNAN, ilogb};
 pub use log::ln;
 pub use log1p::log1p;
 pub use log2::log2;
@@ -151,7 +154,11 @@ pub(crate) use rounding::nearbyint_bits;
 
 // ========= bit helpers =========
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2"),
+    target_arch = "aarch64"
+))]
 use arch::fma_hw;
 
 #[inline(always)]
@@ -165,7 +172,11 @@ fn f64_to_bits(x: f64) -> u64 {
 
 #[inline(always)]
 fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
     if fma_available() {
         // SAFETY: fma_available() checked that the CPU supports FMA.
         return unsafe { fma_hw(a, b, c) };
@@ -177,11 +188,15 @@ fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
 ///
 /// A compile-time constant when the target guarantees FMA (aarch64, or x86
 /// built with the `fma` target feature, e.g. `-C target-cpu=native` or
-/// `x86-64-v3`). On other x86 builds it is detected at run time (once), so a
-/// generic build never executes FMA instructions on CPUs without them.
-/// The `soft-fma` feature forces the software paths. Other targets have no
-/// hardware FMA path, so there is nothing to ask.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+/// `x86-64-v3`). On other x86 builds with SSE2 it is detected at run time
+/// (once), so a generic build never executes FMA instructions on CPUs without
+/// them. The `soft-fma` feature forces the software paths. Other targets have
+/// no hardware FMA path, so there is nothing to ask.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2"),
+    target_arch = "aarch64"
+))]
 #[inline(always)]
 fn fma_available() -> bool {
     if cfg!(feature = "soft-fma") {
@@ -191,7 +206,10 @@ fn fma_available() -> bool {
     {
         true
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
     {
         cfg!(target_feature = "fma") || arch::fma_detected()
     }
@@ -290,17 +308,13 @@ pub(crate) fn floor_f64(x: f64) -> f64 {
     if e == 0x7ff {
         return x + x; // inf, or NaN quieted
     }
-    if e == 0 {
-        // |x| < 2^-1022: +-0 are returned unchanged (floor(-0) = -0).
+    let j0 = e - 1023;
+    if j0 < 0 {
+        // |x| < 1: +-0 are returned unchanged (floor(-0) = -0).
         if (u << 1) == 0 {
             return x;
         }
         return if sx == 1 { -1.0 } else { 0.0 };
-    }
-    let j0 = e - 1023;
-    if j0 < 0 {
-        // |x| < 1
-        return if sx == 1 && x != 0.0 { -1.0 } else { 0.0 };
     }
     if j0 >= 52 {
         return x;

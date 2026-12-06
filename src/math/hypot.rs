@@ -198,15 +198,14 @@ fn kernel_tiny<const HW: bool>(ax: f64, ay: f64) -> f64 {
         return (h + c) * SCALE; // a normal result: the scaling is exact
     }
     // s = h rounded to the grid; e = h - (s - C) and v - s are exact.
+    // Exact norms and the tininess boundary have already returned above, so
+    // any result reaching this subnormal path is inexact and must raise
+    // UNDERFLOW (since (v - C) * SCALE is exact).
     let s = C + h;
     let e = h - (s - C);
     let t = e + c;
     let v = s + t;
-    if t != v - s {
-        // Inexact: (v - C) * SCALE below is exact and would not raise
-        // UNDERFLOW (nor INEXACT, if nothing before did).
-        super::utils::raise_underflow();
-    }
+    super::utils::raise_underflow();
     (v - C) * SCALE
 }
 
@@ -286,7 +285,10 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     dispatch_fma!(hypot_impl, hypot_fma, x, y)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn hypot_fma(x: f64, y: f64) -> f64 {
     hypot_impl::<true>(x, y)
@@ -340,9 +342,10 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
     // ulp(ax)/2 does (to ax, or to its successor rounding up; ay == 0 gives
     // ax exactly). A computed correction, ~2^-53 relative, could land on the
     // wrong side of ax there in the directed modes.
+    let min_pos = |a: f64, b: f64| if a < b { a } else { b };
     if ax > LARGE_VAL {
         if ay <= ax * R27 {
-            return ax + f64::min(ay, ax * EPS60);
+            return ax + min_pos(ay, ax * EPS60);
         }
         let (ax, ay) = (ax * SCALE, ay * SCALE);
         if let Some(norm) = exact_norm(ax.to_bits(), ay.to_bits()) {
@@ -352,7 +355,7 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
     }
     if ay < TINY_VAL {
         if ax > TINY_VAL * TWO29 {
-            return ax + f64::min(ay, ax * EPS60); // ay < 2^-29 ax
+            return ax + min_pos(ay, ax * EPS60); // ay < 2^-29 ax
         }
         // In the scaled domain, where ay is normal (rounding up, to the
         // successor of ax there, which the scaling takes to its successor in
@@ -365,14 +368,14 @@ fn hypot_special<const HW: bool>(x: f64, y: f64, ix: u64, iy: u64) -> f64 {
                 // range. The scaling can be exact, so raise the flags.
                 super::utils::raise_underflow();
             }
-            return (axs + f64::min(ays, axs * EPS60)) * SCALE;
+            return (axs + min_pos(ays, axs * EPS60)) * SCALE;
         }
         return kernel_tiny::<HW>(axs, ays);
     }
     if !UNORDERED_KERNEL && ay > ax * R27 {
         return kernel::<HW, true>(ax, ay);
     }
-    ax + f64::min(ay, ax * EPS60)
+    ax + min_pos(ay, ax * EPS60)
 }
 
 /// Both legs are nonzero integers below 2^51 in units of 2^-1074.

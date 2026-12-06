@@ -50,7 +50,8 @@ pub(super) fn reduction(mut x: u64, mut e: u32, y: u64) -> u64 {
 fn shl_mod(x: u64, s: u32, y: u64) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        super::remquo::div_shifted_wide(x, s, y).1
+        // SAFETY: `x < y`, `y != 0`, and `s <= 63 <= 64`.
+        unsafe { super::remquo::div_shifted_wide(x, s, y).1 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

@@ -2,7 +2,10 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 mod x86;
 
 #[cfg(any(
@@ -11,11 +14,17 @@ mod x86;
 ))]
 pub(crate) use x86::inexact_is_masked_and_set;
 #[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ),
     not(target_feature = "sse4.1")
 ))]
 pub(crate) use x86::sse41_detected;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 pub(crate) use x86::{fma_detected, fma_hw, fma_hw_with_flags};
 
 #[cfg(target_arch = "aarch64")]

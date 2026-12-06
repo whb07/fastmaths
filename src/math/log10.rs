@@ -9,7 +9,10 @@ pub fn log10(x: f64) -> f64 {
     dispatch_fma!(log10_impl, log10_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn log10_fma(x: f64) -> f64 {
     log10_impl::<true>(x)

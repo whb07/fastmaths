@@ -74,7 +74,10 @@ fn tan_large_soft<const DIR: bool>(x: f64, ax: u64) -> f64 {
     tan_large_body::<false, DIR>(x, ax)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -95,7 +98,10 @@ fn tan_directed_soft(x: f64) -> f64 {
     tan_impl::<false, true>(x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -114,11 +120,17 @@ fn tan_directed_hw(x: f64) -> f64 {
 fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax < TINY_LIMIT {
+        if ax != 0 && ax < f64::MIN_POSITIVE.to_bits() {
+            super::utils::raise_underflow();
+        }
         return x;
     }
     if ax >= FAST_LIMIT {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { tan_large_fma::<DIR>(x, ax) };
             #[cfg(target_arch = "aarch64")]
@@ -128,7 +140,10 @@ fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     }
     if !DIR && !rounds_to_nearest() {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { tan_directed_fma(x) };
             #[cfg(target_arch = "aarch64")]
@@ -140,7 +155,10 @@ fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     eval_tan64::<HW, DIR>(k, r, dr)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn tan_fma(x: f64) -> f64 {
     tan_impl::<true, false>(x)

@@ -104,7 +104,10 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     dispatch_fma!(atan2_common, atan2_common_fma, y, x, ex)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn atan2_common_fma(y: f64, x: f64, ex: i32) -> f64 {
     atan2_common::<true>(y, x, ex)

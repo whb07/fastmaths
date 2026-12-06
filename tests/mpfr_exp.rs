@@ -18,15 +18,7 @@ struct LibmFns {
 fn glibc_exp_opt() -> Option<LibmFns> {
     let path = env::var("FASTMATHS_GLIBC_LIBM")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            let default = "/tmp/maths/glibc-build/math/libm.so";
-            if std::path::Path::new(default).exists() {
-                Some(default.to_string())
-            } else {
-                None
-            }
-        })?;
+        .filter(|v| !v.trim().is_empty())?;
 
     let lib = unsafe { libloading::Library::new(&path) }
         .unwrap_or_else(|err| panic!("load glibc {path:?}: {err}"));

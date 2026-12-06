@@ -353,7 +353,10 @@ fn sin_large_soft<const DIR: bool>(x: f64, ax: u64) -> f64 {
     sin_large_body::<false, DIR>(x, ax)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -374,7 +377,10 @@ fn sin_directed_soft(x: f64) -> f64 {
     sin_impl::<false, true>(x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -393,11 +399,17 @@ fn sin_directed_hw(x: f64) -> f64 {
 fn sin_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax < 0x3e50_0000_0000_0000 {
+        if ax != 0 && ax < f64::MIN_POSITIVE.to_bits() {
+            super::utils::raise_underflow();
+        }
         return x;
     }
     if ax >= FAST_LIMIT {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { sin_large_fma::<DIR>(x, ax) };
             #[cfg(target_arch = "aarch64")]
@@ -407,7 +419,10 @@ fn sin_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     }
     if !DIR && !rounds_to_nearest() {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { sin_directed_fma(x) };
             #[cfg(target_arch = "aarch64")]
@@ -419,7 +434,10 @@ fn sin_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     eval_sin64::<HW, DIR>(k, r, dr)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn sin_fma(x: f64) -> f64 {
     sin_impl::<true, false>(x)
@@ -453,7 +471,10 @@ fn cos_large_soft<const DIR: bool>(x: f64, ax: u64) -> f64 {
     cos_large_body::<false, DIR>(x, ax)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -474,7 +495,10 @@ fn cos_directed_soft(x: f64) -> f64 {
     cos_impl::<false, true>(x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -497,7 +521,10 @@ fn cos_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     }
     if ax >= FAST_LIMIT {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { cos_large_fma::<DIR>(x, ax) };
             #[cfg(target_arch = "aarch64")]
@@ -507,7 +534,10 @@ fn cos_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     }
     if !DIR && !rounds_to_nearest() {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { cos_directed_fma(x) };
             #[cfg(target_arch = "aarch64")]
@@ -519,7 +549,10 @@ fn cos_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
     eval_sin64::<HW, DIR>(k.wrapping_add(32), r, dr)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn cos_fma(x: f64) -> f64 {
     cos_impl::<true, false>(x)
@@ -558,7 +591,10 @@ fn sincos_large_soft<const DIR: bool>(x: f64, ax: u64) -> (f64, f64) {
     sincos_large_body::<false, DIR>(x, ax)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -579,7 +615,10 @@ fn sincos_directed_soft(x: f64) -> (f64, f64) {
     sincos_impl::<false, true>(x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "fma")]
@@ -598,12 +637,18 @@ fn sincos_directed_hw(x: f64) -> (f64, f64) {
 fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax < 0x3e50_0000_0000_0000 {
+        if ax != 0 && ax < f64::MIN_POSITIVE.to_bits() {
+            super::utils::raise_underflow();
+        }
         let c = if ax < 0x3e40_0000_0000_0000 {
             1.0
         } else {
             if !DIR && !rounds_to_nearest() {
                 if HW {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                    #[cfg(any(
+                        target_arch = "x86_64",
+                        all(target_arch = "x86", target_feature = "sse2")
+                    ))]
                     // SAFETY: HW is true only when FMA is available.
                     return unsafe { sincos_directed_fma(x) };
                     #[cfg(target_arch = "aarch64")]
@@ -617,7 +662,10 @@ fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
     }
     if ax >= FAST_LIMIT {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { sincos_large_fma::<DIR>(x, ax) };
             #[cfg(target_arch = "aarch64")]
@@ -627,7 +675,10 @@ fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
     }
     if !DIR && !rounds_to_nearest() {
         if HW {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "x86", target_feature = "sse2")
+            ))]
             // SAFETY: HW is true only when FMA is available.
             return unsafe { sincos_directed_fma(x) };
             #[cfg(target_arch = "aarch64")]
@@ -643,7 +694,10 @@ fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
     (s, c)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn sincos_fma(x: f64) -> (f64, f64) {
     sincos_impl::<true, false>(x)

@@ -39,7 +39,10 @@ pub fn sinh(x: f64) -> f64 {
     dispatch_fma!(sinh_impl, sinh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn sinh_fma(x: f64) -> f64 {
     sinh_impl::<true>(x)

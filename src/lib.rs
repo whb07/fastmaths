@@ -63,7 +63,7 @@ mod tests {
     type ApproxRef = f64;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
     use std::format;
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
     use std::path::Path;
     use std::string::String;
     #[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
@@ -127,11 +127,15 @@ mod tests {
     /// Representable values between a and b (adjacent values: 1; +0 and
     /// -0: 1).
     fn ulp_steps_between(a: f64, b: f64) -> u128 {
-        let key = |v: f64| {
+        let key = |v: f64| -> i128 {
             let u = v.to_bits() as i64;
-            if u < 0 { i64::MIN - u } else { u }
+            if u < 0 {
+                i128::from(i64::MIN) - i128::from(u) - 1
+            } else {
+                i128::from(u)
+            }
         };
-        (i128::from(key(a)) - i128::from(key(b))).unsigned_abs()
+        (key(a) - key(b)).unsigned_abs()
     }
 
     /// sin, cos, tan and the halves of sincos, by name.
@@ -289,6 +293,9 @@ mod tests {
 
     #[cfg(feature = "mpfr")]
     fn mpfr_scalbln_f64(x: f64, n: i64) -> f64 {
+        if !x.is_finite() || x == 0.0 {
+            return x + x;
+        }
         if n > i32::MAX as i64 {
             return if x.is_sign_negative() {
                 f64::NEG_INFINITY
@@ -837,7 +844,7 @@ mod tests {
         // rounds like the bound in every mode (overflow, or below half the
         // smallest subnormal).
         let y = m * 2.0;
-        let k = (i64::from(e) - 1 + n).clamp(-1200, 2000) as i32;
+        let k = (i64::from(e) - 1).saturating_add(n).clamp(-1200, 2000) as i32;
         if k > 1023 {
             y * pow2(1023) * pow2(k - 1023)
         } else if k >= -1022 {
@@ -1470,6 +1477,13 @@ mod tests {
                 "{context}: expected {expected:?}, got {actual:?} (zero sign)"
             );
             return;
+        }
+        if actual == 0.0 || expected == 0.0 {
+            assert_eq!(
+                actual.is_sign_negative(),
+                expected.is_sign_negative(),
+                "{context}: expected {expected:?}, got {actual:?} (sign mismatch near zero)"
+            );
         }
         if actual == expected {
             return;
@@ -2514,14 +2528,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn glibc_for_test(enable_var: &str) -> Option<Library> {
         std::env::var_os(enable_var)?;
-        let path = std::env::var_os("FASTMATHS_GLIBC_LIBM").unwrap_or_else(|| {
-            let local = Path::new("/tmp/maths/glibc-build/math/libm.so");
-            if local.exists() {
-                local.into()
-            } else {
-                "libm.so.6".into()
-            }
-        });
+        let path = std::env::var_os("FASTMATHS_GLIBC_LIBM").unwrap_or_else(|| "libm.so.6".into());
         Some(
             unsafe { Library::new(&path) }
                 .unwrap_or_else(|err| panic!("load glibc {path:?}: {err}")),
@@ -4297,6 +4304,12 @@ mod tests {
             -745.0,
             800.0,
             -800.0,
+            -310.0,
+            -323.5,
+            -330.0,
+            -349.0,
+            -1023.5,
+            -1074.5,
             1e22,
             4_503_599_627_370_495.5,
             9.2e18,
@@ -4343,13 +4356,29 @@ mod tests {
         }
 
         const HARD: u32 = 0b1_1101; // INVALID, DIVBYZERO, OVERFLOW, UNDERFLOW
+        const UNDERFLOW: u32 = 0b1_0000;
         const INEXACT: u32 = 0b10_0000;
         let mut bad = Vec::new();
         let mut cmp = |name: &str, exact: bool, args: String, ours: u32, theirs: u32| {
             let extra_hard = ours & HARD & !theirs;
+            // Also catch missing hard flags (INVALID, DIVBYZERO, OVERFLOW,
+            // UNDERFLOW), allowing only functions where fastmaths produced an
+            // exact subnormal (no INEXACT) on inputs where glibc raises a
+            // spurious UNDERFLOW (exact subnormal powers in exp2/pow, or exact
+            // cubes in cbrt).
+            let exact_subnormal = matches!(name, "exp2" | "pow" | "cbrt") && (ours & INEXACT == 0);
+            let missing_hard = (theirs & HARD & !ours)
+                & if exact_subnormal {
+                    !UNDERFLOW
+                } else {
+                    u32::MAX
+                };
             let extra_inexact = exact && ours & INEXACT != 0 && theirs & INEXACT == 0;
             let require_all = matches!(name, "fma" | "nextafter" | "ldexp" | "scalbn" | "scalbln");
-            if (extra_hard != 0 || extra_inexact || (require_all && ours != theirs))
+            if (extra_hard != 0
+                || missing_hard != 0
+                || extra_inexact
+                || (require_all && ours != theirs))
                 && bad.len() < 40
             {
                 bad.push(format!("{name}({args}): ours {ours:#x}, glibc {theirs:#x}"));
@@ -4678,7 +4707,7 @@ mod tests {
                         continue;
                     }
                     let (fa, fb) = (f(a), f(b));
-                    if (dir > 0 && fb < fa) || (dir < 0 && fb > fa) {
+                    if fa.is_nan() || fb.is_nan() || (dir > 0 && fb < fa) || (dir < 0 && fb > fa) {
                         bad.push(format!("{name}: f({a:e}) = {fa:e}, f({b:e}) = {fb:e}"));
                     }
                 }
@@ -8475,6 +8504,302 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ilogb_constants_are_public_and_match_results() {
+        assert_eq!(fastmaths::ilogb(0.0), fastmaths::FP_ILOGB0);
+        assert_eq!(fastmaths::ilogb(-0.0), fastmaths::FP_ILOGB0);
+        assert_eq!(fastmaths::ilogb(f64::NAN), fastmaths::FP_ILOGBNAN);
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn tanh_directed_rounding_audit_regressions() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        // Audit F2 reproducer: ~2^-14 in FE_UPWARD previously erred by 1.500 ULP.
+        let repro = f64::from_bits(0x3f10_001c_ca98_fec4);
+        for x in [repro, -repro] {
+            let want = Float::with_val(MPFR_PREC, x).tanh();
+            for (mode, round) in [
+                (FE_TONEAREST, Round::Nearest),
+                (FE_DOWNWARD, Round::Down),
+                (FE_UPWARD, Round::Up),
+                (FE_TOWARDZERO, Round::Zero),
+            ] {
+                let got = with_rounding_mode(mode, || fastmaths::tanh(black_box(x)));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_f64_round(round).to_bits(),
+                    "tanh({:#018x}) mode {mode:#x}",
+                    x.to_bits()
+                );
+            }
+        }
+
+        // Sweep both tiny/medium series region [2^-55, 2^-13) and exp-reduction
+        // region [0.25, 19.06) in all 4 rounding modes against MPFR.
+        let mut xs = vec![
+            pow2(-55),
+            pow2(-27).next_down(),
+            pow2(-27),
+            pow2(-27).next_up(),
+            pow2(-13).next_down(),
+            pow2(-13),
+            pow2(-13).next_up(),
+            0.25f64.next_down(),
+            0.25,
+            0.25f64.next_up(),
+            0.5,
+            1.0,
+            19.06,
+        ];
+        let mut state = 0x7461_6e68_f200_0001u64;
+        for _ in 0..800 {
+            let u = rand_f64_unit(&mut state);
+            xs.push(pow2(-55) * pow2(42).powf(u));
+            let v = rand_f64_unit(&mut state);
+            xs.push(0.25 + v * 18.85);
+        }
+        for mag in xs {
+            for x in [mag, -mag] {
+                let want = mpfr_tanh(x);
+                for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                    let got = with_rounding_mode(mode, || fastmaths::tanh(black_box(x)));
+                    assert!(
+                        want.within(got, 1.0),
+                        "tanh({:#018x}) mode {mode:#x}: err {:.4} ULP",
+                        x.to_bits(),
+                        want.error(got)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn exp2_and_exp10_subnormal_underflow_flags() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for x in [-1023.0, -1074.0] {
+                let (got, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::exp2(black_box(x))));
+                assert_eq!(got, pow2(x as i32), "exp2({x}) mode {mode:#x}");
+                assert_eq!(flags, 0, "exp2({x}) mode {mode:#x} exact flags");
+            }
+            for x in [-1023.5, -1_074.999_999_999_999_8, -1100.0] {
+                let (_, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::exp2(black_box(x))));
+                assert_eq!(
+                    flags,
+                    underflow | inexact,
+                    "exp2({x:e}) mode {mode:#x} flags"
+                );
+            }
+            for x in [
+                -310.0,
+                f64::from_bits(0xc074_39b7_46e3_6b52), // just above RN threshold 2^-1075
+                f64::from_bits(0xc074_39b7_46e3_6b53), // largest f64 with 10^x < 2^-1075
+                -330.0,
+                -349.0,
+            ] {
+                let (_, flags) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::exp10(black_box(x))));
+                assert_eq!(
+                    flags,
+                    underflow | inexact,
+                    "exp10({x:e}) mode {mode:#x} flags"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn constant_folded_directed_rounding_asin_and_erf() {
+        use crate::math::test_fenv::with_ieee_flags;
+
+        #[cfg(target_arch = "x86_64")]
+        let inexact = 1 << 5;
+        #[cfg(target_arch = "aarch64")]
+        let inexact = 1 << 4;
+
+        // Deliberately pass literal constants WITHOUT black_box to catch
+        // compile-time constant folding of rounding-sensitive expressions.
+        let pio2_lo = FRAC_PI_2;
+        let pio2_hi = FRAC_PI_2.next_up();
+        let one_lo = 1.0f64.next_down();
+        for (mode, asin_pos, asin_neg, erf_pos, erf_neg) in [
+            (FE_TONEAREST, pio2_lo, -pio2_lo, 1.0, -1.0),
+            (FE_DOWNWARD, pio2_lo, -pio2_hi, one_lo, -1.0),
+            (FE_UPWARD, pio2_hi, -pio2_lo, 1.0, -one_lo),
+            (FE_TOWARDZERO, pio2_lo, -pio2_lo, one_lo, -one_lo),
+        ] {
+            let (ap, f1) = with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::asin(1.0)));
+            let (an, f2) = with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::asin(-1.0)));
+            let (ep, f3) = with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::erf(10.0)));
+            let (en, f4) = with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::erf(-10.0)));
+            assert_eq!(ap.to_bits(), asin_pos.to_bits(), "asin(1.0) mode {mode:#x}");
+            assert_eq!(
+                an.to_bits(),
+                asin_neg.to_bits(),
+                "asin(-1.0) mode {mode:#x}"
+            );
+            assert_eq!(ep.to_bits(), erf_pos.to_bits(), "erf(10.0) mode {mode:#x}");
+            assert_eq!(en.to_bits(), erf_neg.to_bits(), "erf(-10.0) mode {mode:#x}");
+            assert_eq!(f1, inexact, "asin(1.0) flags mode {mode:#x}");
+            assert_eq!(f2, inexact, "asin(-1.0) flags mode {mode:#x}");
+            assert_eq!(f3, inexact, "erf(10.0) flags mode {mode:#x}");
+            assert_eq!(f4, inexact, "erf(-10.0) flags mode {mode:#x}");
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn trig_subnormal_raises_underflow_and_inexact() {
+        use crate::math::test_fenv::with_ieee_flags;
+        use core::hint::black_box;
+
+        #[cfg(target_arch = "x86_64")]
+        let (underflow, inexact) = (1 << 4, 1 << 5);
+        #[cfg(target_arch = "aarch64")]
+        let (underflow, inexact) = (1 << 3, 1 << 4);
+
+        let subs = [
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            -f64::from_bits(0x000f_ffff_ffff_ffff),
+        ];
+        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+            for z in [0.0, -0.0] {
+                let (s, fs) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::sin(black_box(z))));
+                let (t, ft) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::tan(black_box(z))));
+                let ((sc_s, sc_c), fsc) = with_rounding_mode(mode, || {
+                    with_ieee_flags(|| fastmaths::sincos(black_box(z)))
+                });
+                assert_eq!(s.to_bits(), z.to_bits());
+                assert_eq!(t.to_bits(), z.to_bits());
+                assert_eq!(sc_s.to_bits(), z.to_bits());
+                assert_eq!(sc_c.to_bits(), 1.0f64.to_bits());
+                assert_eq!(fs, 0);
+                assert_eq!(ft, 0);
+                assert_eq!(fsc, 0);
+            }
+            for x in subs {
+                let (s, fs) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::sin(black_box(x))));
+                let (t, ft) =
+                    with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::tan(black_box(x))));
+                let ((sc_s, sc_c), fsc) = with_rounding_mode(mode, || {
+                    with_ieee_flags(|| fastmaths::sincos(black_box(x)))
+                });
+                assert_eq!(s.to_bits(), x.to_bits(), "sin({x:e}) mode {mode:#x}");
+                assert_eq!(t.to_bits(), x.to_bits(), "tan({x:e}) mode {mode:#x}");
+                assert_eq!(
+                    sc_s.to_bits(),
+                    x.to_bits(),
+                    "sincos.0({x:e}) mode {mode:#x}"
+                );
+                assert_eq!(
+                    sc_c.to_bits(),
+                    1.0f64.to_bits(),
+                    "sincos.1({x:e}) mode {mode:#x}"
+                );
+                assert_eq!(fs, underflow | inexact, "sin({x:e}) flags mode {mode:#x}");
+                assert_eq!(ft, underflow | inexact, "tan({x:e}) flags mode {mode:#x}");
+                assert_eq!(
+                    fsc,
+                    underflow | inexact,
+                    "sincos({x:e}) flags mode {mode:#x}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "mpfr",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn directed_rounding_fdim_and_remquo() {
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        let fdim_cases = [
+            (1.0, 2.0),
+            (2.0, 1.0),
+            (1.0, f64::from_bits(1)),
+            (f64::MAX, -f64::MAX),
+            (-f64::MAX, f64::MAX),
+            (5.3, 2.1),
+            (-2.1, -5.3),
+            (1e-308, -1e-308),
+            (0.0, -0.0),
+            (-0.0, 0.0),
+        ];
+        for (mode, round) in [
+            (FE_TONEAREST, Round::Nearest),
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ] {
+            for &(x, y) in &fdim_cases {
+                let got = with_rounding_mode(mode, || fastmaths::fdim(black_box(x), black_box(y)));
+                let expected = if x > y {
+                    let mut diff = Float::with_val(2400, x);
+                    diff -= Float::with_val(2400, y);
+                    diff.to_f64_round(round)
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "fdim({x:e}, {y:e}) mode {mode:#x}"
+                );
+            }
+            for &(x, y) in &remquo_inputs() {
+                if !x.is_finite() || !y.is_finite() || y == 0.0 {
+                    continue;
+                }
+                let (got_r, got_q) =
+                    with_rounding_mode(mode, || fastmaths::remquo(black_box(x), black_box(y)));
+                let (exp_r, exp_q) = remquo_reference(x, y);
+                assert_bits_eq(
+                    got_r,
+                    exp_r,
+                    &format!("remquo({x:e}, {y:e}) mode {mode:#x}"),
+                );
+                assert_eq!(got_q, exp_q, "remquo({x:e}, {y:e}) quotient mode {mode:#x}");
+            }
+        }
+    }
+
     use proptest::prelude::*;
     use proptest::strategy::BoxedStrategy;
 
@@ -8905,9 +9230,12 @@ mod tests {
 
     fn ptest_expm1_inputs() -> BoxedStrategy<f64> {
         let mid = -50.0..50.0_f64;
+        let wide = -710.0..710.0_f64;
         prop_oneof![
-            5 => mid,
-            3 => tiny_signed(),
+            4 => mid,
+            2 => wide,
+            2 => tiny_signed(),
+            1 => around(EXP_OVERFLOW, 128),
             1 => ulp_steps(-50.0, 256, true),
             1 => ulp_steps(50.0, 256, false),
         ]
@@ -8915,12 +9243,13 @@ mod tests {
     }
 
     fn ptest_exp10_inputs() -> BoxedStrategy<f64> {
-        let wide = -308.0..308.0_f64;
+        let wide = -325.0..309.0_f64;
         let mid = -10.0..10.0_f64;
         prop_oneof![
             4 => wide,
             2 => mid,
             2 => tiny_signed(),
+            1 => around(-323.607_245_338_779_8, 256),
             1 => ulp_steps(-308.0, 256, true),
             1 => ulp_steps(308.0, 256, false),
         ]
@@ -8985,6 +9314,7 @@ mod tests {
     fn ptest_trig_inputs() -> BoxedStrategy<f64> {
         let mid = -1.0e6..1.0e6_f64;
         let large = -1.0e20..1.0e20_f64;
+        let huge = normal_f64_with_exp(65, F64_EXP_MAX);
         let near_half_pi = (
             -1_000_000i32..=1_000_000i32,
             1u32..=NEAR_ONE_MAX_POW,
@@ -8998,6 +9328,7 @@ mod tests {
         prop_oneof![
             4 => mid,
             2 => large,
+            2 => huge,
             2 => near_half_pi,
             1 => tiny_signed(),
             1 => Just(0.0),
@@ -9007,6 +9338,8 @@ mod tests {
 
     fn ptest_tan_inputs() -> BoxedStrategy<f64> {
         let mid = -1.0e6..1.0e6_f64;
+        let large = -1.0e20..1.0e20_f64;
+        let huge = normal_f64_with_exp(65, F64_EXP_MAX);
         let near_singular = (
             -300_000i32..=300_000i32,
             1u32..=NEAR_ONE_MAX_POW,
@@ -9019,6 +9352,8 @@ mod tests {
             });
         prop_oneof![
             4 => mid,
+            2 => large,
+            2 => huge,
             2 => near_singular,
             2 => tiny_signed(),
             1 => ulp_steps(-1.0e6, 256, true),
@@ -9229,16 +9564,29 @@ mod tests {
         .boxed()
     }
     fn ptest_cosh_inputs() -> BoxedStrategy<f64> {
-        range_with_edges(-100.0, 100.0)
+        prop_oneof![
+            4 => range_with_edges(-100.0, 100.0),
+            2 => range_with_edges(-711.0, 711.0),
+            2 => around_signed(SINH_OVERFLOW, 256),
+            1 => tiny_signed(),
+        ]
+        .boxed()
     }
 
     fn ptest_tanh_inputs() -> BoxedStrategy<f64> {
-        range_with_edges(-20.0, 20.0)
+        prop_oneof![
+            4 => range_with_edges(-20.0, 20.0),
+            2 => normal_f64_with_exp(-55, -13),
+            2 => range_with_edges(-0.25, 0.25),
+            1 => tiny_signed(),
+        ]
+        .boxed()
     }
 
     fn ptest_pow_inputs() -> BoxedStrategy<(f64, f64)> {
         let base = prop_oneof![
             4 => -10.0..10.0_f64,
+            2 => normal_f64_with_exp(-200, 200),
             2 => tiny_signed(),
             2 => near_one_signed_open(),
             1 => subnormal_f64(),
@@ -9353,11 +9701,23 @@ mod tests {
     }
 
     fn ptest_sqrt_inputs() -> BoxedStrategy<f64> {
-        range_with_edges(-1.0e300, 1.0e300)
+        prop_oneof![
+            4 => normal_pos_f64_with_exp(F64_EXP_MIN, F64_EXP_MAX),
+            2 => subnormal_pos_f64(),
+            2 => range_with_edges(0.0, 1.0e6),
+            1 => range_with_edges(-1.0e6, 0.0),
+        ]
+        .boxed()
     }
 
     fn ptest_cbrt_inputs() -> BoxedStrategy<f64> {
-        range_with_edges(-1.0e300, 1.0e300)
+        prop_oneof![
+            4 => normal_f64_with_exp(F64_EXP_MIN, F64_EXP_MAX),
+            2 => subnormal_f64(),
+            2 => range_with_edges(-1.0e6, 1.0e6),
+            1 => range_with_edges(-1.0e300, 1.0e300),
+        ]
+        .boxed()
     }
 
     fn nonzero_divisor_inputs() -> BoxedStrategy<f64> {
@@ -9365,17 +9725,29 @@ mod tests {
             4 => 1.0e-6..1.0e6_f64,
             4 => -1.0e6..-1.0e-6_f64,
             2 => tiny_signed(),
+            2 => subnormal_f64(),
             2 => normal_f64_with_exp(-20, 20),
+            2 => normal_f64_with_exp(-500, 500),
         ]
         .boxed()
     }
 
     fn ptest_fmod_inputs() -> BoxedStrategy<(f64, f64)> {
-        (range_with_edges(-1.0e6, 1.0e6), nonzero_divisor_inputs()).boxed()
+        let x = prop_oneof![
+            4 => range_with_edges(-1.0e6, 1.0e6),
+            2 => normal_f64_with_exp(-500, 500),
+            1 => subnormal_f64(),
+        ];
+        (x, nonzero_divisor_inputs()).boxed()
     }
 
     fn ptest_remainder_inputs() -> BoxedStrategy<(f64, f64)> {
-        (range_with_edges(-1.0e6, 1.0e6), nonzero_divisor_inputs()).boxed()
+        let x = prop_oneof![
+            4 => range_with_edges(-1.0e6, 1.0e6),
+            2 => normal_f64_with_exp(-500, 500),
+            1 => subnormal_f64(),
+        ];
+        (x, nonzero_divisor_inputs()).boxed()
     }
 
     fn ptest_asinh_inputs() -> BoxedStrategy<f64> {
@@ -9502,6 +9874,30 @@ mod tests {
     fn ptest_fma_inputs() -> BoxedStrategy<(f64, f64, f64)> {
         let mid = (-1.0e3..1.0e3_f64, -1.0e3..1.0e3_f64, -1.0e3..1.0e3_f64);
         let tiny = (tiny_signed(), tiny_signed(), tiny_signed());
+        let subnormals = (
+            subnormal_f64(),
+            normal_f64_with_exp(-20, 20),
+            subnormal_f64(),
+        );
+        let mismatched = (
+            normal_f64_with_exp(-400, 400),
+            normal_f64_with_exp(-400, 400),
+            normal_f64_with_exp(-800, 800),
+        );
+        // Product overflows 2^1024 while z cancels it back into normal range.
+        let huge_cancel = (
+            1.0_f64..1.414_f64,
+            1.0_f64..1.414_f64,
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(|(a, b, neg_x, neg_y)| {
+                let scale = pow2(512);
+                let x = if neg_x { -(a * scale) } else { a * scale };
+                let y = if neg_y { -(b * scale) } else { b * scale };
+                let z = if neg_x == neg_y { -f64::MAX } else { f64::MAX };
+                (x, y, z)
+            });
         let cancellation = (
             -1.0e3..1.0e3_f64,
             -1.0e3..1.0e3_f64,
@@ -9516,6 +9912,9 @@ mod tests {
         prop_oneof![
             4 => mid,
             2 => tiny,
+            2 => subnormals,
+            2 => mismatched,
+            1 => huge_cancel,
             2 => cancellation,
         ]
         .boxed()
@@ -9531,28 +9930,33 @@ mod tests {
 
     fn scalbn_n_inputs() -> BoxedStrategy<i32> {
         prop_oneof![
-            4 => -1000i32..1000i32,
+            4 => -3000i32..3000i32,
             2 => -10i32..10i32,
             1 => Just(0i32),
-            1 => Just(1000i32),
-            1 => Just(-1000i32),
+            1 => Just(i32::MAX),
+            1 => Just(i32::MIN),
         ]
         .boxed()
     }
 
     fn scalbln_n_inputs() -> BoxedStrategy<i64> {
         prop_oneof![
-            4 => -1000i64..1000i64,
+            4 => -3000i64..3000i64,
             2 => -10i64..10i64,
             1 => Just(0i64),
-            1 => Just(1000i64),
-            1 => Just(-1000i64),
+            1 => Just(i64::MAX),
+            1 => Just(i64::MIN),
         ]
         .boxed()
     }
 
     fn ptest_remquo_inputs() -> BoxedStrategy<(f64, f64)> {
-        (range_with_edges(-1.0e6, 1.0e6), nonzero_divisor_inputs()).boxed()
+        let x = prop_oneof![
+            4 => range_with_edges(-1.0e6, 1.0e6),
+            2 => normal_f64_with_exp(-500, 500),
+            1 => subnormal_f64(),
+        ];
+        (x, nonzero_divisor_inputs()).boxed()
     }
 
     fn ptest_fdim_inputs() -> BoxedStrategy<(f64, f64)> {
@@ -10068,6 +10472,17 @@ mod tests {
 
         #[cfg(feature = "mpfr")]
         #[test]
+        fn ptest_lgamma_large(x in prop_oneof![
+            4 => normal_pos_f64_with_exp(8, 1000),
+            1 => around(2.556_348_163_871_691e305, 128),
+        ]) {
+            let actual = fastmaths::lgamma(x);
+            let expected = lgamma_reference(x);
+            assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("lgamma_large({x})"));
+        }
+
+        #[cfg(feature = "mpfr")]
+        #[test]
         fn ptest_tgamma(x in gamma_inputs()) {
             prop_assume!(!(x <= 0.0 && x == x.trunc()));
             let actual = fastmaths::tgamma(x);
@@ -10228,6 +10643,44 @@ mod tests {
             let actual = fastmaths::fmin(x, y);
             let expected = fmin_reference(x, y);
             assert_bits_eq(actual, expected, &format!("fmin({x},{y})"));
+        }
+
+        #[test]
+        fn ptest_ldexp((x, n) in (scalbn_x_inputs(), scalbn_n_inputs())) {
+            let actual = fastmaths::ldexp(x, n);
+            let expected = ldexp_reference(x, n);
+            assert_bits_eq(actual, expected, &format!("ldexp({x},{n})"));
+        }
+
+        #[test]
+        fn ptest_copysign_fabs((x, y) in (wide_signed_inputs(), wide_signed_inputs())) {
+            let cs = fastmaths::copysign(x, y);
+            let expected_cs = f64::from_bits((x.to_bits() & !(1u64 << 63)) | (y.to_bits() & (1u64 << 63)));
+            assert_eq!(cs.to_bits(), expected_cs.to_bits(), "copysign({x},{y})");
+            let fa = fastmaths::fabs(x);
+            let expected_fa = f64::from_bits(x.to_bits() & !(1u64 << 63));
+            assert_eq!(fa.to_bits(), expected_fa.to_bits(), "fabs({x})");
+        }
+
+        #[test]
+        fn ptest_classify(x in wide_signed_inputs()) {
+            assert_eq!(fastmaths::signbit(x), (x.to_bits() >> 63) != 0);
+            assert_eq!(fastmaths::isnan(x), x.is_nan());
+            assert_eq!(fastmaths::isinf(x), x.is_infinite());
+            assert_eq!(fastmaths::isfinite(x), x.is_finite());
+            let cls = fastmaths::fpclassify(x);
+            let expected = if x.is_nan() {
+                fastmaths::FP_NAN
+            } else if x.is_infinite() {
+                fastmaths::FP_INFINITE
+            } else if x == 0.0 {
+                fastmaths::FP_ZERO
+            } else if x.is_subnormal() {
+                fastmaths::FP_SUBNORMAL
+            } else {
+                fastmaths::FP_NORMAL
+            };
+            assert_eq!(cls, expected, "fpclassify({x})");
         }
 
         #[test]

@@ -15,7 +15,7 @@ use super::arc_precision::{finish, finish_half_angle};
 use super::invtrig_data::ASIN_G;
 #[cfg(target_arch = "x86_64")]
 use super::invtrig_data::ASIN_G_GRID;
-use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, split_26};
+use super::utils::{mul_err_approx, round_constant_away, round_tiny, rounds_to_nearest, split_26};
 use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
@@ -192,7 +192,10 @@ pub fn asin(x: f64) -> f64 {
     dispatch_fma!(asin_impl, asin_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn asin_fma(x: f64) -> f64 {
     asin_impl::<true>(x)
@@ -205,9 +208,8 @@ fn asin_impl<const HW: bool>(x: f64) -> f64 {
     let ix = (ax.to_bits() >> 32) as u32;
     if ix >= 0x3ff0_0000 {
         if ax == 1.0 {
-            // +-pi/2 rounded in the current rounding mode (a constant tiny
-            // term instead of x PIO2_LO rounds -pi/2 the wrong way).
-            return x * PIO2_HI + x * PIO2_LO;
+            // +-pi/2 rounded in the current rounding mode without constant folding.
+            return round_constant_away(PIO2_HI.copysign(x));
         }
         // NaN (returned quieted, payload kept) or |x| > 1 (INVALID).
         return super::domain_nan(x);

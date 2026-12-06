@@ -65,6 +65,11 @@ pub(super) fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
         let hi = 1.0 + y;
         let lo = 1.0 - hi + y + lo;
         y = (hi + lo) - 1.0;
+        // Grid rounding makes the final scaling exact; raise UNDERFLOW on
+        // inexact tiny results (exact powers of two have tmp == 0.0).
+        if (y < 1.0 || !cfg!(any(target_arch = "x86", target_arch = "x86_64"))) && tmp != 0.0 {
+            super::utils::raise_underflow();
+        }
         if y == 0.0 {
             y = 0.0;
         }
@@ -142,7 +147,10 @@ fn exp2_impl<const HW: bool>(x: f64) -> f64 {
     mla::<HW>(scale, tmp, scale)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn exp2_fma(x: f64) -> f64 {
     exp2_impl::<true>(x)

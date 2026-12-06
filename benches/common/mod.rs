@@ -57,11 +57,11 @@ pub fn gen_triples(count: usize, min: f64, max: f64, seed: u64) -> Vec<(f64, f64
     values
 }
 
-pub fn bench_inputs(
+pub fn bench_inputs<G: Fn(f64) -> f64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[f64],
     fast: fn(f64) -> f64,
-    glibc: fn(f64) -> f64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
         // Through an opaque function pointer, so the call is not inlined
@@ -76,7 +76,7 @@ pub fn bench_inputs(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc = 0.0;
             for &x in inputs {
@@ -87,15 +87,13 @@ pub fn bench_inputs(
     });
 }
 
-pub fn bench_inputs_i64(
+pub fn bench_inputs_i64<G: Fn(f64) -> i64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[f64],
     fast: fn(f64) -> i64,
-    glibc: fn(f64) -> i64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
-        // Through an opaque function pointer, so the call is not inlined
-        // into the loop (as glibc's cannot be).
         let fast = black_box(fast);
         b.iter(|| {
             let mut acc: i64 = 0;
@@ -106,7 +104,7 @@ pub fn bench_inputs_i64(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc: i64 = 0;
             for &x in inputs {
@@ -117,15 +115,13 @@ pub fn bench_inputs_i64(
     });
 }
 
-pub fn bench_inputs2(
+pub fn bench_inputs2<G: Fn(f64, f64) -> f64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, f64)],
     fast: fn(f64, f64) -> f64,
-    glibc: fn(f64, f64) -> f64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
-        // Through an opaque function pointer, so the call is not inlined
-        // into the loop (as glibc's cannot be).
         let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
@@ -136,7 +132,7 @@ pub fn bench_inputs2(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y) in inputs {
@@ -147,15 +143,13 @@ pub fn bench_inputs2(
     });
 }
 
-pub fn bench_inputs3(
+pub fn bench_inputs3<G: Fn(f64, f64, f64) -> f64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, f64, f64)],
     fast: fn(f64, f64, f64) -> f64,
-    glibc: fn(f64, f64, f64) -> f64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
-        // Through an opaque function pointer, so the call is not inlined
-        // into the loop (as glibc's cannot be).
         let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
@@ -166,7 +160,7 @@ pub fn bench_inputs3(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, y, z) in inputs {
@@ -177,15 +171,13 @@ pub fn bench_inputs3(
     });
 }
 
-pub fn bench_inputs_i32_arg(
+pub fn bench_inputs_i32_arg<G: Fn(f64, i32) -> f64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, i32)],
     fast: fn(f64, i32) -> f64,
-    glibc: fn(f64, i32) -> f64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
-        // Through an opaque function pointer, so the call is not inlined
-        // into the loop (as glibc's cannot be).
         let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
@@ -196,7 +188,7 @@ pub fn bench_inputs_i32_arg(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {
@@ -207,15 +199,13 @@ pub fn bench_inputs_i32_arg(
     });
 }
 
-pub fn bench_inputs_i64_arg(
+pub fn bench_inputs_i64_arg<G: Fn(f64, i64) -> f64>(
     group: &mut BenchmarkGroup<'_, criterion::measurement::WallTime>,
     inputs: &[(f64, i64)],
     fast: fn(f64, i64) -> f64,
-    glibc: fn(f64, i64) -> f64,
+    glibc: G,
 ) {
     group.bench_function("fastmaths", |b| {
-        // Through an opaque function pointer, so the call is not inlined
-        // into the loop (as glibc's cannot be).
         let fast = black_box(fast);
         b.iter(|| {
             let mut acc = 0.0;
@@ -226,7 +216,7 @@ pub fn bench_inputs_i64_arg(
         })
     });
     group.bench_function("glibc", |b| {
-        let glibc = black_box(glibc);
+        let _ = libm();
         b.iter(|| {
             let mut acc = 0.0;
             for &(x, n) in inputs {
@@ -312,9 +302,8 @@ fn libm_path() -> String {
             return value;
         }
     }
-    // A locally built glibc (./build_libm.sh) first, then the system libm.
+    // System libm candidates (set FASTMATHS_GLIBC_LIBM to use a custom build).
     let candidates = [
-        "/tmp/maths/glibc-build/math/libm.so",
         "/usr/lib/x86_64-linux-gnu/libm.so.6",
         "/usr/lib/aarch64-linux-gnu/libm.so.6",
         "/lib64/libm.so.6",
@@ -512,288 +501,288 @@ fn libm() -> &'static LibmFns {
     LIBM_FNS.get_or_init(load_libm)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_exp(x: f64) -> f64 {
     unsafe { (libm().exp)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_exp2(x: f64) -> f64 {
     unsafe { (libm().exp2)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_expm1(x: f64) -> f64 {
     unsafe { (libm().expm1)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_log(x: f64) -> f64 {
     unsafe { (libm().log)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_log2(x: f64) -> f64 {
     unsafe { (libm().log2)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_log10(x: f64) -> f64 {
     unsafe { (libm().log10)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_log1p(x: f64) -> f64 {
     unsafe { (libm().log1p)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_sin(x: f64) -> f64 {
     unsafe { (libm().sin)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_cos(x: f64) -> f64 {
     unsafe { (libm().cos)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_tan(x: f64) -> f64 {
     unsafe { (libm().tan)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_asin(x: f64) -> f64 {
     unsafe { (libm().asin)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_acos(x: f64) -> f64 {
     unsafe { (libm().acos)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_atan(x: f64) -> f64 {
     unsafe { (libm().atan)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_atan2(y: f64, x: f64) -> f64 {
     unsafe { (libm().atan2)(y, x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_asinh(x: f64) -> f64 {
     unsafe { (libm().asinh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_acosh(x: f64) -> f64 {
     unsafe { (libm().acosh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_atanh(x: f64) -> f64 {
     unsafe { (libm().atanh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_erf(x: f64) -> f64 {
     unsafe { (libm().erf)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_erfc(x: f64) -> f64 {
     unsafe { (libm().erfc)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_exp10(x: f64) -> f64 {
     unsafe { (libm().exp10)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_sinh(x: f64) -> f64 {
     unsafe { (libm().sinh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_cosh(x: f64) -> f64 {
     unsafe { (libm().cosh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_tanh(x: f64) -> f64 {
     unsafe { (libm().tanh)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_hypot(x: f64, y: f64) -> f64 {
     unsafe { (libm().hypot)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fmod(x: f64, y: f64) -> f64 {
     unsafe { (libm().fmod)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fdim(x: f64, y: f64) -> f64 {
     unsafe { (libm().fdim)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fmax(x: f64, y: f64) -> f64 {
     unsafe { (libm().fmax)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fmin(x: f64, y: f64) -> f64 {
     unsafe { (libm().fmin)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_modf(x: f64) -> (f64, f64) {
     let mut ip = 0.0;
     let frac = unsafe { (libm().modf)(x, &mut ip as *mut f64) };
     (frac, ip)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_logb(x: f64) -> f64 {
     unsafe { (libm().logb)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_ilogb(x: f64) -> i32 {
     unsafe { (libm().ilogb)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_nextafter(x: f64, y: f64) -> f64 {
     unsafe { (libm().nextafter)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_remainder(x: f64, y: f64) -> f64 {
     unsafe { (libm().remainder)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_pow(x: f64, y: f64) -> f64 {
     unsafe { (libm().pow)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_sqrt(x: f64) -> f64 {
     unsafe { (libm().sqrt)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_cbrt(x: f64) -> f64 {
     unsafe { (libm().cbrt)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_floor(x: f64) -> f64 {
     unsafe { (libm().floor)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_ceil(x: f64) -> f64 {
     unsafe { (libm().ceil)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_trunc(x: f64) -> f64 {
     unsafe { (libm().trunc)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_round(x: f64) -> f64 {
     unsafe { (libm().round)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_rint(x: f64) -> f64 {
     unsafe { (libm().rint)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_nearbyint(x: f64) -> f64 {
     unsafe { (libm().nearbyint)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_lrint(x: f64) -> i64 {
     unsafe { (libm().lrint)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_llrint(x: f64) -> i64 {
     unsafe { (libm().llrint)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_lround(x: f64) -> i64 {
     unsafe { (libm().lround)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_llround(x: f64) -> i64 {
     unsafe { (libm().llround)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_copysign(x: f64, y: f64) -> f64 {
     unsafe { (libm().copysign)(x, y) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fabs(x: f64) -> f64 {
     unsafe { (libm().fabs)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_frexp(x: f64) -> (f64, i32) {
     let mut exp = 0;
     let mant = unsafe { (libm().frexp)(x, &mut exp as *mut i32) };
     (mant, exp)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_ldexp(x: f64, n: i32) -> f64 {
     unsafe { (libm().ldexp)(x, n) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_scalbn(x: f64, n: i32) -> f64 {
     unsafe { (libm().scalbn)(x, n) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_scalbln(x: f64, n: i64) -> f64 {
     unsafe { (libm().scalbln)(x, n) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_fma(x: f64, y: f64, z: f64) -> f64 {
     unsafe { (libm().fma)(x, y, z) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_remquo(x: f64, y: f64) -> (f64, i32) {
     let mut q = 0;
     let r = unsafe { (libm().remquo)(x, y, &mut q as *mut i32) };
     (r, q)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_lgamma(x: f64) -> f64 {
     unsafe { (libm().lgamma)(x) }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn glibc_tgamma(x: f64) -> f64 {
     unsafe { (libm().tgamma)(x) }
 }

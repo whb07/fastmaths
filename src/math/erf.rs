@@ -180,7 +180,10 @@ pub fn erf(x: f64) -> f64 {
     dispatch_fma!(erf_impl, erf_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn erf_fma(x: f64) -> f64 {
     erf_impl::<true>(x)
@@ -198,7 +201,11 @@ fn erf_impl<const HW: bool>(x: f64) -> f64 {
         if ux == 0x7ff0_0000_0000_0000u64 {
             return os;
         }
-        return os - f64::from_bits(0x3c90000000000000) * os;
+        static TINY: f64 = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+        // SAFETY: reading a valid static prevents constant folding so the
+        // subtraction rounds in the active mode and raises INEXACT.
+        let tiny = unsafe { core::ptr::read_volatile(&TINY) };
+        return os - copysign(tiny, x);
     }
     if z < f64::from_bits(0x3c20000000000000) {
         return erf_tiny::<HW>(x, ux);
@@ -835,7 +842,10 @@ fn erfc_near(x: f64) -> (f64, f64, f64) {
     (h, l, h * f64::from_bits(0x3c30_0000_0000_0000))
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn erfc_fma(x: f64) -> f64 {
     erfc_impl::<true>(x)

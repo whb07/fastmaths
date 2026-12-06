@@ -23,7 +23,10 @@ pub fn cosh(x: f64) -> f64 {
     dispatch_fma!(cosh_impl, cosh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn cosh_fma(x: f64) -> f64 {
     cosh_impl::<true>(x)

@@ -22,7 +22,7 @@ bits)`, `sincos(x) -> (sin, cos)`.
   `lrint`, `llrint`, `lround`, `llround`
 - **Remainders:** `fmod`, `remainder`, `remquo`
 - **Scaling and decomposition:** `frexp`, `ldexp`, `scalbn`, `scalbln`,
-  `logb`, `ilogb`, `modf`
+  `logb`, `ilogb` (with `FP_ILOGB0`, `FP_ILOGBNAN`), `modf`
 - **Other:** `fma`, `fdim`, `fmax`, `fmin`, `nextafter`, `copysign`, `fabs`
 - **Classification:** `fpclassify` (with `FP_NAN`, `FP_INFINITE`, `FP_ZERO`,
   `FP_SUBNORMAL`, `FP_NORMAL`), `isfinite`, `isinf`, `isnan`, `signbit`
@@ -40,6 +40,9 @@ and the exact operations compare result bits, including the sign of zero.
 Range tests also check overflow, underflow, and exception flags.
 
 Results may differ from glibc's where they are closer to the exact value.
+Intentional API/edge differences from glibc: `fmax`/`fmin` order `+0.0 > -0.0`
+(unlike x86_64 `maxsd`/`minsd`), `isinf` returns `bool`, `lrint`/`lround`
+always return `i64`, and `lgamma` does not expose `signgam`.
 
 ## Usage
 

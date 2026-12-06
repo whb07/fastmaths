@@ -18,7 +18,10 @@ pub fn acosh(x: f64) -> f64 {
     dispatch_fma!(acosh_impl, acosh_fma, x)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn acosh_fma(x: f64) -> f64 {
     acosh_impl::<true>(x)

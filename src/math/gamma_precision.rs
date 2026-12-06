@@ -139,10 +139,14 @@ pub(super) fn gamma_directed(x: f64) -> f64 {
     let error = Value::shifted(1 << 24, 0);
     let bound = if up { exp.sub(error).0 } else { exp.add(error) };
     let bits = bound.rounded_bits(k, up);
-    if bits == f64::INFINITY.to_bits() {
+    if bits == f64::INFINITY.to_bits() || bound.rounded_bits(k, true) == f64::INFINITY.to_bits() {
         return super::overflow(negative);
     }
-    if bits < f64::MIN_POSITIVE.to_bits() {
+    if bits < f64::MIN_POSITIVE.to_bits()
+        || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+            && up
+            && bits == f64::MIN_POSITIVE.to_bits())
+    {
         raise_underflow();
     }
     f64::from_bits(bits | (u64::from(negative) << 63))

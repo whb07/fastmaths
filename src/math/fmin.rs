@@ -1,16 +1,20 @@
 //! fmin implementation.
 //!
-//! IEEE 754-2008 minNum, as glibc: a quiet NaN operand is ignored, a
-//! signaling one gives NaN. Unlike glibc, -0 counts as smaller than +0.
+//! IEEE 754-2008 minNum: a quiet NaN operand is ignored, a signaling NaN
+//! raises `INVALID` and returns a quiet NaN, and `-0.0` is treated as smaller
+//! than `+0.0`.
 
-const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
-
-/// The smaller of x and y; a quiet NaN argument is ignored.
+/// The smaller of `x` and `y` (IEEE 754-2008 `minNum`).
+///
+/// A quiet NaN operand is ignored; a signaling NaN raises `INVALID` and
+/// returns a quiet NaN. Note: `-0.0` is treated as smaller than `+0.0`
+/// (unlike x86_64 glibc's `minsd`, which returns the second operand when both
+/// are zero).
 #[inline(always)]
 pub fn fmin(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         // One quiet NaN: the other operand. A signaling NaN: a quiet NaN,
-        // raising INVALID (IEEE 754-2008 maxNum/minNum, as glibc).
+        // raising INVALID (IEEE 754-2008 minNum, as glibc).
         return if super::is_snan(x) || super::is_snan(y) {
             x + y
         } else if x.is_nan() {
@@ -19,13 +23,13 @@ pub fn fmin(x: f64, y: f64) -> f64 {
             x
         };
     }
-    if x == 0.0 && y == 0.0 {
-        let sx = x.to_bits() & SIGN_MASK;
-        let sy = y.to_bits() & SIGN_MASK;
-        if sx != 0 || sy != 0 {
-            return f64::from_bits(SIGN_MASK);
-        }
-        return 0.0;
+    if x < y {
+        return x;
     }
-    if x < y { x } else { y }
+    if y < x {
+        return y;
+    }
+    // Equal values (including +-0.0): setting the sign bit when either is
+    // -0.0 yields -0.0 < +0.0 and leaves equal nonzero values unchanged.
+    f64::from_bits(x.to_bits() | y.to_bits())
 }

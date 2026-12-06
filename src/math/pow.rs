@@ -621,7 +621,10 @@ fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
     (ehi, elo)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn pow_exp_fma(ix: u64, y: f64, negative: bool) -> f64 {
     pow_exp_impl::<true>(ix, y, negative)
@@ -912,8 +915,8 @@ fn pow_special(x: f64, y: f64) -> f64 {
         {
             return pow_exp(normalized_bits(ax), y, sign_neg);
         }
-        // With x itself (not |x|) the sign is in every partial product, so
-        // the final rounding goes the right way in directed modes.
+        // In round-to-nearest, `powi` evaluates the exact integer power in
+        // double-double with `x`'s sign carried through every partial product.
         return powi(x, yi);
     }
 

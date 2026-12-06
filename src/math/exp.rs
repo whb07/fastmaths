@@ -315,10 +315,11 @@ fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
         let hi = one + y;
         let lo = one - hi + y + lo;
         y = (hi + lo) - one;
-        if y.abs() < 1.0 {
+        if y.abs() < 1.0 || !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
             // The grid rounding above makes the final scaling exact. Its
             // subnormal result is still inexact for exp and for pow inputs
-            // that reach this kernel after the exact-power check.
+            // that reach this kernel after the exact-power check. Non-x86
+            // targets detect tininess before rounding.
             super::utils::raise_underflow();
         }
         if y == 0.0 {
@@ -463,7 +464,10 @@ pub(crate) fn exp_with_tail<const HW: bool>(
     exp_core::<HW, false, true>(x, xtail, negative, nearest)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
 #[target_feature(enable = "fma")]
 unsafe fn exp_fma(x: f64) -> f64 {
     exp_impl::<true>(x)

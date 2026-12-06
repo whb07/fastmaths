@@ -10,8 +10,6 @@ pub(crate) const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
 pub(crate) const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
 pub(crate) const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
 
-pub(crate) const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
-
 #[inline(always)]
 pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
@@ -38,7 +36,11 @@ pub(crate) fn fasttwosum(x: f64, y: f64, e: &mut f64) -> f64 {
 /// polynomial terms, where last-bit differences stay below the final rounding.
 #[inline(always)]
 pub(crate) fn mla<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(a, b, c) };
@@ -46,25 +48,30 @@ pub(crate) fn mla<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
     a * b + c
 }
 
-/// The exact rounding error a * b - p of p = RN(a * b): one FMA when `HW`,
-/// else Dekker's product (for |a|, |b| < 2^995 and a * b far from underflow).
+/// The rounding error a * b - p of p = RN(a * b): exact FMA when `HW`,
+/// else Dekker's product using a bit-masked 26-bit split (`split_26`),
+/// which stays accurate to ~2^-103 in all four IEEE rounding modes and never
+/// overflows for large operands.
 #[inline(always)]
 pub(crate) fn mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
     #[cfg(target_arch = "aarch64")]
     if HW {
         return super::arch::mul_sub_hw(a, b, p);
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(a, b, -p) };
     }
-    let (ah, al) = split(a);
-    let (bh, bl) = split(b);
+    let (ah, al) = split_26(a);
+    let (bh, bl) = split_26(b);
     ((ah * bh - p) + ah * bl + al * bh) + al * bl
 }
 
-/// c - a * b, exactly when the result is representable and c - RN(a * b)
+/// c - a * b, accurately when the result is representable and c - RN(a * b)
 /// is exact (a division or square-root residual): one FMA when `HW`.
 #[inline(always)]
 pub(crate) fn residual<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
@@ -72,21 +79,16 @@ pub(crate) fn residual<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
     if HW {
         return super::arch::sub_mul_hw(a, b, c);
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(-a, b, c) };
     }
     let p = a * b;
     (c - p) - mul_err::<false>(a, b, p)
-}
-
-/// Veltkamp split of a into 26- and 27-bit halves, a = hi + lo exactly.
-#[inline(always)]
-fn split(a: f64) -> (f64, f64) {
-    let t = SPLIT * a;
-    let hi = t - (t - a);
-    (hi, a - hi)
 }
 
 /// Split a normal number at its top 26 significand bits. The subtraction
@@ -243,6 +245,22 @@ pub(super) fn raise_underflow() {
     underflow(false);
 }
 
+/// Raise INEXACT when an inexact result was rounded in integer arithmetic.
+#[cold]
+#[inline(never)]
+#[allow(dead_code)]
+pub(super) fn raise_inexact() {
+    static ONE: f64 = 1.0;
+    static TINY: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
+    let mut sink = 0.0;
+    // SAFETY: volatile load/store keep the inexact addition at run time.
+    unsafe {
+        let one = core::ptr::read_volatile(&ONE);
+        let tiny = core::ptr::read_volatile(&TINY);
+        core::ptr::write_volatile(&mut sink, one + tiny);
+    }
+}
+
 /// Round a result less than half a step from x in the direction of `delta`.
 /// Callers pass a perturbation with magnitude |x|, scaled here by 2^-64.
 #[cold]
@@ -312,7 +330,11 @@ pub(super) fn signed_sum(hi: f64, lo: f64, sign: u64) -> f64 {
 /// `mla`, never a separately rounded multiply and add).
 #[inline(always)]
 pub(crate) fn fma_t<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2"),
+        target_arch = "aarch64"
+    ))]
     if HW {
         // SAFETY: HW is only true when the CPU supports FMA (see above).
         return unsafe { super::fma_hw(a, b, c) };
@@ -362,5 +384,68 @@ pub(super) fn rounds_to_nearest() -> bool {
     )))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn mul_err_soft_accurate_in_all_rounding_modes() {
+        use super::mul_err;
+        use core::hint::black_box;
+
+        #[cfg(target_arch = "x86_64")]
+        const MODES: [i32; 4] = [0x000, 0x400, 0x800, 0xc00];
+        #[cfg(target_arch = "aarch64")]
+        const MODES: [i32; 4] = [0x0000_0000, 0x0080_0000, 0x0040_0000, 0x00c0_0000];
+        unsafe extern "C" {
+            fn fesetround(round: i32) -> i32;
+        }
+
+        // Inputs that broke Veltkamp splitting in directed modes or overflowed
+        // when |a| >= 2^995, plus pseudo-random pairs.
+        let mut pairs = std::vec![
+            (f64::from_bits(0x3fff_ffff_ffff_ffff), 1.5 + 2f64.powi(-25)),
+            (f64::from_bits(0x3fff_ffff_ffff_ffff), -1.5 - 2f64.powi(-25)),
+            (f64::from_bits(0x7e40_0000_0000_0001), 1.5 + 2f64.powi(-25)),
+            (f64::from_bits(0x7e8f_ffff_ffff_ffff), 2f64.powi(-500)),
+            (1.0 + 2f64.powi(-26), 1.0 + 2f64.powi(-27)),
+        ];
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        for _ in 0..2000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let ea = ((s % 800) as i32 - 400 + 1023) as u64;
+            let a = f64::from_bits((s & (1u64 << 63)) | (ea << 52) | (s & ((1u64 << 52) - 1)));
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let eb = ((s % 800) as i32 - 400 + 1023) as u64;
+            let b = f64::from_bits((s & (1u64 << 63)) | (eb << 52) | (s & ((1u64 << 52) - 1)));
+            pairs.push((a, b));
+        }
+
+        for mode in MODES {
+            unsafe { fesetround(mode) };
+            for &(a, b) in &pairs {
+                let p = black_box(a) * black_box(b);
+                if !p.is_finite() || p == 0.0 {
+                    continue;
+                }
+                let got = mul_err::<false>(black_box(a), black_box(b), black_box(p));
+                let exact = super::super::fma::fma_soft(a, b, -p);
+                let tol = p.abs() * 2f64.powi(-101);
+                assert!(
+                    (got - exact).abs() <= tol,
+                    "mul_err::<false>({a:e}, {b:e}) in mode {mode:#x}: got {got:e}, exact {exact:e}"
+                );
+            }
+            unsafe { fesetround(MODES[0]) };
+        }
     }
 }

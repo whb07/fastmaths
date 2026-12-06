@@ -13,19 +13,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y m4
-      - run: rustup component add rustfmt clippy && rustup target add wasm32-wasip1 aarch64-apple-darwin
+      - run: rustup component add rustfmt clippy && rustup target add wasm32-wasip1 aarch64-apple-darwin aarch64-unknown-linux-gnu i586-unknown-linux-gnu s390x-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - name: Check the minimum Rust version
         run: |
           rustup toolchain install 1.86.0 --profile minimal
           RUSTFLAGS="-D warnings" cargo +1.86.0 check --locked --lib --no-default-features
       - run: cargo fmt --check
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: RUSTFLAGS="-C target-cpu=x86-64-v3" cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --target wasm32-wasip1 --lib --tests -- -D warnings
       - run: cargo clippy --target aarch64-apple-darwin --lib -- -D warnings
       - run: cargo clippy --target aarch64-apple-darwin --lib --features soft-fma -- -D warnings
-      - run: rustup target add aarch64-unknown-linux-gnu && cargo clippy --target aarch64-unknown-linux-gnu --lib -- -D warnings
+      - run: cargo clippy --target aarch64-unknown-linux-gnu --lib -- -D warnings
+      - run: cargo clippy --target i586-unknown-linux-gnu --lib -- -D warnings
+      - run: cargo clippy --target s390x-unknown-linux-gnu --lib -- -D warnings
 
   # The code users get (generic x86-64, FMA detected at run time), builds
   # that assume FMA (native, x86-64-v3), and the no-FMA paths (soft-fma).
@@ -89,6 +92,12 @@ jobs:
       - run: cargo test
       - run: cargo test --release --features mpfr
       - run: cargo test --release --features mpfr,soft-fma
+      - name: glibc comparisons (opt-in tests)
+        run: cargo test --release --features mpfr glibc
+        env:
+          FASTMATHS_GLIBC_TEST: "1"
+          FASTMATHS_GLIBC_DIST: "1"
+          FASTMATHS_GLIBC_LIBM: /usr/lib/aarch64-linux-gnu/libm.so.6
 
   wasm32:
     runs-on: ubuntu-latest
