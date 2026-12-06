@@ -893,7 +893,7 @@ mod tests {
     /// glibc's remquo quotient bits: sign(x/y) ((trunc(|x/y|) mod 8) + 1 if
     /// rounding the quotient to nearest (ties to even) went up), so 8 rather
     /// than 0 when the rounded quotient is a nonzero multiple of 8 reached by
-    /// rounding up, as glibc's s_remquo.c computes it.
+    /// rounding up, matching glibc's remquo convention.
     fn remquo_quo(trunc_mod8: u32, rounded_up: bool, x: f64, y: f64) -> i32 {
         let q = trunc_mod8 as i32 + i32::from(rounded_up);
         if x.is_sign_negative() != y.is_sign_negative() {

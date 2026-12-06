@@ -1,8 +1,9 @@
 //! exp(x) implementation.
 //!
 //! Uses k+r decomposition: x ≈ k*ln2/N + r, with N=128 table entries of 2^(i/N).
-//! The small remainder r is approximated with a minimax polynomial (degree 5).
-//! Constants and tables are derived from glibc/core-math sources.
+//! The small remainder r is approximated with a degree-5 polynomial.
+//! Tables and polynomial coefficients are generated with MPFR by
+//! `scripts/generate_exp_log_tables.c`.
 
 use super::{f64_from_bits, f64_to_bits, is_inf_bits, is_nan_bits, mla};
 
@@ -10,7 +11,7 @@ use super::{f64_from_bits, f64_to_bits, is_inf_bits, is_nan_bits, mla};
 const TOP_TINY: u32 = 0x3c9;
 const TOP_512: u32 = 0x408;
 
-// ========= glibc-derived exp table (N=128) =========
+// ========= MPFR-generated exp table (N=128) =========
 
 pub(super) const EXP_TAB_U64: [u64; 256] = [
     0x0000000000000000u64,
@@ -280,10 +281,10 @@ pub(super) const NEG_LN2_HI_N: f64 = f64::from_bits(0xbf762e42fefa0000);
 pub(super) const NEG_LN2_LO_N: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
 pub(super) const SHIFT: f64 = f64::from_bits(0x4338000000000000);
 
-const EXP_C2: f64 = f64::from_bits(0x3fdffffffffffdbd);
-const EXP_C3: f64 = f64::from_bits(0x3fc555555555543c);
-const EXP_C4: f64 = f64::from_bits(0x3fa55555cf172b91);
-const EXP_C5: f64 = f64::from_bits(0x3f81111167a4d017);
+const EXP_C2: f64 = f64::from_bits(0x3fdfffffffffff57);
+const EXP_C3: f64 = f64::from_bits(0x3fc5555555555525);
+const EXP_C4: f64 = f64::from_bits(0x3fa55555acf3adb4);
+const EXP_C5: f64 = f64::from_bits(0x3f8111114322680d);
 
 const EXP_HI: f64 = 709.782712893384;
 const EXP_LO: f64 = -745.1332191019411;
@@ -341,7 +342,7 @@ fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
     (ki.wrapping_add(step as i64 as u64), r)
 }
 
-/// e^(x + xtail), as glibc's exp: x = k ln2/N + r, e^x = 2^(k/N) e^r.
+/// e^(x + xtail): x = k ln2/N + r, e^x = 2^(k/N) e^r.
 /// `TAIL`: add a small `xtail` (pow's y log(x) tail) and negate the result
 /// if `negative` (so that it rounds in the right direction); otherwise both
 /// are ignored. `CHECK_TINY`: return 1 + x for |x| < 2^-54 (where the reduction
@@ -360,7 +361,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let negative = TAIL && negative;
     let ux = f64_to_bits(x);
     let abstop = ((ux >> 52) & 0x7ff) as u32;
-    // One test for everything unusual (as in glibc): special values,
+    // One test for everything unusual: special values,
     // overflow and underflow need |x| >= 512, tiny x |x| < 2^-54.
     let unusual = if TAIL {
         abstop >= TOP_512
@@ -421,7 +422,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let top = ki << (52 - EXP_TABLE_BITS);
     // idx is masked by N and doubled, so idx+1 is in-bounds.
     let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
-    // The sign is added, not or-ed, as in glibc: for k < -1022 N the
+    // The sign is added, not or-ed: for k < -1022 N the
     // exponent field has wrapped into the sign bit, and specialcase's
     // rescaling carries it back out.
     let sign = if negative { SIGN_BIT } else { 0 };

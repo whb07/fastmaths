@@ -880,8 +880,8 @@ pub(crate) const WORST_CASES: &[(&str, u64, u64, u64)] = &[
     ("tan", 0x6dc831de934a79bc, 0x0000000000000000, 0x3fd4583736ee31f9),
     ("tan", 0x602c5bbd792d9c6d, 0x0000000000000000, 0x3fda279c207b59c9),
     ("tan", 0x43e699f9e7675f70, 0x0000000000000000, 0xbffb9706f7e0d82f),
-    // Huge arguments next to multiples of pi/2, where branred lost the
-    // reduced argument's precision (1e5 ULP off, as in glibc); the fourth is
+    // Huge arguments next to multiples of pi/2, where fast floating-point
+    // Payne-Hanek loses precision; the fourth is
     // the hardest known for reduction (6381956970095103 * 2^797).
     ("sin", 0x419b951f1572eba5, 0x0000000000000000, 0xbc6f54f5227a4e84),
     ("cos", 0x419b951f1572eba5, 0x0000000000000000, 0x3ff0000000000000),

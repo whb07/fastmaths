@@ -1,10 +1,11 @@
 //! Math module re-exports and shared helpers.
 //!
-//! Algorithms are drawn from fdlibm/glibc/core-math with table-driven and
-//! bit-level implementations designed for no_std. This module provides FMA
-//! selection (compile-time where the target guarantees FMA, otherwise a
-//! cached run-time check; see `fma_available`) and shared bit-manipulation
-//! helpers used across the math routines for tight error control.
+//! Algorithms are table-driven and bit-level implementations designed for
+//! no_std, with MPFR-generated lookup tables and polynomials. This module
+//! provides FMA selection (compile-time where the target guarantees FMA,
+//! otherwise a cached run-time check; see `fma_available`) and shared
+//! bit-manipulation helpers used across the math routines for tight error
+//! control.
 
 #![allow(clippy::excessive_precision)]
 
@@ -78,9 +79,9 @@ mod sincos_tab;
 mod sinh;
 mod sqrt;
 mod tan;
+mod tan_tables;
 mod tanh;
 mod trig;
-mod utan_tables;
 mod utils;
 
 pub use acos::acos;

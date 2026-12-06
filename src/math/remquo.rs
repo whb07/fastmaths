@@ -1,8 +1,8 @@
 //! remquo(x,y) implementation.
 //!
 //! The IEEE remainder, exactly, by integer long division of the significands
-//! (glibc's fmod-based algorithm for subnormal y and large exponent gaps),
-//! and the quotient's sign with glibc's low bits: (|trunc(x / y)| mod 8),
+//! (fmod-based exact reduction for subnormal y and large exponent gaps),
+//! and the quotient's sign with the low bits: (|trunc(x / y)| mod 8),
 //! plus 1 if the remainder step rounded the quotient up (so 1..=8 when the
 //! quotient is nonzero).
 
@@ -245,7 +245,7 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
     remquo_via_fmod(x, y)
 }
 
-/// General exact remquo (glibc's algorithm): reduce with `fmod(x, 8y)`, then
+/// General exact remquo: reduce with `fmod(x, 8y)`, then
 /// finish with exact subtractions. Used for subnormal y and exponent gaps
 /// above [`FAST_MAX_GAP`]. Expects finite x and finite nonzero y.
 #[cold]

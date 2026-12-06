@@ -1,11 +1,11 @@
 //! Shared trig range reduction and kernels.
 //!
-//! sin/cos/sincos/tan reduce like glibc (`reduce_for_sincos`): the 4-part
-//! Cody-Waite `reduce_sincos` below |x| ~ 1.05e8 and IBM's `branred` above,
-//! with fdlibm's `rem_pio2` (fast paths plus Payne-Hanek via
-//! `kernel_rem_pio2`) as the fallback next to multiples of pi/2 and in
-//! directed rounding modes. Kernel sin/cos polynomials are evaluated on
-//! |x| <= pi/4; FMA is used where available.
+//! sin/cos/sincos/tan use `reduce_for_sincos`: a 4-part Cody-Waite reduction
+//! (`reduce_sincos`) below |x| ~ 1.05e8 and a floating-point Payne-Hanek
+//! reduction (`reduce_large_ph`) above, with `rem_pio2` (fast paths plus
+//! 24-bit integer Payne-Hanek via `kernel_rem_pio2`) as the fallback next to
+//! multiples of pi/2 and in directed rounding modes. Kernel sin/cos
+//! polynomials are evaluated on |x| <= pi/4; FMA is used where available.
 
 #![allow(
     clippy::collapsible_if,
@@ -17,7 +17,7 @@ use super::sincos_tab::SINCOS_TAB;
 use super::utils::rounds_to_nearest;
 use super::{floor_f64, hi_word, lo_word, mla, scalbn_internal, with_hi_lo};
 
-// ========= fdlibm/glibc-grade sin/cos =========
+// ========= Payne-Hanek and fallback sin/cos kernels =========
 //
 // Implements:
 // - __ieee754_rem_pio2 (argument reduction)
@@ -158,40 +158,41 @@ const C4: f64 = -2.75573143513906633035e-07;
 const C5: f64 = 2.08757232129817482790e-09;
 const C6: f64 = -1.13596475577881948265e-11;
 
-// ========= IBM Accurate Mathematical Library sin/cos =========
-const IBM_SN3: f64 = -1.66666666666664880952546298448555E-01;
-const IBM_SN5: f64 = 8.33333214285722277379541354343671E-03;
-const IBM_CS2: f64 = 4.99999999999999999999950396842453E-01;
-const IBM_CS4: f64 = -4.16666666666664434524222570944589E-02;
-const IBM_CS6: f64 = 1.38888874007937613028114285595617E-03;
+// ========= Table-driven sin/cos polynomials and reduction constants =========
+// Generated with MPFR by `scripts/generate_trig_tables.c` (`./generate-trig trig`).
+const TRIG_SN3: f64 = f64::from_bits(0xbfc5555555555485);
+const TRIG_SN5: f64 = f64::from_bits(0x3f811110a90a91ed);
+const TRIG_CS2: f64 = f64::from_bits(0x3fe0000000000000);
+const TRIG_CS4: f64 = f64::from_bits(0xbfa5555555555381);
+const TRIG_CS6: f64 = f64::from_bits(0x3f56c16b7ab7ad6e);
 
-const IBM_S1: f64 = f64::from_bits(0xbfc5_5555_5555_5555);
-const IBM_S2: f64 = f64::from_bits(0x3f81_1111_1111_0ece);
-const IBM_S3: f64 = f64::from_bits(0xbf2a_01a0_19db_08b8);
-const IBM_S4: f64 = f64::from_bits(0x3ec7_1de2_7b9a_7ed9);
-const IBM_S5: f64 = f64::from_bits(0xbe5a_ddff_c2fc_df59);
+const TRIG_S1: f64 = f64::from_bits(0xbfc5555555555555);
+const TRIG_S2: f64 = f64::from_bits(0x3f81111111111110);
+const TRIG_S3: f64 = f64::from_bits(0xbf2a01a01a0157c4);
+const TRIG_S4: f64 = f64::from_bits(0x3ec71de398e13a8f);
+const TRIG_S5: f64 = f64::from_bits(0xbe5ae484f1449c85);
 
-const IBM_BIG: f64 = f64::from_bits(0x42c8_0000_0000_0000);
-const IBM_HP0: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
-const IBM_HP1: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
-const IBM_MP1: f64 = f64::from_bits(0x3ff9_21fb_5800_0000);
-const IBM_MP2: f64 = f64::from_bits(0xbe4d_de97_3c00_0000);
-const IBM_PP3: f64 = f64::from_bits(0xbc8c_b3b3_9800_0000);
-const IBM_PP4: f64 = f64::from_bits(0xbacd_747f_23e3_2ed7);
-const IBM_HPINV: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883);
-const IBM_TOINT: f64 = f64::from_bits(0x4338_0000_0000_0000);
-// 2^27 + 1 (exact). Used by branred.c to split x into two numbers.
-const IBM_SPLIT: f64 = f64::from_bits(0x41a0_0000_0200_0000);
+const TRIG_BIG: f64 = f64::from_bits(0x42c8_0000_0000_0000);
+const TRIG_HP0: f64 = f64::from_bits(0x3ff921fb54442d18);
+const TRIG_HP1: f64 = f64::from_bits(0x3c91a62633145c07);
+const TRIG_MP1: f64 = f64::from_bits(0x3ff921fb58000000);
+const TRIG_MP2: f64 = f64::from_bits(0xbe4dde9740000000);
+const TRIG_PP3: f64 = f64::from_bits(0x3c91a62630000000);
+const TRIG_PP4: f64 = f64::from_bits(0x3ae8a2e03707344a);
+const TRIG_HPINV: f64 = f64::from_bits(0x3fe45f306dc9c883);
+const TRIG_TOINT: f64 = f64::from_bits(0x4338_0000_0000_0000);
+// 2^27 + 1 (exact), used to split x into two 26-bit halves.
+const TRIG_SPLIT: f64 = f64::from_bits(0x41a0_0000_0200_0000);
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
 
-const BR_T576: f64 = f64::from_bits(0x63f0_0000_0000_0000);
-const BR_TM600: f64 = f64::from_bits(0x1a70_0000_0000_0000);
-const BR_TM24: f64 = f64::from_bits(0x3e70_0000_0000_0000);
-const BR_BIG: f64 = f64::from_bits(0x4338_0000_0000_0000);
-const BR_BIG1: f64 = f64::from_bits(0x4358_0000_0000_0000);
-const BR_MP2: f64 = f64::from_bits(0xbe4d_de97_4000_0000);
+const PH_T576: f64 = f64::from_bits(0x63f0_0000_0000_0000);
+const PH_TM600: f64 = f64::from_bits(0x1a70_0000_0000_0000);
+const PH_TM24: f64 = f64::from_bits(0x3e70_0000_0000_0000);
+const PH_BIG: f64 = f64::from_bits(0x4338_0000_0000_0000);
+const PH_BIG1: f64 = f64::from_bits(0x4358_0000_0000_0000);
+const PH_MP2: f64 = f64::from_bits(0xbe4dde9740000000);
 
-const TOVERP: [f64; 75] = [
+const TWO_OVER_PI_24: [f64; 75] = [
     10680707.0, 7228996.0, 1387004.0, 2578385.0, 16069853.0, 12639074.0, 9804092.0, 4427841.0,
     16666979.0, 11263675.0, 12935607.0, 2387514.0, 4345298.0, 14681673.0, 3074569.0, 13734428.0,
     16653803.0, 1880361.0, 10960616.0, 8533493.0, 3062596.0, 8710556.0, 7349940.0, 6258241.0,
@@ -657,12 +658,12 @@ fn step_to_nearest(r: f64, err: f64) -> f64 {
 
 #[inline(always)]
 fn sincos_table_index_and_tail(absx: f64) -> (usize, f64) {
-    // glibc's trick: adding 1.5 * 2^45 rounds |x| to a multiple of 1/128
-    // (ties to even), and the low bits of the sum are that multiple's table
-    // index. Both subtractions are exact.
-    let u = IBM_BIG + absx;
+    // Adding 1.5 * 2^45 rounds |x| to a multiple of 1/128 (ties to even),
+    // and the low bits of the sum are that multiple's table index.
+    // Both subtractions are exact.
+    let u = TRIG_BIG + absx;
     let k = (u.to_bits() & 0xffff_ffff) as usize;
-    let tail = absx - (u - IBM_BIG);
+    let tail = absx - (u - TRIG_BIG);
     // In a directed rounding mode the sum can round to a neighbour of the
     // nearest multiple, leaving |tail| up to 1/128: beyond the kernels'
     // polynomials (sin reached 5 ULP rounding upward). Step back.
@@ -696,9 +697,9 @@ fn sincos_table_lookup(idx: usize) -> (f64, f64, f64, f64) {
     (sn, ssn, cs, ccs)
 }
 
-// The kernels are specialised on `HW` (hardware FMA, see `mla`): the two
-// variants evaluate differently rounded formulas (glibc's ifunc variants),
-// so each keeps its own expressions.
+// The kernels are specialised on `HW` (hardware FMA, see `mla`): the FMA
+// and non-FMA variants evaluate differently rounded formulas, so each keeps
+// its own expressions.
 
 /// cos(x + dx), |x| < 0.855469 (the table range).
 #[inline(always)]
@@ -716,16 +717,16 @@ fn do_cos<const HW: bool, const DIR: bool>(x: f64, mut dx: f64) -> f64 {
     let xx = x * x;
     let (cs, cor) = if HW {
         let fma = mla::<true>;
-        let t = fma(xx, IBM_SN5, IBM_SN3);
+        let t = fma(xx, TRIG_SN5, TRIG_SN3);
         let s = fma(x * xx, t, x);
-        let t = fma(xx, IBM_CS6, IBM_CS4);
-        let t = fma(xx, t, IBM_CS2);
+        let t = fma(xx, TRIG_CS6, TRIG_CS4);
+        let t = fma(xx, t, TRIG_CS2);
         let c = xx * t;
         let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
         (cs, fma(-sn, s, fma(-cs, c, fma(-s, ssn, ccs))))
     } else {
-        let s = x + x * xx * (IBM_SN3 + xx * IBM_SN5);
-        let c = xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
+        let s = x + x * xx * (TRIG_SN3 + xx * TRIG_SN5);
+        let c = xx * (TRIG_CS2 + xx * (TRIG_CS4 + xx * TRIG_CS6));
         let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
         (cs, (ccs - s * ssn - cs * c) - sn * s)
     };
@@ -746,13 +747,13 @@ fn do_sin<const HW: bool, const DIR: bool>(x: f64, mut dx: f64) -> f64 {
         let t = if HW {
             let fma = mla::<true>;
             let poly = fma(
-                fma(fma(fma(IBM_S5, xx, IBM_S4), xx, IBM_S3), xx, IBM_S2),
+                fma(fma(fma(TRIG_S5, xx, TRIG_S4), xx, TRIG_S3), xx, TRIG_S2),
                 xx,
-                IBM_S1,
+                TRIG_S1,
             );
             fma(fma(poly, absx, -0.5 * dx), xx, dx)
         } else {
-            let poly = (((IBM_S5 * xx + IBM_S4) * xx + IBM_S3) * xx + IBM_S2) * xx + IBM_S1;
+            let poly = (((TRIG_S5 * xx + TRIG_S4) * xx + TRIG_S3) * xx + TRIG_S2) * xx + TRIG_S1;
             (poly * absx - 0.5 * dx) * xx + dx
         };
         let res = add_nearest::<DIR>(absx, t);
@@ -767,17 +768,17 @@ fn do_sin<const HW: bool, const DIR: bool>(x: f64, mut dx: f64) -> f64 {
     let xx = x * x;
     let (sn, cor) = if HW {
         let fma = mla::<true>;
-        let t = fma(xx, IBM_SN5, IBM_SN3);
+        let t = fma(xx, TRIG_SN5, TRIG_SN3);
         let s = x + fma(x * xx, t, dx);
-        let t = fma(xx, IBM_CS6, IBM_CS4);
-        let t = fma(xx, t, IBM_CS2);
+        let t = fma(xx, TRIG_CS6, TRIG_CS4);
+        let t = fma(xx, t, TRIG_CS2);
         let v = xx * t;
         let c = fma(x, dx, v);
         let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
         (sn, fma(cs, s, fma(-sn, c, fma(s, ccs, ssn))))
     } else {
-        let s = x + (dx + x * xx * (IBM_SN3 + xx * IBM_SN5));
-        let c = x * dx + xx * (IBM_CS2 + xx * (IBM_CS4 + xx * IBM_CS6));
+        let s = x + (dx + x * xx * (TRIG_SN3 + xx * TRIG_SN5));
+        let c = x * dx + xx * (TRIG_CS2 + xx * (TRIG_CS4 + xx * TRIG_CS6));
         let (sn, ssn, cs, ccs) = sincos_table_lookup(tab_idx);
         (sn, (ssn + s * ccs - sn * c) + cs * s)
     };
@@ -798,20 +799,19 @@ fn do_sincos<const HW: bool, const DIR: bool>(a: f64, da: f64, n: i32) -> f64 {
     retval
 }
 
-/// Argument reduction for sin/cos/sincos/tan (glibc's choice of reducers):
-/// the 4-part Cody-Waite `reduce_sincos` below |x| ~ 1.05e8, IBM's `branred`
-/// above, with fdlibm's `rem_pio2` (Payne-Hanek, exact in every rounding
-/// mode) as the fallback. `k` is the high word of |x|.
+/// Argument reduction for sin/cos/sincos/tan: a 4-part Cody-Waite
+/// `reduce_sincos` below |x| ~ 1.05e8, floating-point Payne-Hanek
+/// `reduce_large_ph` above, and 24-bit integer Payne-Hanek `rem_pio2` (exact
+/// in every rounding mode) as the fallback. `k` is the high word of |x|.
 ///
 /// Both fast reducers assume round-to-nearest; `DIR` says the mode is a
 /// directed one (the callers have tested it, see `rounds_to_nearest`). In
 /// those modes Cody-Waite can land in the neighbouring quadrant (|a| > 0.8)
 /// and its absolute error grows to ~2^-105, too much only when |a| < 2^-40;
-/// `branred` can be off by two quadrants, so directed modes skip it. In
-/// round-to-nearest, `branred`'s absolute error (~2^-93) is too large when
-/// |a| < 2^-20 (sin/cos/tan were 1e5 ULP off next to multiples of pi/2, as in
-/// glibc); about one random huge argument in a million takes the fallback
-/// there.
+/// `reduce_large_ph` can be off by two quadrants, so directed modes skip it.
+/// In round-to-nearest, `reduce_large_ph`'s absolute error (~2^-93) is too
+/// large when |a| < 2^-20; about one random huge argument in a million takes
+/// the fallback there.
 #[inline(always)]
 pub(super) fn reduce_for_sincos<const DIR: bool>(x: f64, k: u32) -> (i32, f64, f64) {
     if k < 0x4199_21fb {
@@ -820,7 +820,7 @@ pub(super) fn reduce_for_sincos<const DIR: bool>(x: f64, k: u32) -> (i32, f64, f
             return (n, a, da);
         }
     } else if !DIR {
-        let (n, a, da) = branred(x);
+        let (n, a, da) = reduce_large_ph(x);
         if a.abs() <= 0.8 && a.abs() >= TWO_POW_M20 {
             return (n, a, da);
         }
@@ -833,17 +833,17 @@ const TWO_POW_M20: f64 = f64::from_bits(0x3eb0_0000_0000_0000);
 
 #[inline(always)]
 fn reduce_sincos(x: f64) -> (i32, f64, f64) {
-    let t = x * IBM_HPINV + IBM_TOINT;
-    let xn = t - IBM_TOINT;
+    let t = x * TRIG_HPINV + TRIG_TOINT;
+    let xn = t - TRIG_TOINT;
     let n = (lo_word(t) & 3) as i32;
 
-    let y = (x - xn * IBM_MP1) - xn * IBM_MP2;
+    let y = (x - xn * TRIG_MP1) - xn * TRIG_MP2;
 
-    let t1 = xn * IBM_PP3;
+    let t1 = xn * TRIG_PP3;
     let t2 = y - t1;
     let mut db = (y - t2) - t1;
 
-    let t1 = xn * IBM_PP4;
+    let t1 = xn * TRIG_PP4;
     let b = t2 - t1;
     db += (t2 - b) - t1;
 
@@ -858,16 +858,16 @@ fn adjust_gor(gor: f64, k: i32) -> f64 {
     f64::from_bits(((hi as u64) << 32) | (lo as u64))
 }
 
-/// IBM's Payne-Hanek reduction (glibc's `__branred`) for |x| >= ~1.05e8:
+/// Floating-point Payne-Hanek reduction for |x| >= ~1.05e8:
 /// returns the quadrant and the reduced argument as a double-double. Used by
 /// `reduce_for_sincos`.
 #[inline(always)]
-fn branred(x: f64) -> (i32, f64, f64) {
+fn reduce_large_ph(x: f64) -> (i32, f64, f64) {
     let mut r = [0.0f64; 6];
     let mut sum = 0.0;
 
-    let x = x * BR_TM600;
-    let t = x * IBM_SPLIT;
+    let x = x * PH_TM600;
+    let t = x * TRIG_SPLIT;
     let x1 = t - (t - x);
     let x2 = x - x1;
 
@@ -875,13 +875,13 @@ fn branred(x: f64) -> (i32, f64, f64) {
     if k < 0 {
         k = 0;
     }
-    let mut gor = adjust_gor(BR_T576, k);
+    let mut gor = adjust_gor(PH_T576, k);
     for i in 0..6 {
-        r[i] = x1 * TOVERP[k as usize + i] * gor;
-        gor *= BR_TM24;
+        r[i] = x1 * TWO_OVER_PI_24[k as usize + i] * gor;
+        gor *= PH_TM24;
     }
     for i in 0..3 {
-        let s = (r[i] + BR_BIG) - BR_BIG;
+        let s = (r[i] + PH_BIG) - PH_BIG;
         sum += s;
         r[i] -= s;
     }
@@ -890,12 +890,12 @@ fn branred(x: f64) -> (i32, f64, f64) {
         t += r[5 - i];
     }
     let mut bb = (((((r[0] - t) + r[1]) + r[2]) + r[3]) + r[4]) + r[5];
-    let s = (t + BR_BIG) - BR_BIG;
+    let s = (t + PH_BIG) - PH_BIG;
     sum += s;
     t -= s;
     let mut b = t + bb;
     bb += t - b;
-    let s = (sum + BR_BIG1) - BR_BIG1;
+    let s = (sum + PH_BIG1) - PH_BIG1;
     sum -= s;
 
     let b1 = b;
@@ -907,13 +907,13 @@ fn branred(x: f64) -> (i32, f64, f64) {
     if k < 0 {
         k = 0;
     }
-    let mut gor = adjust_gor(BR_T576, k);
+    let mut gor = adjust_gor(PH_T576, k);
     for i in 0..6 {
-        r[i] = x2 * TOVERP[k as usize + i] * gor;
-        gor *= BR_TM24;
+        r[i] = x2 * TWO_OVER_PI_24[k as usize + i] * gor;
+        gor *= PH_TM24;
     }
     for i in 0..3 {
-        let s = (r[i] + BR_BIG) - BR_BIG;
+        let s = (r[i] + PH_BIG) - PH_BIG;
         sum += s;
         r[i] -= s;
     }
@@ -922,12 +922,12 @@ fn branred(x: f64) -> (i32, f64, f64) {
         t += r[5 - i];
     }
     bb = (((((r[0] - t) + r[1]) + r[2]) + r[3]) + r[4]) + r[5];
-    let s = (t + BR_BIG) - BR_BIG;
+    let s = (t + PH_BIG) - PH_BIG;
     sum += s;
     t -= s;
     b = t + bb;
     bb += t - b;
-    let s = (sum + BR_BIG1) - BR_BIG1;
+    let s = (sum + PH_BIG1) - PH_BIG1;
     sum -= s;
 
     let b2 = b;
@@ -952,20 +952,20 @@ fn branred(x: f64) -> (i32, f64, f64) {
 
     let s = b + (bb + bb1 + bb2);
     let t = ((b - s) + bb) + (bb1 + bb2);
-    let b = s * IBM_SPLIT;
+    let b = s * TRIG_SPLIT;
     let t1 = b - (b - s);
     let t2 = s - t1;
-    let b = s * IBM_HP0;
-    let bb = (((t1 * IBM_MP1 - b) + t1 * BR_MP2) + t2 * IBM_MP1)
-        + (t2 * BR_MP2 + s * IBM_HP1 + t * IBM_HP0);
+    let b = s * TRIG_HP0;
+    let bb = (((t1 * TRIG_MP1 - b) + t1 * PH_MP2) + t2 * TRIG_MP1)
+        + (t2 * PH_MP2 + s * TRIG_HP1 + t * TRIG_HP0);
     let s = b + bb;
     let t = (b - s) + bb;
     let n = (sum as i32) & 3;
     (n, s, t)
 }
 
-/// pi/2 - IBM_HP0 - IBM_HP1.
-const IBM_HP2: f64 = f64::from_bits(0xb91f_1976_b7ed_8fbc);
+/// pi/2 - TRIG_HP0 - TRIG_HP1.
+const TRIG_HP2: f64 = f64::from_bits(0xb91f1976b7ed8fbc);
 
 // The functions as `*_impl::<HW, false>`, which in a directed rounding mode
 // hands over to the cold `*_impl::<HW, true>` (see `rounds_to_nearest`).
@@ -986,8 +986,8 @@ fn sin_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
         if !DIR && !rounds_to_nearest() {
             return sin_directed::<HW>(x);
         }
-        let t = IBM_HP0 - x.abs();
-        let v = do_cos::<HW, DIR>(t, IBM_HP1);
+        let t = TRIG_HP0 - x.abs();
+        let v = do_cos::<HW, DIR>(t, TRIG_HP1);
         return if x.is_sign_negative() { -v } else { v };
     }
     if k < 0x7ff0_0000 {
@@ -1026,9 +1026,9 @@ pub(super) fn sin(x: f64) -> f64 {
 /// the high word of |x|).
 #[inline(always)]
 fn pio2_minus(x: f64, k: u32) -> (f64, f64) {
-    let y = IBM_HP0 - x.abs();
-    let a = y + IBM_HP1;
-    let mut da = (y - a) + IBM_HP1;
+    let y = TRIG_HP0 - x.abs();
+    let a = y + TRIG_HP1;
+    let mut da = (y - a) + TRIG_HP1;
     // Within a few ULP of pi/2, cos(x) = a + da is so small that the next
     // part of pi/2 counts (0.56 ULP at 0x1.921fb54442d19p+0 without it).
     // Elsewhere it is far below da's ULP; a branch keeps the add off the
@@ -1042,7 +1042,7 @@ fn pio2_minus(x: f64, k: u32) -> (f64, f64) {
 #[cold]
 #[inline(never)]
 fn add_pio2_third_part(da: f64) -> f64 {
-    da + IBM_HP2
+    da + TRIG_HP2
 }
 
 #[inline(always)]
@@ -1121,8 +1121,8 @@ fn sincos_impl<const HW: bool, const DIR: bool>(x: f64) -> (f64, f64) {
         if !DIR && !rounds_to_nearest() {
             return sincos_directed::<HW>(x);
         }
-        let t = IBM_HP0 - x.abs();
-        let sin_v = do_cos::<HW, DIR>(t, IBM_HP1);
+        let t = TRIG_HP0 - x.abs();
+        let sin_v = do_cos::<HW, DIR>(t, TRIG_HP1);
         let sin_v = if x.is_sign_negative() { -sin_v } else { sin_v };
         let (a, da) = pio2_minus(x, k);
         let cos_v = do_sin::<HW, DIR>(a, da);

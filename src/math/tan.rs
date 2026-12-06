@@ -1,9 +1,9 @@
 //! tan(x) implementation.
 //!
-//! glibc's (IBM) tan: an odd polynomial for small |x|, otherwise a table
-//! point near |x| (`UTAN_XFG`) with a correction term, cotangent identities
-//! in odd quadrants. Moderate arguments can use an exact fused subtraction
-//! to reduce by a multiple of pi/2. The other cases share the sin/cos reducer.
+//! Odd polynomial for small |x|, otherwise a precomputed accurate-table point
+//! near |x| (`TAN_XFG`) with a correction term and cotangent identities in odd
+//! quadrants. Moderate arguments can use an exact fused subtraction to reduce
+//! by a multiple of pi/2. The other cases share the sin/cos reducer.
 
 #[cfg(not(any(
     all(
@@ -14,8 +14,8 @@
 )))]
 use super::floor_f64;
 use super::mla;
+use super::tan_tables::*;
 use super::trig::{add_nearest, kernel_cos, kernel_sin, mla_nearest, reduce_for_sincos, rem_pio2};
-use super::utan_tables::*;
 use super::utils::rounds_to_nearest;
 use super::{PIO2_HI, PIO2_LO, SPLIT};
 
@@ -145,10 +145,10 @@ fn neg_reciprocal<const HW: bool, const DIR: bool>(b: f64, db: f64) -> f64 {
 #[inline(always)]
 fn tan_poly<const HW: bool, const DIR: bool>(a: f64, da: f64, n: i32) -> f64 {
     let a2 = a * a;
-    let mut t2 = mla::<HW>(a2, UTAN_D11, UTAN_D9);
-    t2 = mla::<HW>(a2, t2, UTAN_D7);
-    t2 = mla::<HW>(a2, t2, UTAN_D5);
-    t2 = mla::<HW>(a2, t2, UTAN_D3);
+    let mut t2 = mla::<HW>(a2, TAN_D11, TAN_D9);
+    t2 = mla::<HW>(a2, t2, TAN_D7);
+    t2 = mla::<HW>(a2, t2, TAN_D5);
+    t2 = mla::<HW>(a2, t2, TAN_D3);
     let a3 = a * a2;
     t2 = mla::<HW>(a3, t2, da);
 
@@ -163,18 +163,18 @@ fn tan_poly<const HW: bool, const DIR: bool>(a: f64, da: f64, n: i32) -> f64 {
 #[inline(always)]
 fn tan_table<const HW: bool, const DIR: bool>(ya: f64, yya: f64, sy: f64, n: i32) -> f64 {
     let idx = tan_table_index::<HW, DIR>(ya);
-    if idx >= UTAN_XFG.len() {
+    if idx >= TAN_XFG.len() {
         let tan_y = kernel_sin(ya, yya, 1) / kernel_cos(ya, yya);
         return if n != 0 { -sy / tan_y } else { sy * tan_y };
     }
 
-    let z0 = ya - UTAN_XFG[idx][0];
+    let z0 = ya - TAN_XFG[idx][0];
     let z = z0 + yya;
     let z2 = z * z;
-    let poly = mla::<HW>(z2, UTAN_E1, UTAN_E0);
+    let poly = mla::<HW>(z2, TAN_E1, TAN_E0);
     let pz = mla::<HW>(z * z2, poly, z);
-    let fi = UTAN_XFG[idx][1];
-    let gi = UTAN_XFG[idx][2];
+    let fi = TAN_XFG[idx][1];
+    let gi = TAN_XFG[idx][2];
 
     if n != 0 {
         let t2 = pz * (fi + gi) / (fi + pz);
@@ -197,39 +197,39 @@ fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
 
     let sign = (xb & SIGN_MASK) != 0;
     let w = f64::from_bits(xb & !SIGN_MASK);
-    if w <= UTAN_G1 {
+    if w <= TAN_G1 {
         return x;
     }
 
     if !DIR && !rounds_to_nearest() {
         // In a directed rounding mode, rerun with the final additions
-        // rounded to nearest (as glibc, which computes tan in that mode).
+        // rounded to nearest (matching round-to-nearest evaluation).
         return tan_directed::<HW>(x);
     }
 
-    if w <= UTAN_G2 {
+    if w <= TAN_G2 {
         let x2 = x * x;
-        let mut t2 = mla::<HW>(x2, UTAN_D11, UTAN_D9);
-        t2 = mla::<HW>(x2, t2, UTAN_D7);
-        t2 = mla::<HW>(x2, t2, UTAN_D5);
-        t2 = mla::<HW>(x2, t2, UTAN_D3);
+        let mut t2 = mla::<HW>(x2, TAN_D11, TAN_D9);
+        t2 = mla::<HW>(x2, t2, TAN_D7);
+        t2 = mla::<HW>(x2, t2, TAN_D5);
+        t2 = mla::<HW>(x2, t2, TAN_D3);
         let x3 = x * x2;
         return mla_nearest::<HW, DIR>(x3, t2, x);
     }
 
-    if w <= UTAN_G3 {
+    if w <= TAN_G3 {
         let idx = tan_table_index::<HW, DIR>(w);
-        if idx >= UTAN_XFG.len() {
+        if idx >= TAN_XFG.len() {
             let y = kernel_sin(w, 0.0, 1) / kernel_cos(w, 0.0);
             return if sign { -y } else { y };
         }
 
-        let z = w - UTAN_XFG[idx][0];
+        let z = w - TAN_XFG[idx][0];
         let z2 = z * z;
-        let poly = mla::<HW>(z2, UTAN_E1, UTAN_E0);
+        let poly = mla::<HW>(z2, TAN_E1, TAN_E0);
         let pz = mla::<HW>(z * z2, poly, z);
-        let fi = UTAN_XFG[idx][1];
-        let gi = UTAN_XFG[idx][2];
+        let fi = TAN_XFG[idx][1];
+        let gi = TAN_XFG[idx][2];
         let t2 = pz * (gi + fi) / (gi - pz);
         let y = add_nearest::<DIR>(fi, t2);
         return if sign { -y } else { y };
@@ -243,7 +243,7 @@ fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
         (a, da, 1.0)
     };
 
-    if ya <= UTAN_GY2 {
+    if ya <= TAN_GY2 {
         return tan_poly::<HW, DIR>(a, da, n);
     }
 
@@ -251,7 +251,7 @@ fn tan_impl<const HW: bool, const DIR: bool>(x: f64) -> f64 {
 }
 
 /// Largest reduced |a| the table path can index: round(256 |a|) - 16 <= 185
-/// (the last UTAN_XFG entry) iff 256 |a| < 201.5.
+/// (the last TAN_XFG entry) iff 256 |a| < 201.5.
 const TABLE_ARG_LIMIT: f64 = 201.5 / 256.0;
 
 /// Reduce x to its quadrant parity and a double-double remainder. The table path needs

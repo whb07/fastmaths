@@ -6,9 +6,8 @@
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 
-// glibc's FP_ILOGB0 / FP_ILOGBNAN: both INT_MIN on x86 (sysdeps/x86/bits/
-// fp-logb.h), and -INT_MAX / INT_MAX elsewhere (bits/fp-logb.h). Infinity is
-// INT_MAX everywhere.
+// Platform FP_ILOGB0 / FP_ILOGBNAN conventions: both i32::MIN on x86,
+// and -i32::MAX / i32::MAX elsewhere. Infinity is i32::MAX everywhere.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub(crate) const FP_ILOGB0: i32 = i32::MIN;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]

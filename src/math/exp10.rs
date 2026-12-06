@@ -21,11 +21,11 @@ const INVLOG10_2N: f64 = f64::from_bits(0x407a_934f_0979_a371);
 const NEGLOG10_2HI_N: f64 = f64::from_bits(0xbf63_4413_50a0_0000);
 const NEGLOG10_2LO_N: f64 = f64::from_bits(0x3d10_c021_9dc1_da99);
 
-const EXP10_C0: f64 = f64::from_bits(0x4002_6bb1_bbb5_5516);
-const EXP10_C1: f64 = f64::from_bits(0x4005_3524_c73c_e9fe);
-const EXP10_C2: f64 = f64::from_bits(0x4000_4705_91ce_4b26);
-const EXP10_C3: f64 = f64::from_bits(0x3ff2_bd76_577f_e684);
-const EXP10_C4: f64 = f64::from_bits(0x3fe1_446e_eccd_0efb);
+const EXP10_C0: f64 = f64::from_bits(0x40026bb1bbb55516);
+const EXP10_C1: f64 = f64::from_bits(0x40053524c73ce951);
+const EXP10_C2: f64 = f64::from_bits(0x4000470591de2c48);
+const EXP10_C3: f64 = f64::from_bits(0x3ff2bd766a35de74);
+const EXP10_C4: f64 = f64::from_bits(0x3fe142a03c6a6acd);
 
 const OFLOW_BOUND: f64 = f64::from_bits(0x4073_4413_509f_79ff);
 const UFLOW_BOUND: f64 = -350.0;

@@ -1,4 +1,4 @@
-//! Auto-generated from glibc s_erf_data.c
+//! Coefficients and exceptional cases for `erf` (CORE-MATH, MIT).
 #![allow(clippy::excessive_precision)]
 
 pub const C0: &[f64] = &[

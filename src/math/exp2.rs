@@ -2,7 +2,8 @@
 //!
 //! Splits x into integer k and fractional r, uses a 2^(i/N) lookup table (N=128)
 //! and a polynomial for 2^r on a small interval. Handles overflow/underflow
-//! boundaries explicitly; constants sourced from glibc/core-math.
+//! boundaries explicitly; polynomial coefficients are generated with MPFR by
+//! `scripts/generate_exp_log_tables.c`.
 
 use super::arch::HAS_ROUNDING_MODE;
 use super::exp_precision::exp_directed;
@@ -33,11 +34,11 @@ fn nearest_k(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
     (ki.wrapping_add(step as i64 as u64), x - kd)
 }
 
-const C1: f64 = f64::from_bits(0x3fe6_2e42_fefa_39ef);
-const C2: f64 = f64::from_bits(0x3fce_bfbd_ff82_c424);
-const C3: f64 = f64::from_bits(0x3fac_6b08_d70c_f4b5);
-const C4: f64 = f64::from_bits(0x3f83_b2ab_d246_50cc);
-const C5: f64 = f64::from_bits(0x3f55_d7e0_9b4e_3a84);
+const C1: f64 = f64::from_bits(0x3fe62e42fefa39ef);
+const C2: f64 = f64::from_bits(0x3fcebfbdff82c3fb);
+const C3: f64 = f64::from_bits(0x3fac6b08d704a020);
+const C4: f64 = f64::from_bits(0x3f83b2abd4ad2543);
+const C5: f64 = f64::from_bits(0x3f55d88037824728);
 
 /// Result for k (the exponent of the table scale) outside the normal range,
 /// computed without intermediate overflow or underflow. Shared with exp10,
@@ -69,7 +70,7 @@ pub(super) fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
 
 #[inline(always)]
 fn exp2_impl<const HW: bool>(x: f64) -> f64 {
-    // One test for everything unusual (as in glibc): |x| < 2^-54, |x| >= 512,
+    // One test for everything unusual: |x| < 2^-54, |x| >= 512,
     // inf or NaN. Tiny x returns early so the reduction cannot raise a
     // spurious UNDERFLOW; 512 <= |x| in range falls through.
     let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;

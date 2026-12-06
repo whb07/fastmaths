@@ -1,7 +1,8 @@
 //! cos(x) implementation.
 //!
-//! Thin wrapper around trig.rs: table-driven IBM kernels for small |x|, and
-//! glibc's reducers (`reduce_sincos`, `branred`) for larger arguments.
+//! Thin wrapper around trig.rs: table-driven kernels for small |x|, and
+//! Cody-Waite / Payne-Hanek range reduction (`reduce_sincos`,
+//! `reduce_large_ph`, `rem_pio2`) for larger arguments.
 
 /// Cosine (x in radians).
 #[inline(always)]
