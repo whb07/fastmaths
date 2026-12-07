@@ -14,6 +14,14 @@ impl Reference {
         Self::new(value, direction)
     }
 
+    #[allow(dead_code)]
+    pub fn binary(x: f64, y: f64, op: impl FnOnce(&mut Float, &Float, Round) -> Ordering) -> Self {
+        let mut value = Float::with_val(PREC, x);
+        let rhs = Float::with_val(PREC, y);
+        let direction = op(&mut value, &rhs, Round::Nearest);
+        Self::new(value, direction)
+    }
+
     pub fn new(mut value: Float, direction: Ordering) -> Self {
         // Move into the open interval between adjacent working-precision
         // numbers on the side containing the true result. All binary64

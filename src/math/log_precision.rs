@@ -1,6 +1,6 @@
 //! Directed rounding for binary64 logarithms and inverse hyperbolic functions.
 
-use super::arch::{Rounding, rounding_mode};
+use super::arch::rounding_mode;
 use super::fixed::{Base, Fixed, LN2};
 use super::utils::rounds_to_nearest;
 
@@ -84,12 +84,7 @@ fn log_near_boundary(input: LogInput, hi: f64, lo: f64) -> f64 {
         LogInput::OnePlus(x) | LogInput::Atanh(x) | LogInput::Asinh(x) => x.is_sign_negative(),
         LogInput::Acosh(_) => false,
     };
-    let up = rounding_mode()
-        == if negative {
-            Rounding::Down
-        } else {
-            Rounding::Up
-        };
+    let up = rounding_mode().rounds_away(negative);
     let (lo, hi) = log_interval::<3>(input, up);
     let bits = if lo == hi {
         lo
@@ -188,15 +183,7 @@ fn log1p_magnitude<const M: usize>(x: f64) -> Fixed<M> {
             one.add(scaled)
         };
         let rounded = Fixed::<M>::shifted(significand, Fixed::<M>::FRAC);
-        let (delta, negative) = exact.sub(rounded);
-        (
-            if negative {
-                rounded.sub(exact).0
-            } else {
-                delta
-            },
-            negative,
-        )
+        exact.abs_diff(rounded)
     };
 
     // ln(1 + l/h) through the cubic term. |l/h| <= 2^-52 makes the
@@ -264,12 +251,7 @@ fn sqrt_fixed<const M: usize>(square: Fixed<M>) -> Fixed<M> {
     let mut root = Fixed::<M>::from_float(seed);
     for _ in 0..M {
         let squared = root.mul(root);
-        let (delta, negative) = square.sub(squared);
-        let residual = if negative {
-            squared.sub(square).0
-        } else {
-            delta
-        };
+        let (residual, negative) = square.abs_diff(squared);
         let correction = divide_by_float(residual, seed.to_bits(), 1);
         root = if negative {
             root.sub(correction).0

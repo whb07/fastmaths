@@ -7,10 +7,8 @@
 use super::arch::{Rounding, rounding_mode};
 use super::atan::atan_frac_dd;
 use super::utils::{raise_underflow, round_constant_away, round_tiny};
-use super::{PIO2_HI, fasttwosum};
+use super::{PI_HI as PI, PI_LO, PIO2_HI, fasttwosum};
 
-const PI: f64 = core::f64::consts::PI;
-const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 const PIO4: f64 = core::f64::consts::FRAC_PI_4;
 /// Biased exponent of 2^-900.
 const TOP_M900: i32 = 0x07b;
@@ -127,9 +125,9 @@ fn atan2_common<const HW: bool>(y: f64, x: f64, ex: i32) -> f64 {
     let ay = f64::from_bits((y.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_sub(shift as u64));
     let ax = f64::from_bits((x.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_sub(shift as u64));
     let (h, l) = if ay <= ax {
-        atan_frac_dd::<HW>(ay, 0.0, ax, 0.0, ay / ax, false)
+        atan_frac_dd::<HW>(ay, ax, ay / ax, false)
     } else {
-        atan_frac_dd::<HW>(ax, 0.0, ay, 0.0, ax / ay, true)
+        atan_frac_dd::<HW>(ax, ay, ax / ay, true)
     };
     // pi - theta for x < 0. (A branch-free select of 0 or pi measured
     // slower here, even with random signs.)
@@ -173,10 +171,8 @@ fn atan2_unusual(y: f64, x: f64, ey: i32, ex: i32) -> f64 {
 #[inline(always)]
 fn scale_up_600(v: f64) -> f64 {
     let bits = v.to_bits();
+    debug_assert!(bits << 1 != 0);
     if bits & 0x7ff0_0000_0000_0000 == 0 {
-        if bits << 1 == 0 {
-            return v;
-        }
         // Subnormal: normalize (times 2^54), then the remaining 2^546.
         return f64::from_bits(super::subnormal_times_2p54_bits(bits) + (546u64 << 52));
     }

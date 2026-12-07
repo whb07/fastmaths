@@ -4,7 +4,7 @@
 //! exponent gap, reduced modulo |y|'s (`%` and, on x86_64, 128/64-bit `div`
 //! for large gaps), or a float x / y when y is a power of two.
 
-use super::{f64_from_bits, floor_f64};
+use super::trunc;
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
@@ -17,6 +17,15 @@ pub(super) fn into_sig_exp(bits: u64) -> (u64, u32) {
     let bits = bits & !SIGN_MASK;
     let sat = bits.saturating_sub(IMPLICIT_BIT);
     (bits - (sat & EXP_MASK), (sat >> SIG_BITS) as u32)
+}
+
+/// Pack a nonzero remainder significand `m < 2^53` with exponent `ey` into
+/// unsigned IEEE-754 bits, normalizing or encoding as a subnormal as needed.
+#[inline(always)]
+pub(super) fn pack_sig_exp(m: u64, ey: u32) -> u64 {
+    let ilog = 63 - m.leading_zeros();
+    let shift = ey.min(SIG_BITS - ilog);
+    (m << shift) + (((ey - shift) as u64) << SIG_BITS)
 }
 
 #[inline(always)]
@@ -83,14 +92,10 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     // >= 1024 (e.g. fmod(DBL_MAX, DBL_MIN)). ux >= uy here, so no underflow.
     if (uy & MANT_MASK) == 0 && (ux >> SIG_BITS) - (uy >> SIG_BITS) < 52 {
         let q = x / y;
-        let q_trunc = if q >= 0.0 {
-            floor_f64(q)
-        } else {
-            -floor_f64(-q)
-        };
+        let q_trunc = trunc(q);
         let r = x - q_trunc * y;
         if r == 0.0 {
-            return f64_from_bits(sx);
+            return f64::from_bits(sx);
         }
         return r;
     }
@@ -115,13 +120,10 @@ pub fn fmod(x: f64, y: f64) -> f64 {
     };
 
     if rem == 0 {
-        return f64_from_bits(sx);
+        return f64::from_bits(sx);
     }
 
-    let ilog = 63 - rem.leading_zeros();
-    let shift = ey.min(SIG_BITS - ilog);
-    let bits = (rem << shift) + (((ey - shift) as u64) << SIG_BITS);
-    f64_from_bits(sx + bits)
+    f64::from_bits(sx + pack_sig_exp(rem, ey))
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

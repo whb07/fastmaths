@@ -60,6 +60,7 @@ mod fmax;
 mod fmin;
 mod fmod;
 mod gamma;
+mod gamma_data;
 mod gamma_precision;
 mod hypot;
 mod ilogb;
@@ -125,7 +126,7 @@ pub use pow::pow;
 pub use remainder::remainder;
 pub use remquo::remquo;
 pub use rounding::{ceil, floor, llrint, llround, lrint, lround, nearbyint, rint, round, trunc};
-pub use scaling::{frexp, ldexp, scalbln, scalbn_public as scalbn};
+pub use scaling::{frexp, ldexp, scalbln, scalbn};
 pub use sin::sin;
 pub use sinh::sinh;
 pub use sqrt::sqrt;
@@ -133,8 +134,8 @@ pub use tan::tan;
 pub use tanh::tanh;
 pub use trig::sincos;
 pub(crate) use utils::{
-    LN2_HI, LN2_LO, PIO2_HI, PIO2_LO, asdouble, domain_nan, domain_nan2, fasttwosum, fma_t, mla,
-    mul_err, overflow, residual, roundeven_finite, two_sum, underflow,
+    LN2_HI, LN2_LO, PI_HI, PI_LO, PIO2_HI, PIO2_LO, domain_nan, domain_nan2, fasttwosum, fma_t,
+    mla, mul_err, overflow, residual, roundeven_finite, two_sum, underflow,
 };
 
 // For tests: the rounding-mode reader and the bit-level nearbyint, which
@@ -160,29 +161,6 @@ pub(crate) use rounding::nearbyint_bits;
     target_arch = "aarch64"
 ))]
 use arch::fma_hw;
-
-#[inline(always)]
-fn f64_from_bits(u: u64) -> f64 {
-    f64::from_bits(u)
-}
-#[inline(always)]
-fn f64_to_bits(x: f64) -> u64 {
-    x.to_bits()
-}
-
-#[inline(always)]
-fn fma_internal(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2"),
-        target_arch = "aarch64"
-    ))]
-    if fma_available() {
-        // SAFETY: fma_available() checked that the CPU supports FMA.
-        return unsafe { fma_hw(a, b, c) };
-    }
-    fma::fma_soft(a, b, c)
-}
 
 /// Whether hardware FMA may be used.
 ///
@@ -224,8 +202,7 @@ fn is_snan(x: f64) -> bool {
 
 #[inline(always)]
 fn is_nan_bits(u: u64) -> bool {
-    (u & 0x7ff0_0000_0000_0000u64) == 0x7ff0_0000_0000_0000u64
-        && (u & 0x000f_ffff_ffff_ffffu64) != 0
+    (u & 0x7fff_ffff_ffff_ffffu64) > 0x7ff0_0000_0000_0000u64
 }
 #[inline(always)]
 fn is_inf_bits(u: u64) -> bool {
@@ -252,98 +229,38 @@ pub(crate) fn subnormal_times_2p54_bits(ux: u64) -> u64 {
     (ux & SIGN) | (m & MANT) | (((55 - s) as u64) << 52)
 }
 
-/// scalbn_internal(x, n): multiply by 2^n without calling any libm.
-///
-/// Follows the SunPro `fdlibm` `s_scalbn` algorithm:
-/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-/// Developed at SunPro, a Sun Microsystems, Inc. business.
-/// Permission to use, copy, modify, and distribute this software is freely
-/// granted, provided that this notice is preserved. See `THIRD_PARTY_NOTICES`.
-#[inline(always)]
-pub(crate) fn scalbn_internal(mut x: f64, n: i32) -> f64 {
-    const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);
-
-    if n == 0 {
-        return if x.is_nan() { x + x } else { x };
-    }
-
-    let mut ix = f64_to_bits(x);
-    let mut k = ((ix >> 52) & 0x7ff) as i32;
-    if k == 0 {
-        if (ix & 0x000f_ffff_ffff_ffff) == 0 {
-            return x;
-        }
-        ix = subnormal_times_2p54_bits(ix);
-        x = f64_from_bits(ix);
-        k = ((ix >> 52) & 0x7ff) as i32 - 54;
-    }
-    if k == 0x7ff {
-        return x + x;
-    }
-    if n < -50000 {
-        return underflow(x.is_sign_negative());
-    }
-    if n > 50000 || (k as i64 + n as i64) > 0x7fe {
-        return overflow(x.is_sign_negative());
-    }
-
-    k += n;
-    if k > 0 {
-        return f64_from_bits((ix & 0x800f_ffff_ffff_ffffu64) | ((k as u64) << 52));
-    }
-    if k <= -54 {
-        return underflow(x.is_sign_negative());
-    }
-    k += 54;
-    let res_bits = (ix & 0x800f_ffff_ffff_ffffu64) | ((k as u64) << 52);
-    f64_from_bits(res_bits) * TWOM54
-}
-
-/// floor(x) implemented via bit manipulation (no libm).
-#[inline(always)]
-pub(crate) fn floor_f64(x: f64) -> f64 {
-    let u = f64_to_bits(x);
-    let sx = u >> 63;
-    let e = ((u >> 52) & 0x7ff) as i32;
-    if e == 0x7ff {
-        return x + x; // inf, or NaN quieted
-    }
-    let j0 = e - 1023;
-    if j0 < 0 {
-        // |x| < 1: +-0 are returned unchanged (floor(-0) = -0).
-        if (u << 1) == 0 {
-            return x;
-        }
-        return if sx == 1 { -1.0 } else { 0.0 };
-    }
-    if j0 >= 52 {
-        return x;
-    }
-    let mask = (1u64 << (52 - j0)) - 1;
-    if (u & mask) == 0 {
-        return x;
-    }
-    let mut ui = u & !mask;
-    if sx == 1 {
-        // negative: floor moves away from zero
-        ui = ui.wrapping_add(1u64 << (52 - j0));
-    }
-    f64_from_bits(ui)
-}
-
 /// Test helper: reads the floating-point status flags raised by a closure.
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) mod test_fenv {
     use core::arch::asm;
 
-    /// IEEE exception flags in MXCSR: IE, ZE, OE, UE, PE. DE is excluded,
-    /// since it is an x86-only "denormal operand" flag, not an IEEE exception.
     #[cfg(target_arch = "x86_64")]
-    const IEEE_FLAGS: u32 = 0b11_1101;
+    pub(crate) const INVALID: u32 = 1 << 0;
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const DIVBYZERO: u32 = 1 << 2;
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const OVERFLOW: u32 = 1 << 3;
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const UNDERFLOW: u32 = 1 << 4;
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const INEXACT: u32 = 1 << 5;
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const INVALID: u32 = 1 << 0;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const DIVBYZERO: u32 = 1 << 1;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const OVERFLOW: u32 = 1 << 2;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const UNDERFLOW: u32 = 1 << 3;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) const INEXACT: u32 = 1 << 4;
+
+    /// IEEE exception flags in MXCSR/FPSR: IE, ZE, OE, UE, PE. DE is excluded,
+    /// since it is an x86-only "denormal operand" flag, not an IEEE exception.
+    const IEEE_FLAGS: u32 = INVALID | DIVBYZERO | OVERFLOW | UNDERFLOW | INEXACT;
     #[cfg(target_arch = "x86_64")]
     const STATUS_MASK: u32 = 0x3f;
-    #[cfg(target_arch = "aarch64")]
-    const IEEE_FLAGS: u32 = 0x1f;
     #[cfg(target_arch = "aarch64")]
     const STATUS_MASK: u32 = 0x9f; // Also clear the input-denormal flag.
 
@@ -395,22 +312,22 @@ mod tests {
     #[test]
     fn hardware_exceptions_are_observable_with_unused_results() {
         use core::hint::black_box;
-        use test_fenv::with_ieee_flags;
+        use test_fenv::{INEXACT, INVALID, OVERFLOW, with_ieee_flags};
 
         let ((), flags) = with_ieee_flags(|| {
             let _ = sqrt(black_box(-1.0));
         });
-        assert_eq!(flags, 1, "sqrt must raise INVALID");
+        assert_eq!(flags, INVALID, "sqrt must raise INVALID");
 
         if fma_available() {
             let ((), flags) = with_ieee_flags(|| {
                 let _ = fma(black_box(f64::MAX), 2.0, 0.0);
             });
-            #[cfg(target_arch = "x86_64")]
-            let expected = 8 | 32;
-            #[cfg(target_arch = "aarch64")]
-            let expected = 4 | 16;
-            assert_eq!(flags, expected, "fma must raise OVERFLOW and INEXACT");
+            assert_eq!(
+                flags,
+                OVERFLOW | INEXACT,
+                "fma must raise OVERFLOW and INEXACT"
+            );
         }
     }
 
@@ -418,12 +335,7 @@ mod tests {
     #[test]
     fn atanh_and_erfc_extreme_inputs_raise_expected_flags() {
         use core::hint::black_box;
-        use test_fenv::with_ieee_flags;
-
-        const INVALID: u32 = 1;
-        const DIVBYZERO: u32 = 4;
-        const UNDERFLOW: u32 = 16;
-        const INEXACT: u32 = 32;
+        use test_fenv::{DIVBYZERO, INEXACT, INVALID, UNDERFLOW, with_ieee_flags};
 
         for x in [f64::MAX, -f64::MAX, f64::INFINITY, f64::NEG_INFINITY] {
             let (result, flags) = with_ieee_flags(|| atanh(black_box(x)));
@@ -457,9 +369,9 @@ mod tests {
     #[test]
     fn log1p_and_hypot_raise_underflow_for_inexact_subnormals() {
         use core::hint::black_box;
-        use test_fenv::with_ieee_flags;
+        use test_fenv::{INEXACT, UNDERFLOW, with_ieee_flags};
 
-        const UNDERFLOW_AND_INEXACT: u32 = 16 | 32;
+        const UNDERFLOW_AND_INEXACT: u32 = UNDERFLOW | INEXACT;
         let tiny = f64::from_bits(1);
         let (result, flags) = with_ieee_flags(|| log1p(black_box(tiny)));
         assert_eq!(result.to_bits(), 1);
@@ -480,13 +392,11 @@ mod tests {
     fn no_spurious_fp_exceptions() {
         use crate::math as m;
         use core::hint::black_box;
-        use test_fenv::with_ieee_flags;
+        use test_fenv::{
+            DIVBYZERO as DIVZ, INEXACT, INVALID as INV, OVERFLOW as OVF, UNDERFLOW as UNF,
+            with_ieee_flags,
+        };
 
-        const INV: u32 = 1;
-        const DIVZ: u32 = 4;
-        const OVF: u32 = 8;
-        const UNF: u32 = 16;
-        const INEXACT: u32 = 32;
         fn check(name: &str, args: core::fmt::Arguments, r: f64, flags: u32) {
             let bad = (flags & OVF != 0 && r.is_finite())
                 || (flags & UNF != 0 && r.is_finite() && r.abs() >= f64::MIN_POSITIVE)
@@ -637,49 +547,6 @@ mod tests {
                 }
             }
             bits <<= 1;
-        }
-    }
-
-    #[test]
-    fn test_floor() {
-        let values = [
-            0.0, -0.0, 0.1, -0.1, 0.9, -0.9, 1.0, -1.0, 1.1, -1.1, 1.9, -1.9, 2.0, -2.0, 1e15,
-            -1e15, 1e20, -1e20, 5e-324, -5e-324, 2.2e-308, -2.2e-308,
-        ];
-        for &x in &values {
-            // Compare bits so the sign of zero is checked too.
-            assert_eq!(
-                floor_f64(x).to_bits(),
-                x.floor().to_bits(),
-                "floor_f64({x}) failed"
-            );
-        }
-    }
-
-    #[test]
-    fn test_scalbn() {
-        let values = [
-            (1.0, 1),
-            (1.0, -1),
-            (1.0, 10),
-            (1.0, -10),
-            (std::f64::consts::PI, 5),
-            (std::f64::consts::PI, -5),
-            (1e-300, 10),
-            (1e-300, -10),
-        ];
-        for &(x, n) in &values {
-            let actual = scalbn_internal(x, n);
-            let expected = x * 2.0f64.powi(n);
-            let diff = (actual - expected).abs();
-            if expected != 0.0 {
-                assert!(
-                    diff / expected.abs() < 1e-15,
-                    "scalbn_internal({x}, {n}) failed: got {actual}, expected {expected}"
-                );
-            } else {
-                assert_eq!(actual, 0.0);
-            }
         }
     }
 }

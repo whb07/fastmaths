@@ -13,8 +13,8 @@ use super::arch::{Rounding, rounding_mode};
 use super::exp_precision::exp_series;
 use super::expm1::exp_add_dd;
 use super::fixed::{Fixed, LN2};
-use super::utils::{mul_err_approx, round_tiny, rounds_to_nearest, signed_sum, square_err_approx};
-use super::{copysign, fasttwosum, mla, residual};
+use super::utils::{round_tiny, rounds_to_nearest, signed_sum, square_err_approx};
+use super::{copysign, fasttwosum, mla, mul_err, residual};
 
 // For |x| < 2^-27, 0 < |x| - |tanh(x)| < x^3/3 < 2^-81/3 < 0.5 ulp_below(x),
 // so tanh(x) lies strictly between x and its midpoint toward zero in all modes.
@@ -98,12 +98,7 @@ fn tanh_impl<const HW: bool>(x: f64) -> f64 {
     let (h, l) = exp_add_dd::<HW, 0>(2.0 * ax, 1.0);
     let inv = 1.0 / h;
     let q = -2.0 * inv;
-    let rem = if HW {
-        residual::<HW>(q, h, -2.0)
-    } else {
-        let product = q * h;
-        (-2.0 - product) - mul_err_approx::<false>(q, h, product)
-    };
+    let rem = residual::<HW>(q, h, -2.0);
     // The denominator's low part contains the cubic exponential term,
     // so |l/h| can approach 2^-25. Applying the residual with 1/h alone
     // can miss several ULPs. Use (1/h)(1 - l/h) to include the quadratic
@@ -143,20 +138,16 @@ fn tanh_series<const HW: bool>(x: f64) -> f64 {
     // in double reached 7e-4 ULP of error, enough to step past 1 ULP when
     // rounding upward. |a_2| > |a_3 z|, so the fast two-sum is exact.
     let ph = A3 * zh;
-    let pl = mla::<HW>(
-        A3_LO,
-        zh,
-        mla::<HW>(A3, zl, mul_err_approx::<HW>(A3, zh, ph)),
-    );
+    let pl = mla::<HW>(A3_LO, zh, mla::<HW>(A3, zl, mul_err::<HW>(A3, zh, ph)));
     let mut e = 0.0;
     let yh = fasttwosum(A2_HI, ph, &mut e);
     let yl = e + (A2_LO + (pl + z2 * r));
     // x^3 = ah + al.
     let ah = x * zh;
-    let al = mla::<HW>(x, zl, mul_err_approx::<HW>(x, zh, ah));
+    let al = mla::<HW>(x, zl, mul_err::<HW>(x, zh, ah));
     // t = x^3 y, and x + t (|x| > |t|).
     let th = ah * yh;
-    let tl = mla::<HW>(ah, yl, mla::<HW>(al, yh, mul_err_approx::<HW>(ah, yh, th)));
+    let tl = mla::<HW>(ah, yl, mla::<HW>(al, yh, mul_err::<HW>(ah, yh, th)));
     let mut e2 = 0.0;
     let s = fasttwosum(x, th, &mut e2);
     let low = e2 + tl;
@@ -174,13 +165,9 @@ fn tanh_series<const HW: bool>(x: f64) -> f64 {
 #[cold]
 #[inline(never)]
 fn tanh_series_accurate(x: f64) -> f64 {
-    let negative = x.is_sign_negative();
     let mode = rounding_mode();
     let nearest = mode == Rounding::Nearest;
-    let up = matches!(
-        (negative, mode),
-        (false, Rounding::Up) | (true, Rounding::Down)
-    );
+    let up = mode.rounds_away(x.is_sign_negative());
     let (lo, hi) = tanh_series_interval::<3>(x.abs(), nearest, up);
     let bits = if lo == hi {
         lo
@@ -212,29 +199,16 @@ fn tanh_series_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64
     // geometric terms cost fewer than 2 units each. After 96 terms the
     // tail is below one unit even with 192 fractional bits.
     let error = Fixed::<M>::shifted(4096, 0);
-    let round = |value: Fixed<M>| {
-        let lo = value.rounded_bits(0, up);
-        if !nearest {
-            return lo;
-        }
-        let midpoint = Fixed::from_float(f64::from_bits(lo))
-            .add(Fixed::from_float(f64::from_bits(lo + 1)))
-            .shr(1);
-        let (delta, below) = value.sub(midpoint);
-        lo + u64::from(!below && (delta.0 != [0; M] || lo & 1 != 0))
-    };
-    (round(sum.sub(error).0), round(sum.add(error)))
+    (
+        sum.sub(error).0.rounded_bits_mode(nearest, up),
+        sum.add(error).rounded_bits_mode(nearest, up),
+    )
 }
 
 #[cold]
 #[inline(never)]
 fn tanh_exp_accurate(x: f64) -> f64 {
-    let negative = x.is_sign_negative();
-    let mode = rounding_mode();
-    let up = matches!(
-        (negative, mode),
-        (false, Rounding::Up) | (true, Rounding::Down)
-    );
+    let up = rounding_mode().rounds_away(x.is_sign_negative());
     let ax = x.abs();
     let (lo, hi) = tanh_exp_interval::<3>(ax, up);
     let bits = if lo == hi {
@@ -251,8 +225,7 @@ fn tanh_exp_interval<const M: usize>(ax: f64, up: bool) -> (u64, u64) {
     let k = (two_ax * core::f64::consts::LOG2_E) as i32;
     let input = Fixed::<M>::from_float(two_ax);
     let offset = Fixed::from_192(&LN2).mul(Fixed::shifted(k as u64, Fixed::<M>::FRAC));
-    let (diff, borrow) = input.sub(offset);
-    let reduced = if borrow { offset.sub(input).0 } else { diff };
+    let (reduced, borrow) = input.abs_diff(offset);
     // u = exp(-2|x|) = 2^-k * exp(+-reduced) < 0.61.
     let u = exp_series(reduced, !borrow).shr(k as usize);
     let one = Fixed::<M>::shifted(1, Fixed::<M>::FRAC);

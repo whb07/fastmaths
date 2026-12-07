@@ -5,17 +5,7 @@
 //! per glibc semantics.
 
 use super::arch::{Rounding, rounding_mode};
-#[cfg(not(target_arch = "aarch64"))]
-use super::f64_from_bits;
-#[cfg(not(any(
-    all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    ),
-    target_arch = "aarch64"
-)))]
-use super::floor_f64;
-use super::{copysign, f64_to_bits};
+use super::copysign;
 
 #[cfg(not(target_arch = "aarch64"))]
 const TOINT: f64 = 4503599627370496.0; // 2^52
@@ -28,7 +18,7 @@ const TWO63: f64 = 9_223_372_036_854_775_808.0;
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn trunc_bits(x: f64) -> f64 {
-    let ux = f64_to_bits(x);
+    let ux = x.to_bits();
     let e = ((ux >> 52) & 0x7ff) as i32 - 1023;
     if e < 0 {
         return copysign(0.0, x);
@@ -40,7 +30,48 @@ fn trunc_bits(x: f64) -> f64 {
     if (ux & mask) == 0 {
         return x;
     }
-    f64_from_bits(ux & !mask)
+    f64::from_bits(ux & !mask)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse4.1"
+        ),
+        target_arch = "aarch64"
+    ))
+))]
+#[inline(always)]
+fn floor_f64(x: f64) -> f64 {
+    let u = x.to_bits();
+    let sx = u >> 63;
+    let e = ((u >> 52) & 0x7ff) as i32;
+    if e == 0x7ff {
+        return x + x; // inf, or NaN quieted
+    }
+    let j0 = e - 1023;
+    if j0 < 0 {
+        // |x| < 1: +-0 are returned unchanged (floor(-0) = -0).
+        if (u << 1) == 0 {
+            return x;
+        }
+        return if sx == 1 { -1.0 } else { 0.0 };
+    }
+    if j0 >= 52 {
+        return x;
+    }
+    let mask = (1u64 << (52 - j0)) - 1;
+    if (u & mask) == 0 {
+        return x;
+    }
+    let mut ui = u & !mask;
+    if sx == 1 {
+        // negative: floor moves away from zero
+        ui = ui.wrapping_add(1u64 << (52 - j0));
+    }
+    f64::from_bits(ui)
 }
 
 // trunc/floor/ceil/round/rint/nearbyint: single hardware instructions on
@@ -165,11 +196,7 @@ pub fn round(x: f64) -> f64 {
             let t = trunc_bits(x);
             let frac = x - t;
             let afrac = frac.abs();
-            let mut y = if afrac < 0.5 { t } else { t + copysign(1.0, x) };
-            if y == 0.0 {
-                y = copysign(0.0, x);
-            }
-            return y;
+            return if afrac < 0.5 { t } else { t + copysign(1.0, x) };
         }
         // Already an integer or inf, returned as is; a NaN, quieted. (Not
         // x + 0.0: LLVM folds that to x, not counting the quieting.)
@@ -256,8 +283,53 @@ pub fn nearbyint(x: f64) -> f64 {
     }
 }
 
-/// `roundsd` in the current rounding mode without INEXACT, for builds that
-/// detect SSE4.1 at run time.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+mod sse41_round {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch_intr;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch_intr;
+
+    #[cfg(target_feature = "sse4.1")]
+    pub(super) const ROUND_DOWN: i32 = 1;
+    #[cfg(target_feature = "sse4.1")]
+    pub(super) const ROUND_UP: i32 = 2;
+    #[cfg(target_feature = "sse4.1")]
+    pub(super) const ROUND_TO_ZERO: i32 = 3;
+    pub(super) const ROUND_CUR_DIRECTION: i32 = 4;
+    pub(super) const ROUND_NO_EXC: i32 = 8;
+
+    /// `roundsd` in the current rounding mode without INEXACT, for builds that
+    /// detect SSE4.1 at run time.
+    #[cfg(not(target_feature = "sse4.1"))]
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn nearbyint_sse41(x: f64) -> f64 {
+        // SAFETY: SSE4.1 implies SSE2 and is enabled for this function.
+        #[allow(unused_unsafe)]
+        unsafe {
+            let v = arch_intr::_mm_set_sd(x);
+            // Use the current rounding mode and suppress the precision exception.
+            arch_intr::_mm_cvtsd_f64(arch_intr::_mm_round_sd::<
+                { ROUND_CUR_DIRECTION | ROUND_NO_EXC },
+            >(v, v))
+        }
+    }
+
+    /// SSE4.1 `roundsd` with an immediate rounding control.
+    #[cfg(target_feature = "sse4.1")]
+    #[inline(always)]
+    pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
+        // SAFETY: SSE2 and SSE4.1 are enabled at compile time (see the cfg).
+        #[allow(unused_unsafe)]
+        unsafe {
+            let v = arch_intr::_mm_set_sd(x);
+            arch_intr::_mm_cvtsd_f64(arch_intr::_mm_round_sd::<MODE>(v, v))
+        }
+    }
+}
 #[cfg(all(
     any(
         target_arch = "x86_64",
@@ -265,65 +337,14 @@ pub fn nearbyint(x: f64) -> f64 {
     ),
     not(target_feature = "sse4.1")
 ))]
-#[target_feature(enable = "sse4.1")]
-unsafe fn nearbyint_sse41(x: f64) -> f64 {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
-    // SAFETY: SSE4.1 implies SSE2 and is enabled for this function.
-    #[allow(unused_unsafe)]
-    unsafe {
-        let v = _mm_set_sd(x);
-        // Use the current rounding mode and suppress the precision exception.
-        _mm_cvtsd_f64(_mm_round_sd::<12>(v, v))
-    }
-}
-
+use sse41_round::nearbyint_sse41;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse4.1"
 ))]
-const ROUND_TO_ZERO: i32 = 3;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
-const ROUND_DOWN: i32 = 1;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
-const ROUND_UP: i32 = 2;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
-const ROUND_CUR_DIRECTION: i32 = 4;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
-const ROUND_NO_EXC: i32 = 8;
-
-/// SSE4.1 `roundsd` with an immediate rounding control.
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
-#[inline(always)]
-pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_round_sd, _mm_set_sd};
-    // SAFETY: SSE2 and SSE4.1 are enabled at compile time (see the cfg).
-    #[allow(unused_unsafe)]
-    unsafe {
-        let v = _mm_set_sd(x);
-        _mm_cvtsd_f64(_mm_round_sd::<MODE>(v, v))
-    }
-}
+use sse41_round::{
+    ROUND_CUR_DIRECTION, ROUND_DOWN, ROUND_NO_EXC, ROUND_TO_ZERO, ROUND_UP, roundsd,
+};
 
 /// nearbyint in integer arithmetic on the bits, for targets without SSE4.1/FRINTI.
 #[cfg_attr(
@@ -338,7 +359,7 @@ pub(super) fn roundsd<const MODE: i32>(x: f64) -> f64 {
 )]
 #[inline(always)]
 pub(crate) fn nearbyint_bits(x: f64) -> f64 {
-    let ux = f64_to_bits(x);
+    let ux = x.to_bits();
     let e = ((ux >> 52) & 0x7ff) as i32 - 1023;
     if e >= 52 || ux << 1 == 0 {
         // Already an integer (or +-0), or inf/NaN: x + x quiets a NaN.
@@ -588,6 +609,22 @@ mod tests {
             assert_eq!(lround(9.223372036854775808e18), i64::MIN);
             assert_eq!(lround(f64::INFINITY), i64::MIN);
             assert_eq!(lround(f64::NAN), i64::MIN);
+        }
+    }
+
+    #[test]
+    fn test_floor() {
+        let values = [
+            0.0, -0.0, 0.1, -0.1, 0.9, -0.9, 1.0, -1.0, 1.1, -1.1, 1.9, -1.9, 2.0, -2.0, 1e15,
+            -1e15, 1e20, -1e20, 5e-324, -5e-324, 2.2e-308, -2.2e-308,
+        ];
+        for &x in &values {
+            // Compare bits so the sign of zero is checked too.
+            assert_eq!(
+                super::floor_f64(x).to_bits(),
+                x.floor().to_bits(),
+                "floor_f64({x}) failed"
+            );
         }
     }
 }

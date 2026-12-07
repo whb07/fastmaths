@@ -112,31 +112,42 @@ run_one() {
         exit "$status"
     ) 2>&1 | tee "$log"; then
         echo "$i" >> "$fail_file"
-        # Stop any in-flight runs as soon as one fails.
-        jobs -pr | xargs -r kill || true
-    elif rg -n -q "test result: FAILED|failures:|panicked at|error: test failed" "$log" 2>/dev/null; then
+    elif grep -E -q "test result: FAILED|failures:|panicked at|error: test failed" "$log" 2>/dev/null; then
         echo "$i" >> "$fail_file"
-        jobs -pr | xargs -r kill || true
     fi
+}
+
+stop_in_flight() {
+    jobs -pr | xargs -r kill 2>/dev/null || true
 }
 
 running=0
 for i in $(seq 1 "$runs"); do
     if [[ -s "$fail_file" ]]; then
+        stop_in_flight
         break
     fi
     run_one "$i" &
     running=$((running + 1))
     if [[ "$running" -ge "$parallel" ]]; then
-        wait -n
+        wait -n || true
         running=$((running - 1))
         if [[ -s "$fail_file" ]]; then
+            stop_in_flight
             break
         fi
     fi
 done
 
-wait
+while [[ "$running" -gt 0 ]]; do
+    wait -n || true
+    running=$((running - 1))
+    if [[ -s "$fail_file" ]]; then
+        stop_in_flight
+        break
+    fi
+done
+wait 2>/dev/null || true
 
 if [[ -s "$fail_file" ]]; then
     while IFS= read -r i; do
@@ -152,9 +163,7 @@ if [[ -s "$fail_file" ]]; then
         echo "---- last 200 lines ----"
         tail -n 200 "$log"
     done < "$fail_file"
-    rm -f "$fail_file"
     exit 1
 fi
 
-rm -f "$fail_file"
 echo "All $runs runs passed."

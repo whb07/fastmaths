@@ -1,6 +1,6 @@
 //! Fixed-point gamma near a directed rounding boundary.
 
-use super::arch::{Rounding, rounding_mode};
+use super::arch::rounding_mode;
 use super::exp_precision::exp_series;
 use super::fixed::{Fixed, LN2};
 use super::log_precision::log_series;
@@ -120,16 +120,10 @@ pub(super) fn gamma_directed(x: f64) -> f64 {
     let log_high = (log.0[3] << 48) | (log.0[2] >> 16);
     let k = (log_high / (LN2[2] >> 16)) as i32;
     let offset = ln2.mul(Value::shifted(k as u64, FRAC));
-    let (reduced, borrow) = log.sub(offset);
-    let reduced = if borrow { offset.sub(log).0 } else { reduced };
+    let (reduced, borrow) = log.abs_diff(offset);
     let exp = exp_series(reduced, log_negative ^ borrow);
     let k = if log_negative { -k } else { k };
-    let up = rounding_mode()
-        == if negative {
-            Rounding::Down
-        } else {
-            Rounding::Up
-        };
+    let up = rounding_mode().rounds_away(negative);
 
     // Each of at most 248 products adds at most two units of relative
     // truncation error. The log series propagates errors geometrically

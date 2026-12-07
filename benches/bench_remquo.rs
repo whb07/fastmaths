@@ -1,7 +1,7 @@
-use criterion::{Criterion, black_box};
+use criterion::Criterion;
 
 mod common;
-use common::{configure_criterion, gen_pairs, glibc_remquo};
+use common::{bench_inputs2_f64_i32, configure_criterion, gen_pairs, glibc_remquo};
 
 fn bench_remquo(c: &mut Criterion) {
     let inputs = vec![
@@ -20,69 +20,11 @@ fn bench_remquo(c: &mut Criterion) {
     }
 
     let mut group = c.benchmark_group("remquo/smoke");
-    group.bench_function("fastmaths", |b| {
-        b.iter(|| {
-            let mut acc = 0.0;
-            let mut acc_q = 0i32;
-            for &(x, y) in &inputs {
-                let (r, q) = black_box(fastmaths::remquo as fn(f64, f64) -> (f64, i32))(
-                    black_box(x),
-                    black_box(y),
-                );
-                acc += r;
-                acc_q ^= q;
-            }
-            black_box((acc, acc_q))
-        })
-    });
-    group.bench_function("glibc", |b| {
-        b.iter(|| {
-            let mut acc = 0.0;
-            let mut acc_q = 0i32;
-            for &(x, y) in &inputs {
-                let (r, q) = black_box(glibc_remquo as fn(f64, f64) -> (f64, i32))(
-                    black_box(x),
-                    black_box(y),
-                );
-                acc += r;
-                acc_q ^= q;
-            }
-            black_box((acc, acc_q))
-        })
-    });
+    bench_inputs2_f64_i32(&mut group, &inputs, fastmaths::remquo, glibc_remquo);
     group.finish();
 
     let mut group = c.benchmark_group("remquo/common");
-    group.bench_function("fastmaths", |b| {
-        b.iter(|| {
-            let mut acc = 0.0;
-            let mut acc_q = 0i32;
-            for &(x, y) in &common {
-                let (r, q) = black_box(fastmaths::remquo as fn(f64, f64) -> (f64, i32))(
-                    black_box(x),
-                    black_box(y),
-                );
-                acc += r;
-                acc_q ^= q;
-            }
-            black_box((acc, acc_q))
-        })
-    });
-    group.bench_function("glibc", |b| {
-        b.iter(|| {
-            let mut acc = 0.0;
-            let mut acc_q = 0i32;
-            for &(x, y) in &common {
-                let (r, q) = black_box(glibc_remquo as fn(f64, f64) -> (f64, i32))(
-                    black_box(x),
-                    black_box(y),
-                );
-                acc += r;
-                acc_q ^= q;
-            }
-            black_box((acc, acc_q))
-        })
-    });
+    bench_inputs2_f64_i32(&mut group, &common, fastmaths::remquo, glibc_remquo);
     group.finish();
 }
 

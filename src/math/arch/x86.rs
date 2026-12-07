@@ -1,19 +1,21 @@
+#[cfg(target_arch = "x86")]
+use core::arch::x86 as arch_intr;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64 as arch_intr;
+
 /// Hardware fused multiply-add, for builds with the `fma` target feature:
 /// the intrinsic, which LLVM schedules and folds like any other operation.
-#[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+#[cfg(target_feature = "fma")]
 #[inline(always)]
 pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86_64::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
     // SAFETY: FMA (and SSE2) are enabled for the whole build (see the cfg).
-    unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
-}
-
-#[cfg(all(target_arch = "x86", target_feature = "fma"))]
-#[inline(always)]
-pub(crate) unsafe fn fma_hw(a: f64, b: f64, c: f64) -> f64 {
-    use core::arch::x86::{_mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd};
-    // SAFETY: FMA (and SSE2) are enabled for the whole build (see the cfg).
-    unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
+    unsafe {
+        arch_intr::_mm_cvtsd_f64(arch_intr::_mm_fmadd_sd(
+            arch_intr::_mm_set_sd(a),
+            arch_intr::_mm_set_sd(b),
+            arch_intr::_mm_set_sd(c),
+        ))
+    }
 }
 
 #[cfg(not(target_feature = "fma"))]
@@ -38,92 +40,65 @@ pub(crate) unsafe fn fma_hw_with_flags(a: f64, b: f64, c: f64) -> f64 {
     r
 }
 
-/// Run-time FMA detection for builds without the `fma` target feature.
-/// The result is cached; racing first calls just detect twice.
-#[cold]
-fn detect_fma() -> bool {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{__cpuid, _xgetbv, has_cpuid};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{__cpuid, _xgetbv};
+const FEAT_INIT: u8 = 1 << 0;
+const FEAT_FMA: u8 = 1 << 1;
+const FEAT_SSE41: u8 = 1 << 2;
 
+/// Run-time CPUID feature detection for builds without `fma` / `sse4.1`.
+/// The bitmask is cached; racing first calls just detect twice.
+#[cold]
+fn detect_features() -> u8 {
+    let mut flags = FEAT_INIT;
     #[cfg(target_arch = "x86")]
-    if !has_cpuid() {
-        return false;
+    if !arch_intr::has_cpuid() {
+        return flags;
     }
     // SAFETY: CPUID is available (always on x86_64, checked above on x86).
     // (`__cpuid` is a safe fn on newer toolchains, hence the allow.)
     #[allow(unused_unsafe)]
-    let leaf1 = unsafe { __cpuid(1) };
+    let leaf1 = unsafe { arch_intr::__cpuid(1) };
+    if leaf1.ecx & (1 << 19) != 0 {
+        flags |= FEAT_SSE41;
+    }
     let fma = leaf1.ecx & (1 << 12) != 0;
     let osxsave = leaf1.ecx & (1 << 27) != 0;
     let avx = leaf1.ecx & (1 << 28) != 0;
-    if !(fma && osxsave && avx) {
-        return false;
+    if fma && osxsave && avx {
+        // VEX-encoded instructions also need the OS to save XMM and YMM state.
+        // SAFETY: OSXSAVE is set, so XGETBV is supported.
+        let xcr0 = unsafe { arch_intr::_xgetbv(0) };
+        if xcr0 & 0b110 == 0b110 {
+            flags |= FEAT_FMA;
+        }
     }
-    // VEX-encoded instructions also need the OS to save XMM and YMM state.
-    // SAFETY: OSXSAVE is set, so XGETBV is supported.
-    let xcr0 = unsafe { _xgetbv(0) };
-    xcr0 & 0b110 == 0b110
+    flags
+}
+
+#[inline]
+fn features() -> u8 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Relaxed);
+    if state != 0 {
+        return state;
+    }
+    let flags = detect_features();
+    STATE.store(flags, Ordering::Relaxed);
+    flags
 }
 
 #[inline]
 pub(crate) fn fma_detected() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    const UNKNOWN: u8 = 0;
-    const NO: u8 = 1;
-    const YES: u8 = 2;
-    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
-    match STATE.load(Ordering::Relaxed) {
-        YES => true,
-        NO => false,
-        _ => {
-            let found = detect_fma();
-            STATE.store(if found { YES } else { NO }, Ordering::Relaxed);
-            found
-        }
-    }
+    features() & FEAT_FMA != 0
 }
 
-/// Run-time SSE4.1 detection (for `roundsd`), cached like `fma_detected`.
+/// Run-time SSE4.1 detection (for `roundsd`), sharing the cached CPUID bitmask.
 #[cfg(not(target_feature = "sse4.1"))]
 #[inline]
 pub(crate) fn sse41_detected() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    const UNKNOWN: u8 = 0;
-    const NO: u8 = 1;
-    const YES: u8 = 2;
-    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
-    match STATE.load(Ordering::Relaxed) {
-        YES => true,
-        NO => false,
-        _ => {
-            let found = detect_sse41();
-            STATE.store(if found { YES } else { NO }, Ordering::Relaxed);
-            found
-        }
-    }
+    features() & FEAT_SSE41 != 0
 }
 
-#[cfg(not(target_feature = "sse4.1"))]
-#[cold]
-fn detect_sse41() -> bool {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{__cpuid, has_cpuid};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::__cpuid;
-
-    #[cfg(target_arch = "x86")]
-    if !has_cpuid() {
-        return false;
-    }
-    // SAFETY: CPUID is available (always on x86_64, checked above on x86).
-    #[allow(unused_unsafe)]
-    let leaf1 = unsafe { __cpuid(1) };
-    leaf1.ecx & (1 << 19) != 0
-}
-
-#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 fn mxcsr() -> u32 {
     let mut csr = core::mem::MaybeUninit::<u32>::uninit();
@@ -139,7 +114,6 @@ fn mxcsr() -> u32 {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 pub(crate) fn inexact_is_masked_and_set() -> bool {
     const MASK_AND_STATUS: u32 = (1 << 12) | (1 << 5);
@@ -148,7 +122,6 @@ pub(crate) fn inexact_is_masked_and_set() -> bool {
 
 /// The rounding direction in MXCSR (bits 13-14), which governs SSE
 /// arithmetic.
-#[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 pub(crate) fn rounding_mode() -> super::Rounding {
     match (mxcsr() >> 13) & 3 {

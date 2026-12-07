@@ -22,6 +22,11 @@ pub const FE_DOWNWARD: i32 = 0x80_0000;
 #[cfg(target_arch = "aarch64")]
 pub const FE_TOWARDZERO: i32 = 0xc0_0000;
 
+#[allow(dead_code)]
+pub const ALL_MODES: [i32; 4] = [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+#[allow(dead_code)]
+pub const DIRECTED_MODES: [i32; 3] = [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+
 struct RoundingModeGuard(i32);
 
 impl Drop for RoundingModeGuard {

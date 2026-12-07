@@ -10,7 +10,7 @@
 //! a tail (`exp::exp_with_tail`). Negative x with |y| <= 64 an integer uses
 //! exact double-double repeated multiplication (`powi`).
 
-use super::{LN2_HI, LN2_LO, f64_from_bits, f64_to_bits, fma_internal};
+use super::{LN2_HI, LN2_LO, fma};
 
 const POW_LOG_TABLE_BITS: u32 = 7;
 const POW_LOG_N: u64 = 1u64 << POW_LOG_TABLE_BITS;
@@ -427,7 +427,7 @@ fn classify_integer(x: f64) -> (bool, bool) {
     if !x.is_finite() {
         return (false, false);
     }
-    let ux = f64_to_bits(x) & 0x7fff_ffff_ffff_ffffu64;
+    let ux = x.to_bits() & 0x7fff_ffff_ffff_ffffu64;
     let exp = ((ux >> 52) & 0x7ff) as i32;
     if exp < 1023 {
         return (x == 0.0, false);
@@ -454,7 +454,7 @@ fn dd_mul(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
     if !p.is_finite() || !a_hi.is_finite() || !b_hi.is_finite() {
         return (p, 0.0);
     }
-    let e = fma_internal(a_hi, b_hi, -p) + (a_hi * b_lo + a_lo * b_hi) + (a_lo * b_lo);
+    let e = fma(a_hi, b_hi, -p) + (a_hi * b_lo + a_lo * b_hi) + (a_lo * b_lo);
     let hi = p + e;
     let lo = (p - hi) + e;
     (hi, lo)
@@ -521,24 +521,29 @@ fn powi(base: f64, mut exp: i64) -> f64 {
     dd_recip(acc_hi, acc_lo)
 }
 
-#[inline]
-fn log_inline_generic(ix: u64, tail: &mut f64) -> f64 {
+#[inline(always)]
+fn log_inline<const HW: bool>(ix: u64, tail: &mut f64) -> f64 {
     let tmp = ix.wrapping_sub(POW_LOG_OFF);
     let i = ((tmp >> (52 - POW_LOG_TABLE_BITS)) & (POW_LOG_N - 1)) as usize;
     let k = ((tmp as i64) >> 52) as i32;
     let iz = ix.wrapping_sub(tmp & (0x0fffu64 << 52));
-    let z = f64_from_bits(iz);
+    let z = f64::from_bits(iz);
     let kd = k as f64;
 
-    let invc = f64_from_bits(POW_LOG_INVC[i]);
-    let logc = f64_from_bits(POW_LOG_LOGC[i]);
-    let logctail = f64_from_bits(POW_LOG_LOGCTAIL[i]);
+    let invc = f64::from_bits(POW_LOG_INVC[i]);
+    let logc = f64::from_bits(POW_LOG_LOGC[i]);
+    let logctail = f64::from_bits(POW_LOG_LOGCTAIL[i]);
 
-    let zhi = f64_from_bits((iz.wrapping_add(1u64 << 31)) & (!0u64 << 32));
-    let zlo = z - zhi;
-    let rhi = zhi * invc - 1.0;
-    let rlo = zlo * invc;
-    let r = rhi + rlo;
+    let (rhi, rlo, r) = if HW {
+        let r = super::fma_t::<true>(z, invc, -1.0);
+        (0.0, 0.0, r)
+    } else {
+        let zhi = f64::from_bits((iz.wrapping_add(1u64 << 31)) & (!0u64 << 32));
+        let zlo = z - zhi;
+        let rhi = zhi * invc - 1.0;
+        let rlo = zlo * invc;
+        (rhi, rlo, rhi + rlo)
+    };
 
     let t1 = kd * LN2_HI + logc;
     let t2 = t1 + r;
@@ -549,11 +554,19 @@ fn log_inline_generic(ix: u64, tail: &mut f64) -> f64 {
     let ar2 = r * ar;
     let ar3 = r * ar2;
 
-    let arhi = POW_LOG_A[0] * rhi;
-    let arhi2 = rhi * arhi;
-    let hi = t2 + arhi2;
-    let lo3 = rlo * (ar + arhi);
-    let lo4 = t2 - hi + arhi2;
+    let (hi, lo3, lo4) = if HW {
+        let hi = t2 + ar2;
+        let lo3 = super::mul_err::<true>(ar, r, ar2);
+        let lo4 = t2 - hi + ar2;
+        (hi, lo3, lo4)
+    } else {
+        let arhi = POW_LOG_A[0] * rhi;
+        let arhi2 = rhi * arhi;
+        let hi = t2 + arhi2;
+        let lo3 = rlo * (ar + arhi);
+        let lo4 = t2 - hi + arhi2;
+        (hi, lo3, lo4)
+    };
 
     let p = ar3
         * (POW_LOG_A[1]
@@ -566,59 +579,19 @@ fn log_inline_generic(ix: u64, tail: &mut f64) -> f64 {
 }
 
 #[inline(always)]
-fn log_inline_fma(ix: u64, tail: &mut f64) -> f64 {
-    let tmp = ix.wrapping_sub(POW_LOG_OFF);
-    let i = ((tmp >> (52 - POW_LOG_TABLE_BITS)) & (POW_LOG_N - 1)) as usize;
-    let k = ((tmp as i64) >> 52) as i32;
-    let iz = ix.wrapping_sub(tmp & (0x0fffu64 << 52));
-    let z = f64_from_bits(iz);
-    let kd = k as f64;
-
-    let invc = f64_from_bits(POW_LOG_INVC[i]);
-    let logc = f64_from_bits(POW_LOG_LOGC[i]);
-    let logctail = f64_from_bits(POW_LOG_LOGCTAIL[i]);
-
-    let r = super::fma_t::<true>(z, invc, -1.0);
-
-    let t1 = kd * LN2_HI + logc;
-    let t2 = t1 + r;
-    let lo1 = kd * LN2_LO + logctail;
-    let lo2 = t1 - t2 + r;
-
-    let ar = POW_LOG_A[0] * r;
-    let ar2 = r * ar;
-    let ar3 = r * ar2;
-
-    let hi = t2 + ar2;
-    let lo3 = super::mul_err::<true>(ar, r, ar2);
-    let lo4 = t2 - hi + ar2;
-
-    let p = ar3
-        * (POW_LOG_A[1]
-            + r * POW_LOG_A[2]
-            + ar2 * (POW_LOG_A[3] + r * POW_LOG_A[4] + ar2 * (POW_LOG_A[5] + r * POW_LOG_A[6])));
-    let lo = lo1 + lo2 + lo3 + lo4 + p;
-    let y = hi + lo;
-    *tail = hi - y + lo;
-    y
-}
-
-#[inline]
-fn mul_log_generic(y: f64, hi: f64, lo: f64) -> (f64, f64) {
-    let yhi = f64_from_bits(f64_to_bits(y) & (!0u64 << 27));
-    let ylo = y - yhi;
-    let lhi = f64_from_bits(f64_to_bits(hi) & (!0u64 << 27));
-    let llo = hi - lhi + lo;
-    let ehi = yhi * lhi;
-    let elo = ylo * lhi + y * llo;
-    (ehi, elo)
-}
-
-#[inline(always)]
-fn mul_log_fma(y: f64, hi: f64, lo: f64) -> (f64, f64) {
-    let ehi = y * hi;
-    let elo = y * lo + super::mul_err::<true>(y, hi, ehi);
-    (ehi, elo)
+fn mul_log<const HW: bool>(y: f64, hi: f64, lo: f64) -> (f64, f64) {
+    if HW {
+        let ehi = y * hi;
+        let elo = y * lo + super::mul_err::<true>(y, hi, ehi);
+        (ehi, elo)
+    } else {
+        let (yhi, ylo) = super::utils::split_26(y);
+        let (lhi, hi_rem) = super::utils::split_26(hi);
+        let llo = hi_rem + lo;
+        let ehi = yhi * lhi;
+        let elo = ylo * lhi + y * llo;
+        (ehi, elo)
+    }
 }
 
 #[cfg(any(
@@ -643,13 +616,8 @@ fn pow_exp_impl<const HW: bool>(ix: u64, y: f64, negative: bool) -> f64 {
 #[inline(always)]
 fn pow_argument<const HW: bool>(ix: u64, y: f64) -> (f64, f64) {
     let mut lo = 0.0;
-    if HW {
-        let hi = log_inline_fma(ix, &mut lo);
-        mul_log_fma(y, hi, lo)
-    } else {
-        let hi = log_inline_generic(ix, &mut lo);
-        mul_log_generic(y, hi, lo)
-    }
+    let hi = log_inline::<HW>(ix, &mut lo);
+    mul_log::<HW>(y, hi, lo)
 }
 
 #[cold]
@@ -900,8 +868,7 @@ fn pow_special(x: f64, y: f64) -> f64 {
     }
     let sign_neg = y_is_odd;
     let ax = -x;
-    let y_abs = y.abs();
-    if y_abs < (1u64 << 53) as f64 {
+    if ay <= POWI_EXP_CUTOFF as f64 {
         let yi = y as i64;
         // powi's intermediates are powers |x|^k with k <= |y|, plus
         // double-double error terms ~2^-106 smaller. Use it only when all of
@@ -909,15 +876,11 @@ fn pow_special(x: f64, y: f64) -> f64 {
         // raises spurious flags (and loses accuracy), so use exp/log instead.
         let field = (ax.to_bits() >> 52) as i64;
         let e = if field == 0 { -1075 } else { field - 1023 };
-        if yi.abs() > POWI_EXP_CUTOFF
-            || (e.abs() + 1) * yi.abs() > 900
-            || !super::utils::rounds_to_nearest()
-        {
-            return pow_exp(normalized_bits(ax), y, sign_neg);
+        if (e.abs() + 1) * yi.abs() <= 900 && super::utils::rounds_to_nearest() {
+            // In round-to-nearest, `powi` evaluates the exact integer power in
+            // double-double with `x`'s sign carried through every partial product.
+            return powi(x, yi);
         }
-        // In round-to-nearest, `powi` evaluates the exact integer power in
-        // double-double with `x`'s sign carried through every partial product.
-        return powi(x, yi);
     }
 
     pow_exp(normalized_bits(ax), y, sign_neg)

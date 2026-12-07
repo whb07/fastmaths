@@ -91,6 +91,15 @@ impl<const M: usize> Fixed<M> {
         (Self(words), borrow)
     }
 
+    pub(super) fn abs_diff(self, other: Self) -> (Self, bool) {
+        let (diff, borrow) = self.sub(other);
+        if borrow {
+            (other.sub(self).0, true)
+        } else {
+            (diff, false)
+        }
+    }
+
     pub(super) fn mul(self, other: Self) -> Self {
         let mut product = [0; 8];
         for (i, a) in self.0.into_iter().enumerate() {
@@ -165,5 +174,19 @@ impl<const M: usize> Fixed<M> {
         let biased = (exponent + 1023).max(0) as u64;
         let result = (biased << 52) | (significand & SIGNIFICAND_MASK);
         result + u64::from(up && remainder)
+    }
+
+    /// Round to binary64 bits in either round-to-nearest-even (`nearest`) or
+    /// directed (`up`) mode at scale 0.
+    pub(super) fn rounded_bits_mode(self, nearest: bool, up: bool) -> u64 {
+        let lo = self.rounded_bits(0, up);
+        if !nearest {
+            return lo;
+        }
+        let midpoint = Self::from_float(f64::from_bits(lo))
+            .add(Self::from_float(f64::from_bits(lo + 1)))
+            .shr(1);
+        let (delta, below) = self.sub(midpoint);
+        lo + u64::from(!below && (delta.0 != [0; M] || lo & 1 != 0))
     }
 }

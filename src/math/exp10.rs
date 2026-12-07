@@ -8,16 +8,12 @@
 //! its own short polynomial, and scales by 2^(k/N) from the table shared with
 //! exp/exp2 (`EXP_TAB_U64`); extreme results use exp2's `specialcase`.
 
-use super::exp::EXP_TAB_U64;
+use super::exp::{EXP_TAB_U64, EXP_TABLE_BITS, N, SHIFT};
 use super::exp_precision::exp_directed;
 use super::exp2::specialcase;
 use super::fixed::Base;
+use super::mla;
 use super::utils::rounds_to_nearest;
-use super::{f64_from_bits, f64_to_bits, mla};
-
-const EXP_TABLE_BITS: u32 = 7;
-const N: u64 = 1u64 << EXP_TABLE_BITS;
-const SHIFT: f64 = f64::from_bits(0x4338_0000_0000_0000);
 
 /// Just above log10(2)/2N, the largest |r| with k = round(z).
 const R_MAX: f64 = 0.001_177;
@@ -72,7 +68,7 @@ unsafe fn exp10_fma(x: f64) -> f64 {
 fn exp10_impl<const HW: bool>(x: f64) -> f64 {
     // One test for everything unusual: |x| < 2^-56, |x| >= 256, inf or NaN
     // (the over/underflow bounds ~308.25 and ~-323.61 both lie beyond 256).
-    let ix = f64_to_bits(x);
+    let ix = x.to_bits();
     let abstop = ((ix >> 52) & 0x7ff) as u32;
     if abstop.wrapping_sub(0x3c7) >= 0x407 - 0x3c7 {
         if !x.is_finite() {
@@ -108,7 +104,7 @@ fn exp10_impl<const HW: bool>(x: f64) -> f64 {
     }
 
     let kd = mla::<HW>(x, INVLOG10_2N, SHIFT);
-    let mut ki = f64_to_bits(kd);
+    let mut ki = kd.to_bits();
     let mut kd = kd - SHIFT;
     let mut r = mla::<HW>(kd, NEGLOG10_2LO_N, mla::<HW>(kd, NEGLOG10_2HI_N, x));
     if !super::arch::HAS_ROUNDING_MODE && r.abs() > R_MAX {
@@ -125,9 +121,9 @@ fn exp10_impl<const HW: bool>(x: f64) -> f64 {
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
+    let tail = f64::from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
     let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
-    let scale = f64_from_bits(sbits);
+    let scale = f64::from_bits(sbits);
 
     let r2 = r * r;
     let p = mla::<HW>(r, EXP10_C1, EXP10_C0);

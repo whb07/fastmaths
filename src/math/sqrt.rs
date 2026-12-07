@@ -226,20 +226,9 @@ mod tests {
     ))]
     #[test]
     fn sqrt_portable_all_rounding_modes_and_flags() {
-        use crate::math::test_fenv::with_ieee_flags;
+        use crate::math::test_fenv::{INEXACT, with_ieee_flags};
+        use crate::test_rounding::{ALL_MODES, with_rounding_mode};
         use core::hint::black_box;
-
-        #[cfg(target_arch = "x86_64")]
-        const MODES: [i32; 4] = [0x000, 0x400, 0x800, 0xc00];
-        #[cfg(target_arch = "aarch64")]
-        const MODES: [i32; 4] = [0x0000_0000, 0x0080_0000, 0x0040_0000, 0x00c0_0000];
-        #[cfg(target_arch = "x86_64")]
-        const INEXACT: u32 = 1 << 5;
-        #[cfg(target_arch = "aarch64")]
-        const INEXACT: u32 = 1 << 4;
-        unsafe extern "C" {
-            fn fesetround(round: i32) -> i32;
-        }
 
         let exact_squares = [
             0.0,
@@ -274,41 +263,41 @@ mod tests {
             }
         }
 
-        for mode in MODES {
-            unsafe { fesetround(mode) };
-            for &x in &exact_squares {
-                let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
-                let expected = sqrt_hw(black_box(x));
-                assert_eq!(
-                    got.to_bits(),
-                    expected.to_bits(),
-                    "sqrt_portable exact({x:e}) mode {mode:#x}"
-                );
-                assert_eq!(flags, 0, "sqrt_portable exact({x:e}) mode {mode:#x} flags");
-            }
-            for &x in &inexact_inputs {
-                let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
-                let (expected, hw_flags) = with_ieee_flags(|| sqrt_hw(black_box(x)));
-                assert_eq!(
-                    got.to_bits(),
-                    expected.to_bits(),
-                    "sqrt_portable inexact({x:e}) mode {mode:#x}"
-                );
-                assert_eq!(
-                    flags, INEXACT,
-                    "sqrt_portable inexact({x:e}) mode {mode:#x} flags (hw {hw_flags:#x})"
-                );
-            }
-            for &x in &random {
-                let got = sqrt_portable(black_box(x));
-                let expected = sqrt_hw(black_box(x));
-                assert_eq!(
-                    got.to_bits(),
-                    expected.to_bits(),
-                    "sqrt_portable rand({x:e}) mode {mode:#x}"
-                );
-            }
-            unsafe { fesetround(MODES[0]) };
+        for mode in ALL_MODES {
+            with_rounding_mode(mode, || {
+                for &x in &exact_squares {
+                    let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
+                    let expected = sqrt_hw(black_box(x));
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "sqrt_portable exact({x:e}) mode {mode:#x}"
+                    );
+                    assert_eq!(flags, 0, "sqrt_portable exact({x:e}) mode {mode:#x} flags");
+                }
+                for &x in &inexact_inputs {
+                    let (got, flags) = with_ieee_flags(|| sqrt_portable(black_box(x)));
+                    let (expected, hw_flags) = with_ieee_flags(|| sqrt_hw(black_box(x)));
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "sqrt_portable inexact({x:e}) mode {mode:#x}"
+                    );
+                    assert_eq!(
+                        flags, INEXACT,
+                        "sqrt_portable inexact({x:e}) mode {mode:#x} flags (hw {hw_flags:#x})"
+                    );
+                }
+                for &x in &random {
+                    let got = sqrt_portable(black_box(x));
+                    let expected = sqrt_hw(black_box(x));
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "sqrt_portable rand({x:e}) mode {mode:#x}"
+                    );
+                }
+            });
         }
     }
 }

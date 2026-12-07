@@ -21,7 +21,7 @@ const C7: f64 = 1.0 / 7.0;
 const C9: f64 = 1.0 / 9.0;
 const TWO46: f64 = 70_368_744_177_664.0;
 
-/// atan(p / q) for 0 <= p <= q (both double-doubles, q > 0), or with `swap`,
+/// atan(p / q) for 0 <= p <= q (q > 0), or with `swap`,
 /// pi/2 - atan(p / q) = atan(q / p), as an unevaluated sum (h, l).
 ///
 /// `ratio` is any approximation of p / q in [0, 1]; it only picks the table
@@ -32,14 +32,7 @@ const TWO46: f64 = 70_368_744_177_664.0;
 /// The caller keeps p and q away from the underflow range: p / q >= 2^-70
 /// or p = 0, and q in [2^-70, 2^70].
 #[inline(always)]
-pub(super) fn atan_frac_dd<const HW: bool>(
-    ph: f64,
-    pl: f64,
-    qh: f64,
-    ql: f64,
-    ratio: f64,
-    swap: bool,
-) -> (f64, f64) {
+pub(super) fn atan_frac_dd<const HW: bool>(p: f64, q: f64, ratio: f64, swap: bool) -> (f64, f64) {
     // c = ratio rounded to a multiple of 1/64: adding 2^46 (ULP 2^-6) rounds
     // it, in any rounding mode to a neighbour, so c is in [0, 1] and the
     // index i = 64 c (the low mantissa bits of s) is in 0..=64. Below 1/128
@@ -52,7 +45,7 @@ pub(super) fn atan_frac_dd<const HW: bool>(
     };
     let c = s - TWO46;
     let i = (s.to_bits() & 0x7f) as usize;
-    let (th, tail) = atan_reduced::<HW>(ph, pl, qh, ql, c);
+    let (th, tail) = atan_reduced::<HW>(p, q, c);
     if swap {
         sum_dd(ACOT_I64[i.min(64)], -th, -tail)
     } else {
@@ -63,17 +56,17 @@ pub(super) fn atan_frac_dd<const HW: bool>(
 /// atan(t) for t = (p - c q) / (q + c p), as th + tail with th the leading
 /// term, for |t| <= ~1/128.
 #[inline(always)]
-fn atan_reduced<const HW: bool>(ph: f64, pl: f64, qh: f64, ql: f64, c: f64) -> (f64, f64) {
+fn atan_reduced<const HW: bool>(p: f64, q: f64, c: f64) -> (f64, f64) {
     // Numerator and denominator as double-doubles (the products' rounding
     // errors recovered exactly). Only the denominator's high part is on the
     // critical path to the division.
-    let cp = c * ph;
-    let (dh, de) = two_sum(qh, cp);
+    let cp = c * p;
+    let (dh, de) = two_sum(q, cp);
     let inv = 1.0 / dh;
-    let dl = de + (ql + mul_err::<HW>(c, ph, cp) + c * pl);
-    let cq = c * qh;
-    let (nh, ne) = two_sum(ph, -cq);
-    let nl = ne + (pl - mul_err::<HW>(c, qh, cq) - c * ql);
+    let dl = de + mul_err::<HW>(c, p, cp);
+    let cq = c * q;
+    let (nh, ne) = two_sum(p, -cq);
+    let nl = ne - mul_err::<HW>(c, q, cq);
     let th = nh * inv;
     let tl = (residual::<HW>(th, dh, nh) + nl - th * dl) * inv;
     // atan(t) = t - t z (1/3 - z/5 + z^2/7 - z^3/9) with z = t^2; the next
@@ -129,18 +122,18 @@ fn atan_impl<const HW: bool>(x: f64) -> f64 {
     }
 
     let (h, l) = if ax <= 1.0 {
-        atan_frac_dd::<HW>(ax, 0.0, 1.0, 0.0, ax, false)
+        atan_frac_dd::<HW>(ax, 1.0, ax, false)
     } else if ax <= 128.0 {
         // c = |x| rounded to 5 mantissa bits (on the bits), atan(|x|) =
         // atan(c) + atan((|x| - c) / (1 + |x| c)), with |t| <= 1/128 since
         // |x - c| <= c / 64. |x| - c is exact.
         let cb = (ax.to_bits() + (1 << 46)) & !((1u64 << 47) - 1);
         let k = ((cb >> 47) - (0x3ff << 5)) as usize;
-        let (th, tail) = atan_reduced::<HW>(ax, 0.0, 1.0, 0.0, f64::from_bits(cb));
+        let (th, tail) = atan_reduced::<HW>(ax, 1.0, f64::from_bits(cb));
         sum_dd(ATAN_GRID[k.min(224)], th, tail)
     } else {
         // atan(|x|) = pi/2 - atan(1/|x|), with 1/|x| < 1/128 used directly.
-        atan_frac_dd::<HW>(1.0, 0.0, ax, 0.0, 0.0, true)
+        atan_frac_dd::<HW>(1.0, ax, 0.0, true)
     };
     super::arc_precision::finish_atan(x, 1.0, h, l)
 }

@@ -14,8 +14,8 @@
 //! and a short list of exceptional cases).
 
 use super::arch::{Rounding, rounding_mode};
-use super::fma_t;
-use super::utils::{mul_err_approx, square_err_approx};
+use super::utils::square_err_approx;
+use super::{fma_t, mul_err};
 
 const ESCALE: [f64; 3] = [
     1.0,
@@ -173,7 +173,7 @@ fn cbrt_impl<const HW: bool>(x: f64) -> f64 {
     y2 = y * y;
     let y2l = square_err_approx::<HW>(y, y2);
     let y3 = y2 * y;
-    let y3l = mul_err_approx::<HW>(y, y2, y3) + y * y2l;
+    let y3l = mul_err::<HW>(y, y2, y3) + y * y2l;
     h = ((y3 - zz) + y3l) * rr;
     let mut dy = h * (y * U0);
     let mut y1 = y - dy;

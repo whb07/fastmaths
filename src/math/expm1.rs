@@ -15,8 +15,8 @@ use super::arch::{Rounding, rounding_mode};
 use super::exp::{EXP_TAB_U64, INV_LN2_N, NEG_LN2_HI_N, NEG_LN2_LO_N, SHIFT};
 use super::exp_precision::exp_series;
 use super::fixed::Fixed;
-use super::utils::{mul_err_approx, round_tiny, square_err_approx};
-use super::{fasttwosum, mla, two_sum};
+use super::utils::{round_tiny, square_err_approx};
+use super::{fasttwosum, mla, mul_err, two_sum};
 
 static TINY: f64 = 1.0e-300;
 const O_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
@@ -287,11 +287,7 @@ fn expm1_dyadic_refine(x: f64, h: f64, l: f64, scale: f64, r2: f64) -> f64 {
 #[inline(never)]
 fn expm1_fixed(x: f64) -> f64 {
     let mode = rounding_mode();
-    let negative = x.is_sign_negative();
-    let up = matches!(
-        (negative, mode),
-        (true, Rounding::Down) | (false, Rounding::Up)
-    );
+    let up = mode.rounds_away(x.is_sign_negative());
     let nearest = mode == Rounding::Nearest;
     let (lo, hi) = expm1_interval::<3>(x, nearest, up);
     let bits = if lo == hi {
@@ -318,18 +314,10 @@ fn expm1_interval<const M: usize>(x: f64, nearest: bool, up: bool) -> (u64, u64)
     // truncation, including propagation. The remainder after 80 terms
     // is below one unit at 192 fractional bits.
     let error = Fixed::<M>::shifted(512, 0);
-    let round = |value: Fixed<M>| {
-        let lo = value.rounded_bits(0, up);
-        if !nearest {
-            return lo;
-        }
-        let midpoint = Fixed::from_float(f64::from_bits(lo))
-            .add(Fixed::from_float(f64::from_bits(lo + 1)))
-            .shr(1);
-        let (delta, below) = value.sub(midpoint);
-        lo + u64::from(!below && (delta.0 != [0; M] || lo & 1 != 0))
-    };
-    (round(magnitude.sub(error).0), round(magnitude.add(error)))
+    (
+        magnitude.sub(error).0.rounded_bits_mode(nearest, up),
+        magnitude.add(error).rounded_bits_mode(nearest, up),
+    )
 }
 
 /// e^x * 2^-SCALE + addend as a high part and a lower-order correction.
@@ -388,7 +376,7 @@ fn exp_add_compensated<const HW: bool>(
 
     // (S + addend) + S w.
     let bh = s * qh;
-    let bl = mla::<HW>(s, wl, mul_err_approx::<HW>(s, qh, bh));
+    let bl = mla::<HW>(s, wl, mul_err::<HW>(s, qh, bh));
     // For a negative addend, |S + addend| / S exceeds 2^-8 except when
     // they cancel exactly. For a positive addend it exceeds 1. Both
     // bounds exceed |qh|, so the fast two-sum recovers the error.

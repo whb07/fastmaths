@@ -261,24 +261,6 @@ fn hypot_grid(x: u64, y: u64) -> f64 {
     f64::from_bits(root as u64 + u64::from(up))
 }
 
-#[inline(always)]
-fn inexact_is_masked_and_set() -> bool {
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2")
-    ))]
-    {
-        super::arch::inexact_is_masked_and_set()
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2")
-    )))]
-    {
-        false
-    }
-}
-
 /// sqrt(x^2 + y^2) without undue overflow or underflow.
 #[inline]
 pub fn hypot(x: f64, y: f64) -> f64 {
@@ -309,7 +291,7 @@ fn hypot_impl<const HW: bool>(x: f64, y: f64) -> f64 {
         // on an exact norm cannot change the flags. WASM exposes no flags.
         if !cfg!(target_family = "wasm")
             && possible_exact_norm(ix, iy)
-            && !inexact_is_masked_and_set()
+            && !super::arch::inexact_is_masked_and_set()
         {
             if let Some(norm) = exact_norm(ix, iy) {
                 return norm;
@@ -386,7 +368,9 @@ fn hypot_small_subnormal<const HW: bool>(x: u64, y: u64) -> f64 {
     // An integer hypotenuse requires one odd leg and one divisible by
     // four after cancelling powers of two. Preserve clear INEXACT and
     // enabled traps on these candidates by avoiding the floating estimate.
-    if x.trailing_zeros().abs_diff(y.trailing_zeros()) >= 2 && !inexact_is_masked_and_set() {
+    if x.trailing_zeros().abs_diff(y.trailing_zeros()) >= 2
+        && !super::arch::inexact_is_masked_and_set()
+    {
         return hypot_grid(x, y);
     }
     let (a, b) = (x as i64 as f64, y as i64 as f64);
@@ -468,20 +452,10 @@ mod directed_tests {
     use super::hypot;
     use core::hint::black_box;
 
-    unsafe extern "C" {
-        fn fesetround(round: i32) -> i32;
-    }
-    // to nearest, downward, upward, toward zero (glibc's <fenv.h> values)
-    #[cfg(target_arch = "x86_64")]
-    const MODES: [i32; 4] = [0, 0x400, 0x800, 0xc00];
-    #[cfg(target_arch = "aarch64")]
-    const MODES: [i32; 4] = [0, 0x80_0000, 0x40_0000, 0xc0_0000];
+    use crate::test_rounding::{ALL_MODES as MODES, with_rounding_mode};
 
     fn in_mode(mode: i32, x: f64, y: f64) -> f64 {
-        unsafe { fesetround(mode) };
-        let r = black_box(hypot(black_box(x), black_box(y)));
-        unsafe { fesetround(MODES[0]) };
-        r
+        with_rounding_mode(mode, || hypot(black_box(x), black_box(y)))
     }
 
     #[test]
@@ -530,9 +504,9 @@ mod directed_tests {
                 let y = (2 * m * k) as f64 * scale;
                 let norm = (m * m + k * k) as f64 * scale;
                 for mode in MODES {
-                    unsafe { fesetround(mode) };
-                    let (got, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(y)));
-                    unsafe { fesetround(MODES[0]) };
+                    let (got, flags) = with_rounding_mode(mode, || {
+                        with_ieee_flags(|| hypot(black_box(x), black_box(y)))
+                    });
                     assert_eq!(
                         got.to_bits(),
                         norm.to_bits(),
@@ -546,28 +520,25 @@ mod directed_tests {
 
     #[test]
     fn hypot_correction_preserves_flags_in_the_unscaled_range() {
-        use crate::math::test_fenv::with_ieee_flags;
-
-        #[cfg(target_arch = "x86_64")]
-        let inexact = 1 << 5;
-        #[cfg(target_arch = "aarch64")]
-        let inexact = 1 << 4;
+        use crate::math::test_fenv::{INEXACT, with_ieee_flags};
 
         let lower = f64::from_bits(0x3ff6_a09e_667f_3bcc + (511u64 << 52));
         let upper = lower.next_up();
         for (mode, result) in MODES.into_iter().zip([upper, lower, upper, lower]) {
-            unsafe { fesetround(mode) };
             let x = super::LARGE_VAL;
-            let (largest, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(x)));
-            let (exact, exact_flags) = with_ieee_flags(|| hypot(black_box(3.0), black_box(4.0)));
-            unsafe { fesetround(MODES[0]) };
+            let ((largest, flags), (exact, exact_flags)) = with_rounding_mode(mode, || {
+                (
+                    with_ieee_flags(|| hypot(black_box(x), black_box(x))),
+                    with_ieee_flags(|| hypot(black_box(3.0), black_box(4.0))),
+                )
+            });
 
             assert_eq!(
                 largest.to_bits(),
                 result.to_bits(),
                 "largest unscaled norm, mode {mode:#x}"
             );
-            assert_eq!(flags, inexact, "largest unscaled norm, mode {mode:#x}");
+            assert_eq!(flags, INEXACT, "largest unscaled norm, mode {mode:#x}");
             assert_eq!(
                 exact.to_bits(),
                 5.0f64.to_bits(),
@@ -603,10 +574,8 @@ mod directed_tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn hypot_far_apart_tiny_inputs_raise_expected_flags() {
-        use crate::math::test_fenv::with_ieee_flags;
+        use crate::math::test_fenv::{INEXACT, UNDERFLOW, with_ieee_flags};
 
-        const INEXACT: u32 = 32;
-        const UNDERFLOW: u32 = 16;
         let y = f64::from_bits(1);
         for (x, want_flags) in [
             (f64::from_bits(1 << 40), UNDERFLOW | INEXACT),
@@ -614,9 +583,9 @@ mod directed_tests {
             (f64::MIN_POSITIVE, INEXACT),
         ] {
             for (mode, want) in MODES.into_iter().zip([x, x, x.next_up(), x]) {
-                unsafe { fesetround(mode) };
-                let (got, flags) = with_ieee_flags(|| hypot(black_box(x), black_box(y)));
-                unsafe { fesetround(MODES[0]) };
+                let (got, flags) = with_rounding_mode(mode, || {
+                    with_ieee_flags(|| hypot(black_box(x), black_box(y)))
+                });
                 assert_eq!(
                     got.to_bits(),
                     want.to_bits(),

@@ -23,16 +23,10 @@ pub fn nextafter(x: f64, y: f64) -> f64 {
     }
     let mut ux = x.to_bits();
     let sx = ux & SIGN_MASK;
-    if x > y {
-        if sx == 0 {
-            ux -= 1;
-        } else {
-            ux += 1;
-        }
-    } else if sx == 0 {
-        ux += 1;
-    } else {
+    if (x > y) == (sx == 0) {
         ux -= 1;
+    } else {
+        ux += 1;
     }
     let magnitude = ux & !SIGN_MASK;
     if magnitude < f64::MIN_POSITIVE.to_bits() {

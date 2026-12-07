@@ -9,7 +9,7 @@
 //! Tables and polynomial coefficients are generated with MPFR by
 //! `scripts/generate_exp_log_tables.c`.
 
-use super::{f64_from_bits, f64_to_bits, is_inf_bits, is_nan_bits, mla};
+use super::{is_inf_bits, is_nan_bits, mla};
 
 /// Biased exponents of 2^-54 and 512, for the single range test.
 const TOP_TINY: u32 = 0x3c9;
@@ -301,11 +301,11 @@ const EXP_LO: f64 = -745.1332191019411;
 #[inline(never)]
 fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
     if k > 0 {
-        let scale = f64_from_bits(sbits.wrapping_sub(1009u64 << 52));
+        let scale = f64::from_bits(sbits.wrapping_sub(1009u64 << 52));
         return f64::from_bits(0x7f00_0000_0000_0000) * mla::<HW>(scale, tmp, scale);
     }
     let sbits = sbits.wrapping_add(1022u64 << 52);
-    let scale = f64_from_bits(sbits);
+    let scale = f64::from_bits(sbits);
     let mut y = mla::<HW>(scale, tmp, scale);
     if y.abs() < 1.0 {
         // Subnormal result: round y once, in one + y, at the subnormal
@@ -323,7 +323,7 @@ fn specialcase<const HW: bool>(tmp: f64, sbits: u64, k: i64) -> f64 {
             super::utils::raise_underflow();
         }
         if y == 0.0 {
-            y = f64_from_bits(sbits & SIGN_BIT);
+            y = f64::from_bits(sbits & SIGN_BIT);
         }
     }
     f64::from_bits(0x0010_0000_0000_0000) * y
@@ -357,26 +357,24 @@ fn nearest_k<const HW: bool>(x: f64, kd: f64, ki: u64, r: f64) -> (u64, f64) {
 /// Callers that have established round-to-nearest pass `nearest` to skip
 /// checking whether the range reduction needs a one-step correction.
 #[inline(always)]
-fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
+fn exp_core<const HW: bool, const TAIL: bool>(
     x: f64,
     xtail: f64,
     negative: bool,
     nearest: bool,
 ) -> f64 {
     let negative = TAIL && negative;
-    let ux = f64_to_bits(x);
+    let ux = x.to_bits();
     let abstop = ((ux >> 52) & 0x7ff) as u32;
     // One test for everything unusual: special values,
     // overflow and underflow need |x| >= 512, tiny x |x| < 2^-54.
     let unusual = if TAIL {
         abstop >= TOP_512
-    } else if CHECK_TINY {
-        abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY
     } else {
-        true
+        abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY
     };
     if unusual {
-        if CHECK_TINY && abstop < TOP_TINY {
+        if !TAIL && abstop < TOP_TINY {
             return 1.0 + x;
         }
         if is_nan_bits(ux) || (TAIL && xtail.is_nan()) {
@@ -400,7 +398,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
         }
     }
 
-    let checks_mode = CHECK_TINY && super::arch::HAS_ROUNDING_MODE;
+    let checks_mode = !TAIL && super::arch::HAS_ROUNDING_MODE;
     if checks_mode && !super::utils::rounds_to_nearest() {
         return super::exp_precision::exp_directed::<HW>(x, super::fixed::Base::Natural);
     }
@@ -408,15 +406,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     // k ignores the tail (the split non-FMA product can leave about
     // 2^-25 |x| in it): the reduced argument just grows
     // by xtail, which the polynomial covers.
-    let z = x * INV_LN2_N;
-    let kd = z + SHIFT;
-    let mut ki = f64_to_bits(kd);
-    let kd = kd - SHIFT;
-    let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
-    r = mla::<HW>(kd, NEG_LN2_LO_N, r);
-    if !checks_mode && !nearest && r.abs() > R_MAX {
-        (ki, r) = nearest_k::<HW>(x, kd, ki, r);
-    }
+    let (ki, mut r) = exp_reduce::<HW>(x, !checks_mode && !nearest);
     // The shift has zero low bits, so ki's low word is the signed k.
     let k = ki as i32;
     if TAIL {
@@ -426,7 +416,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
     // idx is masked by N and doubled, so idx+1 is in-bounds.
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
+    let tail = f64::from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
     // The sign is added, not or-ed: for k < -1022 N the
     // exponent field has wrapped into the sign bit, and specialcase's
     // rescaling carries it back out.
@@ -434,13 +424,9 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
     let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }
         .wrapping_add(top)
         .wrapping_add(sign);
-    let scale = f64_from_bits(sbits);
+    let scale = f64::from_bits(sbits);
 
-    let r2 = r * r;
-    let p1 = mla::<HW>(r, EXP_C3, EXP_C2);
-    let p2 = mla::<HW>(r, EXP_C5, EXP_C4);
-    let tmp = mla::<HW>(r2, p1, tail + r);
-    let tmp = mla::<HW>(r2 * r2, p2, tmp);
+    let tmp = exp_poly::<HW>(r, tail);
     let k_adj = k + (1023 * N as i32);
     if (k_adj as u32) >= (2047 * N as u32) || (k_adj as u32) < (128 * N as u32) {
         return specialcase::<HW>(tmp, sbits, k as i64);
@@ -450,7 +436,7 @@ fn exp_core<const HW: bool, const CHECK_TINY: bool, const TAIL: bool>(
 
 #[inline(always)]
 fn exp_impl<const HW: bool>(x: f64) -> f64 {
-    exp_core::<HW, true, false>(x, 0.0, false, false)
+    exp_core::<HW, false>(x, 0.0, false, false)
 }
 
 /// e^(x + xtail), negated if `negative`. The tail is small relative to x.
@@ -461,7 +447,7 @@ pub(crate) fn exp_with_tail<const HW: bool>(
     negative: bool,
     nearest: bool,
 ) -> f64 {
-    exp_core::<HW, false, true>(x, xtail, negative, nearest)
+    exp_core::<HW, true>(x, xtail, negative, nearest)
 }
 
 #[cfg(any(
@@ -488,7 +474,7 @@ pub(crate) fn exp_dd<const HW: bool>(x: f64) -> (f64, f64) {
 #[inline(always)]
 pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
     debug_assert!(x.abs() <= 745.2);
-    let (ki, r) = exp_reduce::<HW>(x);
+    let (ki, r) = exp_reduce::<HW>(x, true);
     exp_reduced_dd::<HW>(ki, r, e)
 }
 
@@ -497,7 +483,7 @@ pub(crate) fn exp_dd_scaled<const HW: bool>(x: f64, e: i32) -> (f64, f64) {
 /// exponent, so wrapping negation supplies the encoding for -k.
 #[inline(always)]
 pub(super) fn exp_pair_dd<const HW: bool>(x: f64) -> ((f64, f64), (f64, f64)) {
-    let (ki, r) = exp_reduce::<HW>(x);
+    let (ki, r) = exp_reduce::<HW>(x, true);
     (
         exp_reduced_dd::<HW>(ki, r, 0),
         exp_reduced_dd::<HW>(ki.wrapping_neg(), -r, 0),
@@ -505,17 +491,17 @@ pub(super) fn exp_pair_dd<const HW: bool>(x: f64) -> ((f64, f64), (f64, f64)) {
 }
 
 #[inline(always)]
-fn exp_reduce<const HW: bool>(x: f64) -> (u64, f64) {
+fn exp_reduce<const HW: bool>(x: f64, check_nearest: bool) -> (u64, f64) {
     let z = x * INV_LN2_N;
     let kd = z + SHIFT;
-    let mut ki = f64_to_bits(kd);
+    let mut ki = kd.to_bits();
     let kd = kd - SHIFT;
     // kd * NEG_LN2_HI_N is exact (36-bit constant, |kd| < 2^18) and so is
     // the sum, so the multiply-add needs no fusing; the second product's
     // rounding (~2^-82) is far below the ~2^-62 of the polynomial.
     let mut r = mla::<HW>(kd, NEG_LN2_HI_N, x);
     r = mla::<HW>(kd, NEG_LN2_LO_N, r);
-    if r.abs() > R_MAX {
+    if check_nearest && r.abs() > R_MAX {
         (ki, r) = nearest_k::<HW>(x, kd, ki, r);
     }
 
@@ -523,22 +509,27 @@ fn exp_reduce<const HW: bool>(x: f64) -> (u64, f64) {
 }
 
 #[inline(always)]
-fn exp_reduced_dd<const HW: bool>(ki: u64, r: f64, e: i32) -> (f64, f64) {
-    let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
-    let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(EXP_TAB_U64[idx]);
-    let sbits = EXP_TAB_U64[idx + 1]
-        .wrapping_add(top)
-        .wrapping_add((e as i64 as u64) << 52);
-    let scale = f64_from_bits(sbits);
-
-    // Polynomial terms: a separately rounded product adds at most ~2^-70
-    // relative to the result.
+fn exp_poly<const HW: bool>(r: f64, tail: f64) -> f64 {
     let r2 = r * r;
     let p1 = mla::<HW>(r, EXP_C3, EXP_C2);
     let p2 = mla::<HW>(r, EXP_C5, EXP_C4);
     let tmp = mla::<HW>(r2, p1, tail + r);
-    let tmp = mla::<HW>(r2 * r2, p2, tmp);
+    mla::<HW>(r2 * r2, p2, tmp)
+}
+
+#[inline(always)]
+fn exp_reduced_dd<const HW: bool>(ki: u64, r: f64, e: i32) -> (f64, f64) {
+    let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
+    let top = ki << (52 - EXP_TABLE_BITS);
+    let tail = f64::from_bits(EXP_TAB_U64[idx]);
+    let sbits = EXP_TAB_U64[idx + 1]
+        .wrapping_add(top)
+        .wrapping_add((e as i64 as u64) << 52);
+    let scale = f64::from_bits(sbits);
+
+    // Polynomial terms: a separately rounded product adds at most ~2^-70
+    // relative to the result.
+    let tmp = exp_poly::<HW>(r, tail);
     if HW {
         // |tmp| < 2^-7, so scale - hi is exact (Sterbenz) and the second fma
         // gives the exact error of the first.
@@ -551,8 +542,8 @@ fn exp_reduced_dd<const HW: bool>(ki: u64, r: f64, e: i32) -> (f64, f64) {
     // is exact as they are normal (the caller keeps the result normal). On
     // t rather than scale, the split cannot overflow (scale up to 2^1023) and
     // the product's low part cannot underflow (scale down to ~2^-940).
-    let t = f64_from_bits((sbits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-    let s2 = f64_from_bits(sbits & 0xfff0_0000_0000_0000);
+    let t = f64::from_bits((sbits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    let s2 = f64::from_bits(sbits & 0xfff0_0000_0000_0000);
     let p = t * tmp;
     let pe = super::mul_err::<HW>(t, tmp, p);
     let mut e = 0.0;
@@ -566,12 +557,14 @@ pub fn exp(x: f64) -> f64 {
     dispatch_fma!(exp_impl, exp_fma, x)
 }
 
-/// Signed exp for callers that have screened inputs with |x| < 2^-54.
-/// Apply the sign before rounding so negative outputs use the caller's mode.
+/// Signed exp for callers that have established round-to-nearest and
+/// screened inputs with |x| < 2^-54. Apply the sign before rounding so
+/// negative outputs use the caller's mode.
 #[inline(always)]
 pub(super) fn exp_nontiny<const HW: bool>(x: f64, negative: bool) -> f64 {
     debug_assert!(x.is_nan() || x.abs() >= f64::from_bits(0x3c90_0000_0000_0000));
-    exp_with_tail::<HW>(x, -0.0, negative, false)
+    let nearest = super::arch::HAS_ROUNDING_MODE || cfg!(target_family = "wasm");
+    exp_with_tail::<HW>(x, -0.0, negative, nearest)
 }
 
 #[cfg(test)]

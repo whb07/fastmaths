@@ -20,8 +20,7 @@ fn exp_interval<const M: usize>(x: f64, k: i32, up: bool, base: Base) -> (u64, u
         }
         let scale = Fixed::shifted(u64::from(k.unsigned_abs()), Fixed::<M>::FRAC);
         let offset = ln2.mul(scale);
-        let (diff, borrow) = input.sub(offset);
-        let reduced = if borrow { offset.sub(input).0 } else { diff };
+        let (reduced, borrow) = input.abs_diff(offset);
         (reduced, x.is_sign_negative() ^ borrow)
     };
 
@@ -59,8 +58,7 @@ fn hyperbolic_interval<const M: usize, const COSH: bool>(ax: f64, k: i32, up: bo
     let input = Fixed::<M>::from_float(ax);
     let scale = Fixed::shifted(k as u64, Fixed::<M>::FRAC);
     let offset = Fixed::from_192(&LN2).mul(scale);
-    let (diff, borrow) = input.sub(offset);
-    let reduced = if borrow { offset.sub(input).0 } else { diff };
+    let (reduced, borrow) = input.abs_diff(offset);
     // With ax = k ln(2) + r, combine e^r and 2^(-2k) e^-r,
     // then scale their sum or difference by 2^(k-1).
     let pos = exp_series(reduced, borrow);
@@ -88,12 +86,7 @@ pub(super) fn hyperbolic_directed<const COSH: bool>(x: f64, hi: f64, lo: f64) ->
         return lower;
     }
     let negative = !COSH && x.is_sign_negative();
-    let up = rounding_mode()
-        == if negative {
-            Rounding::Down
-        } else {
-            Rounding::Up
-        };
+    let up = rounding_mode().rounds_away(negative);
     let ax = x.abs();
     let k = (ax * core::f64::consts::LOG2_E) as i32;
     let (lo, hi) = hyperbolic_interval::<3, COSH>(ax, k, up);
@@ -152,6 +145,11 @@ pub(super) fn exp_directed<const HW: bool>(x: f64, base: Base) -> f64 {
         // boundary is within the interval and is the faithful result.
         if up { lo } else { hi }
     };
+    maybe_raise_underflow(bits, up);
+    f64::from_bits(bits)
+}
+
+fn maybe_raise_underflow(bits: u64, up: bool) {
     if bits < f64::MIN_POSITIVE.to_bits()
         || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
             && up
@@ -159,7 +157,6 @@ pub(super) fn exp_directed<const HW: bool>(x: f64, base: Base) -> f64 {
     {
         raise_underflow();
     }
-    f64::from_bits(bits)
 }
 
 /// Directed pow for a finite inexact result or a range error. Exact powers
@@ -198,12 +195,7 @@ pub(super) fn pow_directed<const HW: bool>(
         }
     }
     let k = (x * core::f64::consts::LOG2_E) as i32;
-    let up = rounding_mode()
-        == if negative {
-            Rounding::Down
-        } else {
-            Rounding::Up
-        };
+    let up = rounding_mode().rounds_away(negative);
     let (lo, hi, _) = pow_interval::<3>(ix, y, k, up);
     let (bits, overflow) = if lo == hi {
         lo
@@ -222,13 +214,7 @@ pub(super) fn pow_directed<const HW: bool>(
     if overflow {
         return super::overflow(negative);
     }
-    if bits < f64::MIN_POSITIVE.to_bits()
-        || (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-            && up
-            && bits == f64::MIN_POSITIVE.to_bits())
-    {
-        raise_underflow();
-    }
+    maybe_raise_underflow(bits, up);
     f64::from_bits(bits | (u64::from(negative) << 63))
 }
 
@@ -248,8 +234,7 @@ fn pow_interval<const M: usize>(
         u64::from(k.unsigned_abs()),
         Fixed::<M>::FRAC,
     ));
-    let (diff, borrow) = abs_x.sub(offset);
-    let reduced = if borrow { offset.sub(abs_x).0 } else { diff };
+    let (reduced, borrow) = abs_x.abs_diff(offset);
     let negative = (ix as i64) < (1.0f64.to_bits() as i64);
     let sum = exp_series(reduced, negative ^ y.is_sign_negative() ^ borrow);
     // The error in ln is below 8192 fixed-point units. Multiplication by

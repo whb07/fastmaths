@@ -100,20 +100,10 @@ mod directed_tests {
     use super::acosh;
     use core::hint::black_box;
 
-    unsafe extern "C" {
-        fn fesetround(round: i32) -> i32;
-    }
-    // to nearest, downward, upward, toward zero (glibc's <fenv.h> values)
-    #[cfg(target_arch = "x86_64")]
-    const MODES: [i32; 4] = [0, 0x400, 0x800, 0xc00];
-    #[cfg(target_arch = "aarch64")]
-    const MODES: [i32; 4] = [0, 0x80_0000, 0x40_0000, 0xc0_0000];
+    use crate::test_rounding::{ALL_MODES as MODES, with_rounding_mode};
 
     fn in_mode(mode: i32, x: f64) -> f64 {
-        unsafe { fesetround(mode) };
-        let r = black_box(acosh(black_box(x)));
-        unsafe { fesetround(MODES[0]) };
-        r
+        with_rounding_mode(mode, || acosh(black_box(x)))
     }
 
     /// Near 1 the directed results bracket the nearest one, an ULP apart.

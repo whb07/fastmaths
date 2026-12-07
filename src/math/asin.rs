@@ -15,8 +15,10 @@ use super::arc_precision::{finish, finish_half_angle};
 use super::invtrig_data::ASIN_G;
 #[cfg(target_arch = "x86_64")]
 use super::invtrig_data::ASIN_G_GRID;
-use super::utils::{mul_err_approx, round_constant_away, round_tiny, rounds_to_nearest, split_26};
-use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, residual, sqrt};
+use super::utils::{
+    round_constant_away, round_tiny, rounds_to_nearest, split_26, square_err_approx,
+};
+use super::{PIO2_HI, PIO2_LO, fasttwosum, mla, mul_err, residual, sqrt};
 
 const TWO44: f64 = 17_592_186_044_416.0;
 const SIGN: u64 = 1 << 63;
@@ -87,7 +89,7 @@ fn asin_g_at<const HW: bool>(d: f64, wl: f64, j: usize) -> (f64, f64) {
         let p1 = g[2] * d;
         let mut e = 0.0;
         let hi = fasttwosum(g[0], p1, &mut e);
-        let early = e + (g[1] + (mul_err_approx::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
+        let early = e + (g[1] + (mul_err::<HW>(g[2], d, p1) + mla::<HW>(g[3], d, low)));
         (hi, early)
     };
     (hi, mla::<HW>(d2, q, early))
@@ -134,9 +136,9 @@ fn nearest_point(w: f64, c: f64, j: usize) -> (f64, usize) {
 #[inline(always)]
 pub(super) fn asin_small_dd<const HW: bool, const RN: bool>(a: f64) -> (f64, f64) {
     let p = a * a;
-    let (gh, gl) = asin_g_dd::<HW, RN>(p, mul_err_approx::<HW>(a, a, p), mla::<HW>(a, a, TWO44));
+    let (gh, gl) = asin_g_dd::<HW, RN>(p, square_err_approx::<HW>(a, p), mla::<HW>(a, a, TWO44));
     let h = a * gh;
-    (h, mla::<HW>(a, gl, mul_err_approx::<HW>(a, gh, h)))
+    (h, mla::<HW>(a, gl, mul_err::<HW>(a, gh, h)))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -170,7 +172,7 @@ pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
         let sh = sqrt(z);
         let resid = square_residual::<HW>(sh, z);
         let h = sh * gh;
-        let low = mla::<HW>(sh, gl, mul_err_approx::<HW>(sh, gh, h));
+        let low = mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h));
         return (h, mla::<HW>(resid, scale, low));
     }
 
@@ -180,10 +182,7 @@ pub(super) fn asin_half_angle_dd<const HW: bool>(a: f64) -> (f64, f64) {
     // cost more throughput, the divider being shared with the square root.
     let sl = square_residual::<HW>(sh, z) / (sh + sh);
     let h = sh * gh;
-    (
-        h,
-        mla::<HW>(sh, gl, mul_err_approx::<HW>(sh, gh, h) + sl * gh),
-    )
+    (h, mla::<HW>(sh, gl, mul_err::<HW>(sh, gh, h) + sl * gh))
 }
 
 /// Arcsine, in [-pi/2, pi/2]; NaN for |x| > 1.
@@ -233,7 +232,7 @@ fn asin_small<const HW: bool, const RN: bool>(x: f64) -> f64 {
     if HW && RN {
         let p = x * x;
         let (gh, gl) =
-            asin_g_dd::<HW, RN>(p, mul_err_approx::<HW>(x, x, p), mla::<HW>(x, x, TWO44));
+            asin_g_dd::<HW, RN>(p, square_err_approx::<HW>(x, p), mla::<HW>(x, x, TWO44));
         return mla::<HW>(x, gh, x * gl);
     }
     let (h, l) = asin_small_dd::<HW, RN>(x);

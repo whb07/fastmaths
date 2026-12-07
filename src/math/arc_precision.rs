@@ -1,6 +1,6 @@
 //! Resolve inverse trigonometric results close to a rounding boundary.
 
-use super::arch::{Rounding, rounding_mode};
+use super::arch::rounding_mode;
 use super::fixed::Fixed;
 use super::utils::rounds_to_nearest;
 
@@ -61,13 +61,7 @@ pub(super) fn finish_half_angle<const ACOS: bool, const HW: bool>(x: f64, hi: f6
 #[inline(never)]
 fn round_slow<const ACOS: bool>(x: f64) -> f64 {
     let negative = !ACOS && x.is_sign_negative();
-    let mode = rounding_mode();
-    let up = mode
-        == if negative {
-            Rounding::Down
-        } else {
-            Rounding::Up
-        };
+    let up = rounding_mode().rounds_away(negative);
     let (lo, hi) = interval::<ACOS, 3>(x, up);
     let bits = if lo == hi {
         lo
@@ -232,12 +226,7 @@ fn atan_directed(y: f64, x: f64, hi: f64, lo: f64) -> f64 {
     // Fewer than 100 terms each lose < 4 fixed-point units, including
     // the division. Allow also for truncating the ratio, pi and the tail.
     let error = F::shifted(1024, 0);
-    let up = rounding_mode()
-        == if sign == 0 {
-            Rounding::Up
-        } else {
-            Rounding::Down
-        };
+    let up = rounding_mode().rounds_away(sign != 0);
     // If the bounds straddle one rounding boundary, return that boundary.
     let bound = if up {
         angle.sub(error).0

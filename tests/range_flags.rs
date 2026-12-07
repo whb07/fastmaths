@@ -15,16 +15,28 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
-const FLAGS: (i32, i32, i32, i32) = (8, 16, 32, 0x3d);
+const FE_OVERFLOW: i32 = 8;
+#[cfg(target_arch = "x86_64")]
+const FE_UNDERFLOW: i32 = 16;
+#[cfg(target_arch = "x86_64")]
+const FE_INEXACT: i32 = 32;
+#[cfg(target_arch = "x86_64")]
+const FE_ALL_EXCEPT: i32 = 0x3d;
+
 #[cfg(target_arch = "aarch64")]
-const FLAGS: (i32, i32, i32, i32) = (4, 8, 16, 0x1f);
+const FE_OVERFLOW: i32 = 4;
+#[cfg(target_arch = "aarch64")]
+const FE_UNDERFLOW: i32 = 8;
+#[cfg(target_arch = "aarch64")]
+const FE_INEXACT: i32 = 16;
+#[cfg(target_arch = "aarch64")]
+const FE_ALL_EXCEPT: i32 = 0x1f;
 
 fn check(call: impl FnOnce() -> f64, expected: f64, flags: i32, mode: i32, name: &str) {
-    let (_, _, _, all) = FLAGS;
     let (actual, raised) = with_rounding_mode(mode, || unsafe {
-        assert_eq!(feclearexcept(all), 0);
+        assert_eq!(feclearexcept(FE_ALL_EXCEPT), 0);
         let result = black_box(call());
-        (result, fetestexcept(all))
+        (result, fetestexcept(FE_ALL_EXCEPT))
     });
     assert_eq!(
         actual.to_bits(),
@@ -36,8 +48,7 @@ fn check(call: impl FnOnce() -> f64, expected: f64, flags: i32, mode: i32, name:
 
 #[test]
 fn scaling_with_known_sign_uses_runtime_rounding() {
-    let (overflow, underflow, inexact, _) = FLAGS;
-    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+    for mode in ALL_MODES {
         for sign in [1.0f64, -1.0] {
             let away = if sign > 0.0 {
                 mode == FE_UPWARD
@@ -50,7 +61,7 @@ fn scaling_with_known_sign_uses_runtime_rounding() {
                 f64::MAX
             };
             let tiny = f64::from_bits(u64::from(away));
-            for (n, mag, flags) in [(2000, huge, overflow), (-2000, tiny, underflow)] {
+            for (n, mag, flags) in [(2000, huge, FE_OVERFLOW), (-2000, tiny, FE_UNDERFLOW)] {
                 // Keep n dynamic and let each inlined call see its input sign.
                 let n = black_box(n);
                 let expected = mag.copysign(sign);
@@ -63,7 +74,7 @@ fn scaling_with_known_sign_uses_runtime_rounding() {
                         }
                     },
                     expected,
-                    flags | inexact,
+                    flags | FE_INEXACT,
                     mode,
                     "scalbn",
                 );
@@ -76,7 +87,7 @@ fn scaling_with_known_sign_uses_runtime_rounding() {
                         }
                     },
                     expected,
-                    flags | inexact,
+                    flags | FE_INEXACT,
                     mode,
                     "ldexp",
                 );
@@ -89,7 +100,7 @@ fn scaling_with_known_sign_uses_runtime_rounding() {
                         }
                     },
                     expected,
-                    flags | inexact,
+                    flags | FE_INEXACT,
                     mode,
                     "scalbln",
                 );
@@ -100,22 +111,26 @@ fn scaling_with_known_sign_uses_runtime_rounding() {
 
 #[test]
 fn adjacent_values_raise_only_the_required_range_flags() {
-    let (overflow, underflow, inexact, _) = FLAGS;
     let sub = f64::from_bits(1);
-    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+    for mode in ALL_MODES {
         for sign in [-1.0f64, 1.0] {
             for (x, y, result, flags) in [
-                (0.0, 1.0, sub, underflow | inexact),
-                (sub, 0.0, 0.0, underflow | inexact),
+                (0.0, 1.0, sub, FE_UNDERFLOW | FE_INEXACT),
+                (sub, 0.0, 0.0, FE_UNDERFLOW | FE_INEXACT),
                 (
                     f64::MIN_POSITIVE,
                     0.0,
                     f64::MIN_POSITIVE.next_down(),
-                    underflow | inexact,
+                    FE_UNDERFLOW | FE_INEXACT,
                 ),
                 (f64::MIN_POSITIVE.next_down(), 1.0, f64::MIN_POSITIVE, 0),
                 (sub, sub, sub, 0),
-                (f64::MAX, f64::INFINITY, f64::INFINITY, overflow | inexact),
+                (
+                    f64::MAX,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    FE_OVERFLOW | FE_INEXACT,
+                ),
                 (f64::INFINITY, 0.0, f64::MAX, 0),
             ] {
                 check(
@@ -132,9 +147,8 @@ fn adjacent_values_raise_only_the_required_range_flags() {
 
 #[test]
 fn fused_subnormal_ties_raise_underflow_only_when_inexact() {
-    let (_, underflow, inexact, _) = FLAGS;
     let sub = f64::from_bits(1);
-    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+    for mode in ALL_MODES {
         for sign in [-1.0f64, 1.0] {
             let away = if sign > 0.0 {
                 mode == FE_UPWARD
@@ -147,7 +161,7 @@ fn fused_subnormal_ties_raise_underflow_only_when_inexact() {
                 (
                     f64::MIN_POSITIVE.next_up(),
                     (1 << 51) + 1 + hi,
-                    underflow | inexact,
+                    FE_UNDERFLOW | FE_INEXACT,
                 ),
             ] {
                 check(
@@ -170,15 +184,14 @@ fn fused_subnormal_ties_raise_underflow_only_when_inexact() {
 
 #[test]
 fn unused_scaling_range_results_still_raise_flags() {
-    let (overflow, underflow, inexact, _) = FLAGS;
-    for (n, flags) in [(2000, overflow), (-2000, underflow)] {
+    for (n, flags) in [(2000, FE_OVERFLOW), (-2000, FE_UNDERFLOW)] {
         check(
             || {
                 let _ = fastmaths::scalbn(1.0, black_box(n));
                 0.0
             },
             0.0,
-            flags | inexact,
+            flags | FE_INEXACT,
             FE_TONEAREST,
             "unused scalbn",
         );
@@ -187,10 +200,9 @@ fn unused_scaling_range_results_still_raise_flags() {
 
 #[test]
 fn fused_rounding_to_the_least_normal_observes_target_tininess() {
-    let (_, underflow, inexact, _) = FLAGS;
     let min = f64::MIN_POSITIVE;
     let sub = f64::from_bits(1);
-    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+    for mode in ALL_MODES {
         for eighths in 1..8 {
             let delta = -f64::from(eighths) * 0.125;
             let normal = mode == FE_UPWARD || (mode == FE_TONEAREST && eighths <= 4);
@@ -205,7 +217,7 @@ fn fused_rounding_to_the_least_normal_observes_target_tininess() {
             check(
                 || fastmaths::fma(black_box(delta), black_box(sub), black_box(min)),
                 if normal { min } else { min.next_down() },
-                inexact | if tiny { underflow } else { 0 },
+                FE_INEXACT | if tiny { FE_UNDERFLOW } else { 0 },
                 mode,
                 "fma at least normal",
             );
@@ -215,11 +227,10 @@ fn fused_rounding_to_the_least_normal_observes_target_tininess() {
 
 #[test]
 fn subnormal_hypot_preserves_exact_flags_at_the_grid_cutoff() {
-    let (_, underflow, inexact, _) = FLAGS;
     for k in [(1u64 << 49) - 1, 1 << 49, (1 << 49) + 1] {
         let x = f64::from_bits(3 * k);
         let y = f64::from_bits(4 * k);
-        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+        for mode in ALL_MODES {
             check(
                 || fastmaths::hypot(black_box(x), black_box(y)),
                 f64::from_bits(5 * k),
@@ -233,7 +244,7 @@ fn subnormal_hypot_preserves_exact_flags_at_the_grid_cutoff() {
             check(
                 || fastmaths::hypot(black_box(x.next_up()), black_box(y)),
                 f64::from_bits(5 * k + up),
-                underflow | inexact,
+                FE_UNDERFLOW | FE_INEXACT,
                 mode,
                 "inexact hypot",
             );

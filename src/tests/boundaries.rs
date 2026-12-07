@@ -96,17 +96,6 @@ fn atan2_near_representable_angles_in_all_quadrants() {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-const MPFR_MODES: [(i32, Round); 4] = [
-    (FE_TONEAREST, Round::Nearest),
-    (FE_DOWNWARD, Round::Down),
-    (FE_UPWARD, Round::Up),
-    (FE_TOWARDZERO, Round::Zero),
-];
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
 fn pow_and_hypot_near_output_boundaries() {
     use core::hint::black_box;

@@ -3,11 +3,10 @@
 //! IEEE remainder (quotient rounded to nearest, ties to even), exact: fmod's
 //! integer reduction of |x| modulo 2|y|, then at most one subtraction of |y|.
 
-use super::fmod::{into_sig_exp, reduction};
+use super::fmod::{into_sig_exp, pack_sig_exp, reduction};
 
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
-const SIG_BITS: u32 = 52;
 
 /// x - n y with n the integer nearest x / y (ties to even), exactly.
 ///
@@ -64,10 +63,7 @@ pub fn remainder(x: f64, y: f64) -> f64 {
     if m == 0 {
         return f64::from_bits(sx);
     }
-    let ilog = 63 - m.leading_zeros();
-    let shift = ey.min(SIG_BITS - ilog);
-    let bits = (m << shift) + (((ey - shift) as u64) << SIG_BITS);
-    f64::from_bits((sx ^ flip) | bits)
+    f64::from_bits((sx ^ flip) | pack_sig_exp(m, ey))
 }
 
 #[cfg(test)]

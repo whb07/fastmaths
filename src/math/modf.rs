@@ -11,22 +11,17 @@ pub fn modf(x: f64) -> (f64, f64) {
     let ux = x.to_bits();
     let e = ((ux >> 52) & 0x7ff) as i32;
 
-    if e == 0x7ff {
-        if (ux & 0x000f_ffff_ffff_ffffu64) != 0 {
-            // NaN, quieted, in both parts.
-            return (x + x, x + x);
-        }
-        return (f64::from_bits(ux & SIGN_MASK), x);
-    }
-
     if e < 1023 {
-        let int = f64::from_bits(ux & SIGN_MASK);
-        return (x, int);
+        return (x, f64::from_bits(ux & SIGN_MASK));
     }
 
     if e >= 1023 + 52 {
-        let frac = f64::from_bits(ux & SIGN_MASK);
-        return (frac, x);
+        if (ux & !SIGN_MASK) > 0x7ff0_0000_0000_0000u64 {
+            // NaN, quieted, in both parts.
+            let q = x + x;
+            return (q, q);
+        }
+        return (f64::from_bits(ux & SIGN_MASK), x);
     }
 
     let frac_bits = 52 - (e - 1023) as u32;

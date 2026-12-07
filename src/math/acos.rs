@@ -8,10 +8,7 @@
 use super::arc_precision::{finish, finish_half_angle};
 use super::asin::{asin_half_angle_dd, asin_small_dd};
 use super::utils::{round_constant_away, rounds_to_nearest};
-use super::{PIO2_HI, PIO2_LO, fasttwosum, mla};
-
-const PI_HI: f64 = core::f64::consts::PI;
-const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
+use super::{PI_HI, PI_LO, PIO2_HI, PIO2_LO, fasttwosum, mla};
 
 /// Arccosine, in [0, pi]; NaN for |x| > 1.
 #[inline]

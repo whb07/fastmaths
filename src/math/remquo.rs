@@ -5,7 +5,7 @@
 //! quotient's sign and magnitude `(|trunc(x / y)| mod 8) + rounded_up`
 //! (matching glibc's convention).
 
-use super::f64_from_bits;
+use super::fmod::pack_sig_exp;
 
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 const SIGN_MASK: u64 = 0x8000_0000_0000_0000u64;
@@ -130,24 +130,28 @@ fn finish_remquo<const NORMAL_Y: bool>(
         quo = -quo;
     }
     if m == 0 {
-        return (f64_from_bits(sx), quo);
+        return (f64::from_bits(sx), quo);
     }
 
-    let bits = if !NORMAL_Y && be_y <= 0 {
-        // Subnormal y: my = mant_y << s with s = 1 - be_y, so m is an exact
-        // multiple of 2^s and m >> s is the subnormal remainder significand.
-        let s = (1 - be_y) as u32;
+    let bits = encode_remainder::<NORMAL_Y>(m, be_y);
+    (f64::from_bits(bits | (sx ^ neg)), quo)
+}
+
+/// Encode a nonzero remainder significand `m < 2^52` with biased exponent
+/// `be` (where `be <= 0` indicates a subnormal scaling of `m` by `2^(be - 1)`).
+#[inline(always)]
+fn encode_remainder<const NORMAL: bool>(m: u64, be: i32) -> u64 {
+    if !NORMAL && be <= 0 {
+        // Subnormal encoding: m is an exact multiple of 2^s with s = 1 - be,
+        // and m >> s is the subnormal remainder significand.
+        let s = (1 - be) as u32;
         debug_assert_eq!(m & ((1u64 << s) - 1), 0);
         m >> s
     } else {
         // Remainder magnitude is m * 2^(ey - 1074) with m < 2^52: normalize m,
         // falling back to a subnormal encoding when the exponent runs out.
-        let ey = (be_y - 1) as u32;
-        let ilog = 63 - m.leading_zeros();
-        let shift = ey.min(52 - ilog);
-        (m << shift) + (((ey - shift) as u64) << 52)
-    };
-    (f64_from_bits(bits | (sx ^ neg)), quo)
+        pack_sig_exp(m, (be - 1) as u32)
+    }
 }
 
 /// Exact remquo for normal `|x| >= |y|/2` with exponent gap `d` in
@@ -180,7 +184,7 @@ fn remquo_small_gap(ax: u64, ay: u64, d: u32, sx: u64, qs: u64) -> (f64, i32) {
 #[inline(never)]
 fn remquo_general(ax: u64, ay: u64, sx: u64, qs: u64) -> (f64, i32) {
     if ax == 0 {
-        return (f64_from_bits(sx), 0);
+        return (f64::from_bits(sx), 0);
     }
 
     let (mx, be_x) = normalize_nonzero(ax);
@@ -188,31 +192,20 @@ fn remquo_general(ax: u64, ay: u64, sx: u64, qs: u64) -> (f64, i32) {
     let d = be_x - be_y;
 
     if d < -1 {
-        return (f64_from_bits(ax | sx), 0);
+        return (f64::from_bits(ax | sx), 0);
     }
     if d == -1 {
         // |y|/4 <= |x| < |y|; quotient is 0 (if |x| <= |y|/2, tie rounds to
         // even 0) or 1 (if |x| > |y|/2).
         if mx <= my {
-            return (f64_from_bits(ax | sx), 0);
+            return (f64::from_bits(ax | sx), 0);
         }
         // Exact remainder magnitude is (2*my - mx) * 2^(be_y - 1 - 1075),
         // computed purely in integer arithmetic.
         let m = (my << 1) - mx;
-        let bits = if be_y <= 1 {
-            // Both x and y are subnormal (or y is smallest normal and x is
-            // subnormal), so the remainder is strictly subnormal.
-            let s = (2 - be_y) as u32;
-            debug_assert_eq!(m & ((1u64 << s) - 1), 0);
-            m >> s
-        } else {
-            let ey = (be_y - 2) as u32;
-            let ilog = 63 - m.leading_zeros();
-            let shift = ey.min(52 - ilog);
-            (m << shift) + (((ey - shift) as u64) << 52)
-        };
+        let bits = encode_remainder::<false>(m, be_y - 1);
         let quo = if qs != 0 { -1 } else { 1 };
-        return (f64_from_bits(bits | (sx ^ SIGN_MASK)), quo);
+        return (f64::from_bits(bits | (sx ^ SIGN_MASK)), quo);
     }
 
     // d >= 0: long-divide mx * 2^d by my, keeping r and the low 3 bits of the
@@ -298,10 +291,10 @@ pub fn remquo(x: f64, y: f64) -> (f64, i32) {
             // |y|/4 <= |x| < |y|: quotient is 0 or 1. y is finite, so
             // |x| < 2^1023 and x + x cannot overflow; |x| - |y| is exact by
             // Sterbenz.
-            let xa = f64_from_bits(ax);
-            let ya = f64_from_bits(ay);
+            let xa = f64::from_bits(ax);
+            let ya = f64::from_bits(ay);
             if xa + xa > ya {
-                let r = f64_from_bits((xa - ya).to_bits() ^ sx);
+                let r = f64::from_bits((xa - ya).to_bits() ^ sx);
                 return (r, if qs != 0 { -1 } else { 1 });
             }
             return (x, 0);

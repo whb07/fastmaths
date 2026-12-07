@@ -13,7 +13,7 @@ use super::atanh_data::{CH, CL};
 use super::log::ln_of_dd;
 use super::log_precision::atanh_directed;
 use super::utils::{div_by_zero, round_tiny, rounds_to_nearest};
-use super::{asdouble, copysign, fasttwosum, mla, mul_err, residual};
+use super::{copysign, domain_nan, fasttwosum, mla, mul_err, residual};
 
 const TINY_BITS: u64 = 0x3e4d_12ed_0af1_a27f; // 0x1.d12ed0af1a27fp-27
 const SMALL_BITS: u64 = 0x3fd0_0000_0000_0000; // 0x1p-2
@@ -47,18 +47,6 @@ fn muldd_acc<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) ->
     let ahhh = ch * xh;
     let mut ahhl = mul_err::<HW>(ch, xh, ahhh);
     ahhl += alhh + ahlh;
-    let chh = ahhh + ahhl;
-    *l = (ahhh - chh) + ahhl;
-    chh
-}
-
-#[inline(always)]
-fn muldd_acc2<const HW: bool>(xh: f64, xl: f64, ch: f64, cl: f64, l: &mut f64) -> f64 {
-    let ahlh = ch * xl;
-    let alhh = cl * xh;
-    let ahhh = ch * xh;
-    let mut ahhl = mul_err::<HW>(ch, xh, ahhh);
-    ahhl += alhh + ahlh;
     fasttwosum(ahhh, ahhl, l)
 }
 
@@ -77,7 +65,7 @@ fn polydd3<const HW: bool>(xh: f64, xl: f64, n: usize, c: &[[f64; 2]], l: &mut f
     cl += c[i][1];
     while i > 0 {
         i -= 1;
-        ch = muldd_acc2::<HW>(xh, xl, ch, cl, &mut cl);
+        ch = muldd_acc::<HW>(xh, xl, ch, cl, &mut cl);
         let mut tl = 0.0;
         let th = fasttwosum(c[i][0], ch, &mut tl);
         ch = th;
@@ -95,7 +83,7 @@ fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
     let mut y2v = y2;
     let mut y1 = polydd3::<HW>(x2, x2l, CH.len(), CH, &mut y2v);
     y1 = mulddd3::<HW>(y1, y2v, x, &mut y2v);
-    y1 = muldd_acc2::<HW>(x2, x2l, y1, y2v, &mut y2v);
+    y1 = muldd_acc::<HW>(x2, x2l, y1, y2v, &mut y2v);
     let mut y1e = 0.0;
     let y0 = fasttwosum(x, y1, &mut y1e);
     let mut y2e = 0.0;
@@ -108,7 +96,7 @@ fn as_atanh_zero<const HW: bool>(x: f64) -> f64 {
         } else {
             t = t.wrapping_add(1);
         }
-        y1h = asdouble(t);
+        y1h = f64::from_bits(t);
     }
     y0 + y1h
 }
@@ -123,7 +111,7 @@ fn atanh_special(x: f64, aix: u64) -> f64 {
         return x + x;
     }
     // Raise INVALID for finite inputs outside [-1, 1] and for infinities.
-    0.0 / (x + -x)
+    domain_nan(x)
 }
 
 /// Inverse hyperbolic tangent; +-inf at +-1, NaN for |x| > 1.

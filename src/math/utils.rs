@@ -2,6 +2,8 @@
 
 use super::rint;
 
+pub(crate) const PI_HI: f64 = core::f64::consts::PI;
+pub(crate) const PI_LO: f64 = 1.224_646_799_147_353_207_2e-16;
 pub(crate) const PIO2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
 pub(crate) const PIO2_LO: f64 = f64::from_bits(0x3c91_a626_3314_5c07);
 
@@ -116,21 +118,7 @@ pub(super) fn split_26(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
-/// Product residual for polynomial paths with room in the error bound.
-/// With a masked split each low half can have 27 bits. The low-low product
-/// and final sum can round, by at most 2^-103 of |a * b| when the products
-/// stay far from underflow.
-#[inline(always)]
-pub(super) fn mul_err_approx<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
-    if HW {
-        return mul_err::<HW>(a, b, p);
-    }
-    let (ah, al) = split_26(a);
-    let (bh, bl) = split_26(b);
-    ((ah * bh - p) + ah * bl + al * bh) + al * bl
-}
-
-/// Like `mul_err_approx` for a square. Combining the two cross terms
+/// Like `mul_err` for a square. Combining the two cross terms
 /// saves a product and an addition when FMA is unavailable.
 #[inline(always)]
 pub(super) fn square_err_approx<const HW: bool>(x: f64, square: f64) -> f64 {
@@ -162,11 +150,6 @@ pub(crate) fn roundeven_finite(x: f64) -> f64 {
 #[inline(always)]
 fn nearest_integer_from(x: f64, r: f64) -> f64 {
     if x > r { r + 1.0 } else { r - 1.0 }
-}
-
-#[inline(always)]
-pub(crate) fn asdouble(x: u64) -> f64 {
-    f64::from_bits(x)
 }
 
 /// The NaN of a domain error, raising INVALID: 0/0 for finite x, inf - inf
@@ -396,15 +379,8 @@ mod tests {
     #[test]
     fn mul_err_soft_accurate_in_all_rounding_modes() {
         use super::mul_err;
+        use crate::test_rounding::{ALL_MODES, with_rounding_mode};
         use core::hint::black_box;
-
-        #[cfg(target_arch = "x86_64")]
-        const MODES: [i32; 4] = [0x000, 0x400, 0x800, 0xc00];
-        #[cfg(target_arch = "aarch64")]
-        const MODES: [i32; 4] = [0x0000_0000, 0x0080_0000, 0x0040_0000, 0x00c0_0000];
-        unsafe extern "C" {
-            fn fesetround(round: i32) -> i32;
-        }
 
         // Inputs that broke Veltkamp splitting in directed modes or overflowed
         // when |a| >= 2^995, plus pseudo-random pairs.
@@ -430,22 +406,22 @@ mod tests {
             pairs.push((a, b));
         }
 
-        for mode in MODES {
-            unsafe { fesetround(mode) };
-            for &(a, b) in &pairs {
-                let p = black_box(a) * black_box(b);
-                if !p.is_finite() || p == 0.0 {
-                    continue;
+        for mode in ALL_MODES {
+            with_rounding_mode(mode, || {
+                for &(a, b) in &pairs {
+                    let p = black_box(a) * black_box(b);
+                    if !p.is_finite() || p == 0.0 {
+                        continue;
+                    }
+                    let got = mul_err::<false>(black_box(a), black_box(b), black_box(p));
+                    let exact = super::super::fma::fma_soft(a, b, -p);
+                    let tol = p.abs() * 2f64.powi(-101);
+                    assert!(
+                        (got - exact).abs() <= tol,
+                        "mul_err::<false>({a:e}, {b:e}) in mode {mode:#x}: got {got:e}, exact {exact:e}"
+                    );
                 }
-                let got = mul_err::<false>(black_box(a), black_box(b), black_box(p));
-                let exact = super::super::fma::fma_soft(a, b, -p);
-                let tol = p.abs() * 2f64.powi(-101);
-                assert!(
-                    (got - exact).abs() <= tol,
-                    "mul_err::<false>({a:e}, {b:e}) in mode {mode:#x}: got {got:e}, exact {exact:e}"
-                );
-            }
-            unsafe { fesetround(MODES[0]) };
+            });
         }
     }
 }

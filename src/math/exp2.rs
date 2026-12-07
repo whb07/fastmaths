@@ -10,17 +10,16 @@
 //! `scripts/generate_exp_log_tables.c`.
 
 use super::arch::HAS_ROUNDING_MODE;
+use super::exp::{EXP_TAB_U64, EXP_TABLE_BITS, N};
 use super::exp_precision::exp_directed;
 use super::fixed::Base;
+use super::mla;
 use super::utils::rounds_to_nearest;
-use super::{exp::EXP_TAB_U64, f64_from_bits, f64_to_bits, mla};
 
 /// Biased exponents of 2^-54 and 512, for the single range test.
 const TOP_TINY: u32 = 0x3c9;
 const TOP_512: u32 = 0x408;
 
-const EXP_TABLE_BITS: u32 = 7;
-const N: u64 = 1u64 << EXP_TABLE_BITS;
 const EXP2_SHIFT: f64 = f64::from_bits(0x42c8_0000_0000_0000); // 0x1.8p45
 
 /// Just above 1/2N, the largest |r| with k = round(x N).
@@ -52,13 +51,13 @@ const C5: f64 = f64::from_bits(0x3f55d88037824728);
 pub(super) fn specialcase(tmp: f64, sbits: u64, k: i64) -> f64 {
     if k > 0 {
         let sbits = sbits.wrapping_sub(1u64 << 52);
-        let scale = f64_from_bits(sbits);
+        let scale = f64::from_bits(sbits);
         let y = 2.0 * (scale + scale * tmp);
         return y;
     }
 
     let sbits = sbits.wrapping_add(1022u64 << 52);
-    let scale = f64_from_bits(sbits);
+    let scale = f64::from_bits(sbits);
     let mut y = scale + scale * tmp;
     if y < 1.0 {
         let lo = scale - y + scale * tmp;
@@ -82,7 +81,7 @@ fn exp2_impl<const HW: bool>(x: f64) -> f64 {
     // One test for everything unusual: |x| < 2^-54, |x| >= 512,
     // inf or NaN. Tiny x returns early so the reduction cannot raise a
     // spurious UNDERFLOW; 512 <= |x| in range falls through.
-    let abstop = ((f64_to_bits(x) >> 52) & 0x7ff) as u32;
+    let abstop = ((x.to_bits() >> 52) & 0x7ff) as u32;
     if abstop.wrapping_sub(TOP_TINY) >= TOP_512 - TOP_TINY {
         if abstop < TOP_TINY {
             return 1.0 + x;
@@ -106,7 +105,7 @@ fn exp2_impl<const HW: bool>(x: f64) -> f64 {
     }
 
     let kd = x + EXP2_SHIFT;
-    let mut ki = f64_to_bits(kd);
+    let mut ki = kd.to_bits();
     let kd = kd - EXP2_SHIFT;
     let mut r = x - kd;
     if HAS_ROUNDING_MODE {
@@ -122,9 +121,9 @@ fn exp2_impl<const HW: bool>(x: f64) -> f64 {
 
     let idx = ((ki as usize) & ((N - 1) as usize)) << 1;
     let top = ki << (52 - EXP_TABLE_BITS);
-    let tail = f64_from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
+    let tail = f64::from_bits(unsafe { *EXP_TAB_U64.get_unchecked(idx) });
     let sbits = unsafe { *EXP_TAB_U64.get_unchecked(idx + 1) }.wrapping_add(top);
-    let scale = f64_from_bits(sbits);
+    let scale = f64::from_bits(sbits);
 
     let r2 = r * r;
     let t1 = mla::<HW>(r, C1, tail);

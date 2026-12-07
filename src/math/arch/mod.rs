@@ -8,11 +8,6 @@ mod aarch64;
 ))]
 mod x86;
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "x86", target_feature = "sse2")
-))]
-pub(crate) use x86::inexact_is_masked_and_set;
 #[cfg(all(
     any(
         target_arch = "x86_64",
@@ -30,6 +25,27 @@ pub(crate) use x86::{fma_detected, fma_hw, fma_hw_with_flags};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use aarch64::{fma_hw, fma_hw as fma_hw_with_flags, mul_sub_hw, sub_mul_hw};
 
+/// Whether the FP environment reports the INEXACT exception as both masked and
+/// already set (used to skip redundant flag-preservation work). Returns false
+/// on targets without an MXCSR check.
+#[inline(always)]
+pub(crate) fn inexact_is_masked_and_set() -> bool {
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
+    {
+        x86::inexact_is_masked_and_set()
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse2")
+    )))]
+    {
+        false
+    }
+}
+
 /// A rounding direction of the floating-point environment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
@@ -45,6 +61,14 @@ pub(crate) enum Rounding {
     Down,
     Up,
     TowardZero,
+}
+
+impl Rounding {
+    /// Whether this mode rounds a value of the given sign away from zero.
+    #[inline(always)]
+    pub(crate) fn rounds_away(self, negative: bool) -> bool {
+        self == if negative { Self::Down } else { Self::Up }
+    }
 }
 
 pub(crate) const HAS_ROUNDING_MODE: bool = cfg!(any(

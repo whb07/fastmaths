@@ -7,7 +7,7 @@
 //! Uses hardware FMA where available (see `fma_available`), otherwise a
 //! correctly rounded integer implementation (musl's algorithm).
 
-use super::scalbn_internal;
+use super::scalbn;
 
 /// Unpacked finite operand: value = m * 2^e (with sign), where m has its
 /// top 10 bits and lowest bit clear, as in musl's fma.
@@ -184,7 +184,7 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
                 i = -i;
             }
             let r = 2.0 * (i as f64) - c;
-            return scalbn_internal(r, e);
+            return scalbn(r, e);
         }
         // At most 51 result bits: keep 53 with a sticky bit below the
         // rounding position, so the conversion is exact.
@@ -193,7 +193,7 @@ pub(crate) fn fma_soft(x: f64, y: f64, z: f64) -> f64 {
     if sign {
         i = -i;
     }
-    scalbn_internal(i as f64, e)
+    scalbn(i as f64, e)
 }
 
 /// x * y + z with a single rounding.

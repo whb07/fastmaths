@@ -26,19 +26,6 @@ fn glibc_exp_opt() -> Option<LibmFns> {
     Some(LibmFns { _lib: lib, exp })
 }
 
-fn sweep_offsets(radius: i64, stride: i64) -> Vec<i64> {
-    let mut offsets = Vec::new();
-    let mut off = -radius;
-    while off <= radius {
-        offsets.push(off);
-        off = off.saturating_add(stride);
-        if off == i64::MAX {
-            break;
-        }
-    }
-    offsets
-}
-
 struct ReportRow {
     label: &'static str,
     x: f64,
@@ -141,23 +128,27 @@ fn sweep(x0: f64, radius: i64, stride: i64, report: bool) {
     let mut max_glibc_x = x0;
     let mut report_rows = Vec::new();
 
-    push_report(&mut report_rows, "x0", x0, glibc.as_ref());
+    if report {
+        push_report(&mut report_rows, "x0", x0, glibc.as_ref());
+    }
 
-    for offset in sweep_offsets(radius, stride) {
-        let bits = if offset < 0 {
-            base_bits.wrapping_sub((-offset) as u64)
-        } else {
-            base_bits.wrapping_add(offset as u64)
-        };
+    let step = usize::try_from(stride).expect("FASTMATHS_MPFR_STRIDE fits in usize");
+    for offset in (-radius..=radius).step_by(step) {
+        let bits = base_bits.wrapping_add_signed(offset);
         let x = f64::from_bits(bits);
         let reference = exp_reference(x);
-        let expected = reference.rounded(Round::Nearest);
         let actual = fastmaths::exp(x);
-        let ulps = reference.error(actual);
         assert!(
             reference.within(actual, 1.0),
-            "exp({x:e}, bits {bits:#018x}): got {actual:e}, expected {expected:e}, error {ulps:.17} ULP"
+            "exp({x:e}, bits {bits:#018x}): got {actual:e}, expected {:e}, error {:.17} ULP",
+            reference.rounded(Round::Nearest),
+            reference.error(actual)
         );
+        if !report {
+            continue;
+        }
+        let expected = reference.rounded(Round::Nearest);
+        let ulps = reference.error(actual);
         if ulps > max_ulps {
             max_ulps = ulps;
             max_x = x;
