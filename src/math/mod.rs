@@ -54,7 +54,13 @@ mod exp10;
 mod exp2;
 mod exp_precision;
 mod expm1;
+#[cfg(any(feature = "f80", feature = "f128"))]
+mod ext;
+#[cfg(feature = "f128")]
+pub mod f128;
 pub mod f32;
+#[cfg(feature = "f80")]
+pub mod f80;
 mod fdim;
 mod fixed;
 mod fma;

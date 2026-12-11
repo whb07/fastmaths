@@ -1,23 +1,30 @@
 # fastmaths
 
-Fast, accurate `f64` math for `no_std` Rust: a self-contained replacement for
-the C library's `libm` (it never calls the system `libm`) that aims to match
-glibc's behaviour (NaNs, signed zeros, infinities, subnormals, huge
-arguments, rounding modes, exception flags) and to be as fast or faster.
+Fast, accurate `f64`, `f32`, and optional extended-precision (`f80`/`f128`)
+math for `no_std` Rust: a self-contained replacement for the C library's `libm`
+(it never calls the system `libm`) that aims to match glibc's behaviour (NaNs,
+signed zeros, infinities, subnormals, huge arguments, rounding modes, exception
+flags) and to be as fast or faster.
 
 ## Functions
+
+The root module exports `f64` routines, [`fastmaths::f32`] mirrors the full
+surface in single precision, and optional `f80` / `f128` features provide
+`fastmaths::f80` (80-bit x87 extended `F80` / `LongDouble`) and `fastmaths::f128`
+(IEEE 754 `binary128` `F128`).
 
 The names follow C's `libm`, except that the natural logarithm (C's `log`)
 is `ln`. Out parameters are returned: `frexp(x) -> (mantissa, exponent)`,
 `modf(x) -> (fractional, integral)`, `remquo(x, y) -> (remainder, quotient
-bits)`, `sincos(x) -> (sin, cos)`.
+bits)`, `sincos(x) -> (sin, cos)`, `lgamma_r(x) -> (ln|Gamma(x)|, signgam)`.
 
 - **Exponential:** `exp`, `exp2`, `exp10`, `expm1`
 - **Logarithmic:** `ln`, `log2`, `log10`, `log1p`
 - **Trigonometric:** `sin`, `cos`, `tan`, `sincos`, `asin`, `acos`, `atan`, `atan2`
 - **Hyperbolic:** `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`
 - **Power and root:** `pow`, `sqrt`, `cbrt`, `hypot`
-- **Special:** `erf`, `erfc`, `lgamma`, `tgamma`
+- **Special:** `erf`, `erfc`, `lgamma`, `lgamma_r`, `tgamma`,
+  `j0`, `j1`, `jn`, `y0`, `y1`, `yn`
 - **Rounding:** `floor`, `ceil`, `trunc`, `round`, `rint`, `nearbyint`,
   `lrint`, `llrint`, `lround`, `llround`
 - **Remainders:** `fmod`, `remainder`, `remquo`
@@ -31,9 +38,8 @@ bits)`, `sincos(x) -> (sin, cos)`.
 
 The accuracy tests measure error against MPFR in units of the spacing at the
 mathematical result, including subnormal spacing. The target is strictly below
-1 ULP for finite results in all four rounding modes. Tests for `sin`, `cos`,
-`tan`, and both outputs of `sincos` use a 0.6 ULP bound in directed modes.
-Their last bit can depend on the mode.
+1 ULP for finite results in all four rounding modes across all routines
+(including `sin`, `cos`, `tan`, and `sincos`).
 
 `sqrt`, `cbrt`, and `fma` target correct rounding. Tests for these functions
 and the exact operations compare result bits, including the sign of zero.
@@ -42,7 +48,8 @@ Range tests also check overflow, underflow, and exception flags.
 Results may differ from glibc's where they are closer to the exact value.
 Intentional API/edge differences from glibc: `fmax`/`fmin` order `+0.0 > -0.0`
 (unlike x86_64 `maxsd`/`minsd`), `isinf` returns `bool`, `lrint`/`lround`
-always return `i64`, and `lgamma` does not expose `signgam`.
+always return `i64`, and `lgamma` returns only the magnitude while `lgamma_r`
+returns `(ln|Gamma(x)|, signgam)` instead of mutating a global `signgam`.
 
 ## Usage
 
@@ -62,6 +69,10 @@ let (s, c) = fastmaths::sincos(0.5);
   hardware FMA is used where the target guarantees it (aarch64, or x86 built
   with the `fma` target feature) and otherwise detected at run time, so a
   generic x86-64 build runs on CPUs without FMA.
+- `f80`: enables 80-bit x87 extended precision (`fastmaths::f80`, `F80` /
+  `LongDouble`) using pure-Rust `no_std` software arithmetic.
+- `f128`: enables IEEE 754 `binary128` (`fastmaths::f128`, `F128`) using
+  pure-Rust `no_std` software arithmetic.
 - `mpfr`: test-only; makes the test suite use MPFR reference values (`rug` is
   a dev-only dependency and is never linked into the library itself).
 

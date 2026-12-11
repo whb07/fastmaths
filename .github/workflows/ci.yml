@@ -21,6 +21,7 @@ jobs:
           RUSTFLAGS="-D warnings" cargo +1.86.0 check --locked --lib --no-default-features
       - run: cargo fmt --check
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features f80,f128
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: RUSTFLAGS="-C target-cpu=x86-64-v3" cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --target wasm32-wasip1 --lib --tests -- -D warnings
@@ -43,7 +44,7 @@ jobs:
         include:
           - name: generic
             rustflags: ""
-            features: mpfr
+            features: mpfr,f80,f128
             glibc: true
           - name: native
             rustflags: "-C target-cpu=native"
@@ -92,8 +93,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
-      - run: cargo test --release --features mpfr
-      - run: cargo test --release --features mpfr,soft-fma
+      - run: cargo test --release --features mpfr,f80,f128
+      - run: cargo test --release --features mpfr,soft-fma,f80,f128
       - name: glibc comparisons (opt-in tests)
         run: cargo test --release --features mpfr glibc
         env:
@@ -110,8 +111,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
-      - run: cargo test --release --features mpfr
-      - run: cargo test --release --features mpfr,soft-fma
+      - run: cargo test --release --features mpfr,f80,f128
+      - run: cargo test --release --features mpfr,soft-fma,f80,f128
       - name: MPFR proptest loop
         run: PROPTEST_CASES=20000 scripts/run_mpfr_proptest_loop.sh 2
 

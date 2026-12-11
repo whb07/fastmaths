@@ -31,6 +31,10 @@ features = []
 # dev-only dependency and is never linked into the library itself).
 mpfr = []
 soft-fma = []
+# Opt-in 80-bit x87 extended precision (`fastmaths::f80`, C `long double` on x86_64).
+f80 = []
+# Opt-in 128-bit IEEE 754 binary128 (`fastmaths::f128`, C `long double` on aarch64 Linux).
+f128 = []
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
