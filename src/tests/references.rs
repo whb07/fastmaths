@@ -1,11 +1,7 @@
-//! MPFR, glibc/WASI, and exact bit-level reference implementations for tests.
+//! MPFR, system libm, and exact bit-level reference implementations for tests.
 use super::*;
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-use libloading::Library;
 #[cfg(feature = "mpfr")]
 use rug::ops::PowAssignRound;
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-use std::sync::OnceLock;
 
 #[cfg(feature = "mpfr")]
 macro_rules! mpfr_unary_refs {
@@ -257,98 +253,106 @@ pub(super) fn mpfr_remainder_f64(x: f64, y: f64) -> f64 {
     vx.to_f64()
 }
 
-// ---- non-MPFR system libm / WASI fallback symbol lookup ----
+// ---- non-MPFR references from the system libm ----
 
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-fn glibc_lib_any() -> Option<&'static Library> {
-    static LIB: OnceLock<Option<Library>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        if let Ok(path) = std::env::var("FASTMATHS_GLIBC_LIBM") {
-            if let Ok(lib) = unsafe { Library::new(&path) } {
-                return Some(lib);
+/// glibc, loaded with dlopen so that a libm function the Rust toolchain
+/// bundles cannot stand in for it.
+#[cfg(all(
+    not(feature = "mpfr"),
+    not(any(target_family = "wasm", target_os = "macos"))
+))]
+mod system_libm {
+    use libloading::Library;
+    use std::sync::OnceLock;
+
+    fn library() -> Option<&'static Library> {
+        static LIB: OnceLock<Option<Library>> = OnceLock::new();
+        LIB.get_or_init(|| {
+            if let Ok(path) = std::env::var("FASTMATHS_GLIBC_LIBM") {
+                if let Ok(lib) = unsafe { Library::new(&path) } {
+                    return Some(lib);
+                }
             }
-        }
-        let candidates = [
-            "/lib/x86_64-linux-gnu/libm.so.6",
-            "/usr/lib/x86_64-linux-gnu/libm.so.6",
-            "libm.so.6",
-        ];
-        for path in candidates {
-            if let Ok(lib) = unsafe { Library::new(path) } {
-                return Some(lib);
-            }
-        }
-        None
-    })
-    .as_ref()
+            let candidates = [
+                "/lib/x86_64-linux-gnu/libm.so.6",
+                "/usr/lib/x86_64-linux-gnu/libm.so.6",
+                "/lib/aarch64-linux-gnu/libm.so.6",
+                "/usr/lib/aarch64-linux-gnu/libm.so.6",
+                "libm.so.6",
+            ];
+            candidates
+                .into_iter()
+                .find_map(|path| unsafe { Library::new(path) }.ok())
+        })
+        .as_ref()
+    }
+
+    fn sym<T: Copy>(name: &'static [u8]) -> Option<T> {
+        unsafe { library()?.get::<T>(name).ok().map(|s| *s) }
+    }
+
+    pub(super) fn sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
+        sym(name)
+    }
+
+    pub(super) fn sym_f64_f64(
+        name: &'static [u8],
+    ) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
+        sym(name)
+    }
+
+    pub(super) fn sym_i64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
+        sym(name)
+    }
 }
 
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-fn glibc_sym<T: Copy>(name: &'static [u8]) -> Option<T> {
-    let lib = glibc_lib_any()?;
-    unsafe { lib.get::<T>(name).ok().map(|s| *s) }
-}
-
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-fn glibc_sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
-    glibc_sym(name)
-}
-
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-fn glibc_sym_f64_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
-    glibc_sym(name)
-}
-
-#[cfg(all(not(feature = "mpfr"), not(target_family = "wasm")))]
-fn glibc_sym_i64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
-    glibc_sym(name)
-}
-
-// On wasm the system libm is wasi-libc's (musl), linked in directly. Rust
-// std's own asinh/acosh/atanh are too inaccurate near the domain edges to
-// be references.
-#[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
-mod wasi_libm {
+/// wasi-libc (musl) on wasm and libSystem on macOS, linked directly. Rust
+/// std's own asinh/acosh/atanh are too inaccurate near the domain edges to be
+/// references.
+#[cfg(all(
+    not(feature = "mpfr"),
+    any(target_family = "wasm", target_os = "macos")
+))]
+mod system_libm {
     unsafe extern "C" {
-        pub fn rint(x: f64) -> f64;
-        pub fn nearbyint(x: f64) -> f64;
-        pub fn tanh(x: f64) -> f64;
-        pub fn asinh(x: f64) -> f64;
-        pub fn acosh(x: f64) -> f64;
-        pub fn atanh(x: f64) -> f64;
-        pub fn remainder(x: f64, y: f64) -> f64;
+        fn rint(x: f64) -> f64;
+        fn nearbyint(x: f64) -> f64;
+        fn tanh(x: f64) -> f64;
+        fn asinh(x: f64) -> f64;
+        fn acosh(x: f64) -> f64;
+        fn atanh(x: f64) -> f64;
+        fn remainder(x: f64, y: f64) -> f64;
     }
-}
 
-#[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
-fn glibc_sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
-    use wasi_libm::*;
-    match name {
-        b"rint" => Some(rint),
-        b"nearbyint" => Some(nearbyint),
-        b"tanh" => Some(tanh),
-        b"asinh" => Some(asinh),
-        b"acosh" => Some(acosh),
-        b"atanh" => Some(atanh),
-        _ => None,
+    pub(super) fn sym_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> f64> {
+        match name {
+            b"rint" => Some(rint),
+            b"nearbyint" => Some(nearbyint),
+            b"tanh" => Some(tanh),
+            b"asinh" => Some(asinh),
+            b"acosh" => Some(acosh),
+            b"atanh" => Some(atanh),
+            _ => None,
+        }
     }
-}
 
-#[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
-fn glibc_sym_f64_f64(name: &'static [u8]) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
-    (name == b"remainder").then_some(wasi_libm::remainder as _)
-}
+    pub(super) fn sym_f64_f64(
+        name: &'static [u8],
+    ) -> Option<unsafe extern "C" fn(f64, f64) -> f64> {
+        (name == b"remainder").then_some(remainder as _)
+    }
 
-// musl's lrint family returns other out-of-range values than glibc's
-// (which fastmaths follows): the std-based references encode glibc's.
-#[cfg(all(not(feature = "mpfr"), target_family = "wasm"))]
-fn glibc_sym_i64(_: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
-    None
+    // musl's and libSystem's lrint family return other out-of-range values
+    // than glibc's (which fastmaths follows): the std-based references
+    // encode glibc's.
+    pub(super) fn sym_i64(_: &'static [u8]) -> Option<unsafe extern "C" fn(f64) -> i64> {
+        None
+    }
 }
 
 #[cfg(not(feature = "mpfr"))]
-fn glibc_or_fallback_f64(sym: &'static [u8], x: f64, fallback: fn(f64) -> f64) -> f64 {
-    if let Some(f) = glibc_sym_f64(sym) {
+fn libm_or_fallback_f64(sym: &'static [u8], x: f64, fallback: fn(f64) -> f64) -> f64 {
+    if let Some(f) = system_libm::sym_f64(sym) {
         // Safety: symbol is loaded from libm with correct signature.
         return unsafe { f(x) };
     }
@@ -356,8 +360,8 @@ fn glibc_or_fallback_f64(sym: &'static [u8], x: f64, fallback: fn(f64) -> f64) -
 }
 
 #[cfg(not(feature = "mpfr"))]
-fn glibc_or_fallback_i64(sym: &'static [u8], x: f64, fallback: fn(f64) -> i64) -> i64 {
-    if let Some(f) = glibc_sym_i64(sym) {
+fn libm_or_fallback_i64(sym: &'static [u8], x: f64, fallback: fn(f64) -> i64) -> i64 {
+    if let Some(f) = system_libm::sym_i64(sym) {
         // Safety: symbol is loaded from libm with correct signature.
         return unsafe { f(x) };
     }
@@ -625,19 +629,19 @@ dual_ref! {
     cosh_reference(x: f64) -> ApproxRef { mpfr: mpfr_cosh(x), fallback: x.cosh() }
     tanh_reference(x: f64) -> ApproxRef {
         mpfr: mpfr_tanh(x),
-        fallback: glibc_or_fallback_f64(b"tanh", x, f64::tanh),
+        fallback: libm_or_fallback_f64(b"tanh", x, f64::tanh),
     }
     asinh_reference(x: f64) -> ApproxRef {
         mpfr: mpfr_asinh(x),
-        fallback: glibc_or_fallback_f64(b"asinh", x, f64::asinh),
+        fallback: libm_or_fallback_f64(b"asinh", x, f64::asinh),
     }
     acosh_reference(x: f64) -> ApproxRef {
         mpfr: mpfr_acosh(x),
-        fallback: glibc_or_fallback_f64(b"acosh", x, f64::acosh),
+        fallback: libm_or_fallback_f64(b"acosh", x, f64::acosh),
     }
     atanh_reference(x: f64) -> ApproxRef {
         mpfr: mpfr_atanh(x),
-        fallback: glibc_or_fallback_f64(b"atanh", x, f64::atanh),
+        fallback: libm_or_fallback_f64(b"atanh", x, f64::atanh),
     }
     hypot_reference(x: f64, y: f64) -> ApproxRef { mpfr: mpfr_hypot(x, y), fallback: x.hypot(y) }
     pow_reference(x: f64, y: f64) -> ApproxRef { mpfr: mpfr_pow(x, y), fallback: x.powf(y) }
@@ -648,27 +652,27 @@ dual_ref! {
     round_reference(x: f64) -> f64 { mpfr: mpfr_round_f64(x), fallback: x.round() }
     rint_reference(x: f64) -> f64 {
         mpfr: mpfr_rint_f64(x),
-        fallback: glibc_or_fallback_f64(b"rint", x, f64::round_ties_even),
+        fallback: libm_or_fallback_f64(b"rint", x, f64::round_ties_even),
     }
     nearbyint_reference(x: f64) -> f64 {
         mpfr: mpfr_rint_f64(x),
-        fallback: glibc_or_fallback_f64(b"nearbyint", x, rint_reference),
+        fallback: libm_or_fallback_f64(b"nearbyint", x, rint_reference),
     }
     lrint_reference(x: f64) -> i64 {
         mpfr: clamp_f64_to_i64(mpfr_rint_f64(x)),
-        fallback: glibc_or_fallback_i64(b"lrint", x, |v| clamp_f64_to_i64(v.round_ties_even())),
+        fallback: libm_or_fallback_i64(b"lrint", x, |v| clamp_f64_to_i64(v.round_ties_even())),
     }
     llrint_reference(x: f64) -> i64 {
         mpfr: lrint_reference(x),
-        fallback: glibc_or_fallback_i64(b"llrint", x, lrint_reference),
+        fallback: libm_or_fallback_i64(b"llrint", x, lrint_reference),
     }
     lround_reference(x: f64) -> i64 {
         mpfr: clamp_f64_to_i64(mpfr_round_f64(x)),
-        fallback: glibc_or_fallback_i64(b"lround", x, |v| clamp_f64_to_i64(v.round())),
+        fallback: libm_or_fallback_i64(b"lround", x, |v| clamp_f64_to_i64(v.round())),
     }
     llround_reference(x: f64) -> i64 {
         mpfr: lround_reference(x),
-        fallback: glibc_or_fallback_i64(b"llround", x, |v| clamp_f64_to_i64(v.round())),
+        fallback: libm_or_fallback_i64(b"llround", x, |v| clamp_f64_to_i64(v.round())),
     }
     fma_reference(x: f64, y: f64, z: f64) -> f64 {
         mpfr: mpfr_fma_f64(x, y, z),
@@ -815,7 +819,7 @@ pub(super) fn remainder_reference(x: f64, y: f64) -> f64 {
 
 #[cfg(not(feature = "mpfr"))]
 pub(super) fn remainder_reference(x: f64, y: f64) -> f64 {
-    if let Some(f) = glibc_sym_f64_f64(b"remainder") {
+    if let Some(f) = system_libm::sym_f64_f64(b"remainder") {
         // Safety: symbol is loaded from libm with correct signature.
         return unsafe { f(x, y) };
     }

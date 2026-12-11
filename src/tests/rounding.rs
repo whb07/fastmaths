@@ -1,5 +1,7 @@
-//! Directed-rounding and IEEE 754 exception-flag tests (Linux x86_64/aarch64).
+//! Directed-rounding and IEEE 754 exception-flag tests (Linux and macOS, x86_64/aarch64).
 use super::*;
+#[cfg(feature = "mpfr")]
+use rug::ops::Pow;
 
 #[cfg(feature = "mpfr")]
 #[test]

@@ -3,8 +3,8 @@ unsafe extern "C" {
     fn fesetround(round: i32) -> i32;
 }
 
-// glibc's <fenv.h> values: the MXCSR/x87 rounding-control bits on x86_64,
-// FPCR's RMode bits on aarch64.
+// Linux glibc and macOS <fenv.h> values: the MXCSR/x87 rounding-control bits
+// on x86_64, FPCR's RMode bits on aarch64.
 #[cfg(target_arch = "x86_64")]
 pub const FE_TONEAREST: i32 = 0x0000;
 #[cfg(target_arch = "x86_64")]

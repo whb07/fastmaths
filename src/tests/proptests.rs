@@ -1314,7 +1314,7 @@ proptest! {
         assert_ulp_eq(
             actual,
             expected,
-            PROPTEST_ULP_TOL,
+            TAN_ULP_TOL,
             &format!("tan({x})"),
         );
     }

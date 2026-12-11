@@ -40,14 +40,34 @@ fi
 fail_file="$(mktemp)"
 build_log="$log_dir/build.json"
 
+kill_tree() {
+    local pid="$1"
+    local children child
+    children="$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$pid" '$2 == p { print $1 }' || true)"
+    kill "$pid" 2>/dev/null || true
+    for child in $children; do
+        kill_tree "$child"
+    done
+}
+
+stop_in_flight() {
+    local pids pid
+    pids="$(jobs -pr 2>/dev/null || true)"
+    for pid in $pids; do
+        kill_tree "$pid"
+    done
+}
+
 cleanup() {
     local code=$?
-    jobs -pr | xargs -r kill || true
+    stop_in_flight
     rm -f "$fail_file"
     exit "$code"
 }
 
-trap cleanup INT TERM EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 echo "Building test binaries (mode=$mode, features=$features)..."
 if ! "${build_cmd[@]}" >"$build_log" 2>&1; then
@@ -60,7 +80,12 @@ if ! "${build_cmd[@]}" >"$build_log" 2>&1; then
     exit 1
 fi
 
-mapfile -t test_bins < <(
+test_bins=()
+while IFS= read -r exe; do
+    if [[ -n "$exe" ]]; then
+        test_bins+=("$exe")
+    fi
+done < <(
     python3 - "$build_log" <<'PY'
 import json
 import sys
@@ -117,36 +142,45 @@ run_one() {
     fi
 }
 
-stop_in_flight() {
-    jobs -pr | xargs -r kill 2>/dev/null || true
+active_pids=()
+
+# Wait until a run finishes or one has failed. Polls, because macOS ships
+# bash 3.2, which has no `wait -n`.
+reap_one() {
+    local still pid
+    while true; do
+        still=()
+        for pid in "${active_pids[@]+"${active_pids[@]}"}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                still+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        if [[ "${#still[@]}" -lt "${#active_pids[@]}" ]] || [[ -s "$fail_file" ]]; then
+            active_pids=("${still[@]+"${still[@]}"}")
+            return
+        fi
+        sleep 0.1
+    done
 }
 
-running=0
 for i in $(seq 1 "$runs"); do
     if [[ -s "$fail_file" ]]; then
-        stop_in_flight
         break
     fi
     run_one "$i" &
-    running=$((running + 1))
-    if [[ "$running" -ge "$parallel" ]]; then
-        wait -n || true
-        running=$((running - 1))
-        if [[ -s "$fail_file" ]]; then
-            stop_in_flight
-            break
-        fi
+    active_pids+=("$!")
+    if [[ "${#active_pids[@]}" -ge "$parallel" ]]; then
+        reap_one
     fi
 done
-
-while [[ "$running" -gt 0 ]]; do
-    wait -n || true
-    running=$((running - 1))
-    if [[ -s "$fail_file" ]]; then
-        stop_in_flight
-        break
-    fi
+while [[ "${#active_pids[@]}" -gt 0 ]] && [[ ! -s "$fail_file" ]]; do
+    reap_one
 done
+if [[ -s "$fail_file" ]]; then
+    stop_in_flight
+fi
 wait 2>/dev/null || true
 
 if [[ -s "$fail_file" ]]; then

@@ -8,7 +8,7 @@ mod inputs;
 mod proptests;
 mod references;
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod rounding;
@@ -18,12 +18,12 @@ use crate as fastmaths;
 #[cfg(feature = "mpfr")]
 use crate::mpfr::{PREC as MPFR_PREC, Reference};
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use crate::test_rounding::*;
 #[cfg(feature = "mpfr")]
-use rug::{Float, float::Round, ops::Pow};
+use rug::{Float, float::Round};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI, TAU};
 use std::format;
 use std::string::String;
@@ -56,13 +56,19 @@ const TANH_ULP_TOL: f64 = 3.0;
 const ATANH_ULP_TOL: f64 = 1.0;
 #[cfg(not(feature = "mpfr"))]
 const ATANH_ULP_TOL: f64 = 2.0;
+// Apple's libSystem tan can be up to ~2 ULP off on large arguments; keep
+// MPFR and non-macOS references at 1.0 ULP.
+#[cfg(all(not(feature = "mpfr"), target_os = "macos"))]
+const TAN_ULP_TOL: f64 = 3.0;
+#[cfg(not(all(not(feature = "mpfr"), target_os = "macos")))]
+const TAN_ULP_TOL: f64 = 1.0;
 const ROUNDTRIP_EXP_MIN_ABS: f64 = 0.5;
 const EXP_OVERFLOW: f64 = 709.782_712_893_384;
 const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
 
 #[cfg(all(
     feature = "mpfr",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 const MPFR_MODES: [(i32, Round); 4] = [
@@ -84,7 +90,7 @@ const TRIG_FNS: [Named; 5] = [
 
 #[cfg(all(
     feature = "mpfr",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 /// Directed-mode error bound for the function. sin/cos/tan/sincos are

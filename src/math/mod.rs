@@ -142,13 +142,13 @@ pub(crate) use utils::{
 // x86 builds reach only without SSE4.1.
 #[cfg(all(
     test,
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use arch::{Rounding, rounding_mode};
 #[cfg(all(
     test,
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use rounding::nearbyint_bits;
@@ -177,19 +177,16 @@ use arch::fma_hw;
 ))]
 #[inline(always)]
 fn fma_available() -> bool {
-    if cfg!(feature = "soft-fma") {
-        return false;
-    }
     #[cfg(target_arch = "aarch64")]
     {
-        true
+        !cfg!(feature = "soft-fma")
     }
     #[cfg(any(
         target_arch = "x86_64",
         all(target_arch = "x86", target_feature = "sse2")
     ))]
     {
-        cfg!(target_feature = "fma") || arch::fma_detected()
+        !cfg!(feature = "soft-fma") && (cfg!(target_feature = "fma") || arch::fma_detected())
     }
 }
 
@@ -312,12 +309,27 @@ mod tests {
     #[test]
     fn hardware_exceptions_are_observable_with_unused_results() {
         use core::hint::black_box;
-        use test_fenv::{INEXACT, INVALID, OVERFLOW, with_ieee_flags};
+        use test_fenv::{DIVBYZERO, INEXACT, INVALID, OVERFLOW, with_ieee_flags};
 
         let ((), flags) = with_ieee_flags(|| {
             let _ = sqrt(black_box(-1.0));
         });
         assert_eq!(flags, INVALID, "sqrt must raise INVALID");
+
+        let ((), flags) = with_ieee_flags(|| {
+            let _ = acos(black_box(2.0));
+        });
+        assert_eq!(flags, INVALID, "acos(2) must raise INVALID");
+
+        let ((), flags) = with_ieee_flags(|| {
+            let _ = fmod(black_box(1.0), black_box(0.0));
+        });
+        assert_eq!(flags, INVALID, "fmod(1, 0) must raise INVALID");
+
+        let ((), flags) = with_ieee_flags(|| {
+            let _ = ln(black_box(0.0));
+        });
+        assert_eq!(flags, DIVBYZERO, "ln(0) must raise DIVBYZERO");
 
         if fma_available() {
             let ((), flags) = with_ieee_flags(|| {

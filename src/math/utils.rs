@@ -152,73 +152,86 @@ fn nearest_integer_from(x: f64, r: f64) -> f64 {
     if x > r { r + 1.0 } else { r - 1.0 }
 }
 
-/// The NaN of a domain error, raising INVALID: 0/0 for finite x, inf - inf
-/// for infinite x; a NaN x comes back quieted.
-#[allow(clippy::eq_op)]
+// The helpers below raise IEEE exceptions on purpose. LLVM assumes FP
+// arithmetic has no side effects, so it may fold an operation with constant
+// operands, drop one whose result is unused, or (once inlined) speculate it
+// out of the branch that guards it. `opaque` hides a value from constant
+// folding, `keep` makes a result observable, and the callers that guard
+// error paths stay out of line.
+
+/// `x`, which the optimizer cannot see through.
 #[inline(always)]
+fn opaque(x: f64) -> f64 {
+    // SAFETY: a read of a valid, initialized local.
+    unsafe { core::ptr::read_volatile(&x) }
+}
+
+/// `x`, after a store the optimizer cannot remove, so the operation that
+/// produced it (and the exceptions it raises) happens even if `x` is unused.
+#[inline(always)]
+fn keep(x: f64) -> f64 {
+    let mut sink = 0.0;
+    // SAFETY: a write to a valid local.
+    unsafe { core::ptr::write_volatile(&mut sink, x) };
+    x
+}
+
+/// The NaN of a domain error, raising INVALID: 0/0 for finite x, inf - inf
+/// for infinite x; a NaN x comes back quieted. Out of line so the division
+/// is never speculated onto valid inputs (e.g. `sqrt_portable(0.0)`).
+#[allow(clippy::eq_op)]
+#[cold]
+#[inline(never)]
 pub(crate) fn domain_nan(x: f64) -> f64 {
-    (x - x) / (x - x)
+    let x = opaque(x);
+    keep((x - x) / (x - x))
 }
 
 /// domain_nan for two arguments (fmod, remainder): (x y) / (x y) is NaN,
 /// raising INVALID, for x infinite or y zero, and a NaN argument quieted.
 #[allow(clippy::eq_op)]
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn domain_nan2(x: f64, y: f64) -> f64 {
-    (x * y) / (x * y)
+    let (x, y) = (opaque(x), opaque(y));
+    keep((x * y) / (x * y))
 }
-
-static OVERFLOW_SCALE: f64 = f64::from_bits(0x7e70_0000_0000_0000); // 2^999
-static UNDERFLOW_SCALE: f64 = f64::from_bits(0x0170_0000_0000_0000); // 2^-999
-static ZERO: f64 = 0.0;
 
 /// Divide a finite nonzero value by zero, preserving its sign and raising DIVBYZERO.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(super) fn div_by_zero(x: f64) -> f64 {
-    // SAFETY: a read of a valid static. Keep the division at run time.
-    x / unsafe { core::ptr::read_volatile(&ZERO) }
+    keep(x / opaque(0.0))
 }
 
-// A volatile load prevents constant folding. The store preserves the
-// floating-point exceptions if the caller discards the returned value.
+const OVERFLOW_SCALE: f64 = f64::from_bits(0x7e70_0000_0000_0000); // 2^999
+const UNDERFLOW_SCALE: f64 = f64::from_bits(0x0170_0000_0000_0000); // 2^-999
+
 #[inline(always)]
-fn range_product(scale: &'static f64, negative: bool) -> f64 {
-    let mut sink = 0.0;
-    // SAFETY: both pointers refer to valid initialized storage.
-    unsafe {
-        let x = core::ptr::read_volatile(scale);
-        let product = (if negative { -x } else { x }) * *scale;
-        core::ptr::write_volatile(&mut sink, product);
-        product
-    }
+fn range_product(scale: f64, negative: bool) -> f64 {
+    let x = opaque(scale);
+    keep((if negative { -x } else { x }) * scale)
 }
 
 /// An overflowing result, rounded in the current mode (+-inf, or +-DBL_MAX
-/// when rounding toward zero), raising OVERFLOW and INEXACT. The volatile
-/// read keeps LLVM from folding the product to inf, which raises nothing.
+/// when rounding toward zero), raising OVERFLOW and INEXACT.
 #[cold]
 pub(crate) fn overflow(negative: bool) -> f64 {
-    range_product(&OVERFLOW_SCALE, negative)
+    range_product(OVERFLOW_SCALE, negative)
 }
 
 /// A result too small for any subnormal, rounded in the current mode (+-0,
 /// or +-2^-1074 when rounding away from zero), raising UNDERFLOW and INEXACT.
 #[cold]
 pub(crate) fn underflow(negative: bool) -> f64 {
-    range_product(&UNDERFLOW_SCALE, negative)
+    range_product(UNDERFLOW_SCALE, negative)
 }
 
 /// Raise INVALID when returning a result determined without FP arithmetic.
 #[cold]
 #[inline(never)]
 pub(super) fn raise_invalid() {
-    let mut sink = 0.0;
-    // SAFETY: the load and store access valid initialized storage.
-    // Volatile accesses keep the division that raises INVALID at run time.
-    unsafe {
-        let zero = core::ptr::read_volatile(&ZERO);
-        core::ptr::write_volatile(&mut sink, domain_nan(zero));
-    }
+    domain_nan(0.0);
 }
 
 /// Raise UNDERFLOW and INEXACT when the result was rounded separately.
@@ -233,15 +246,7 @@ pub(super) fn raise_underflow() {
 #[inline(never)]
 #[allow(dead_code)]
 pub(super) fn raise_inexact() {
-    static ONE: f64 = 1.0;
-    static TINY: f64 = f64::from_bits(0x3c30_0000_0000_0000); // 2^-60
-    let mut sink = 0.0;
-    // SAFETY: volatile load/store keep the inexact addition at run time.
-    unsafe {
-        let one = core::ptr::read_volatile(&ONE);
-        let tiny = core::ptr::read_volatile(&TINY);
-        core::ptr::write_volatile(&mut sink, one + tiny);
-    }
+    keep(opaque(1.0) + f64::from_bits(0x3c30_0000_0000_0000)); // 1 + 2^-60
 }
 
 /// Round a result less than half a step from x in the direction of `delta`.
@@ -373,7 +378,7 @@ pub(super) fn rounds_to_nearest() -> bool {
 #[cfg(test)]
 mod tests {
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]

@@ -93,7 +93,7 @@ fn acosh_near1<const HW: bool>(d: f64) -> (f64, f64) {
 
 #[cfg(all(
     test,
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod directed_tests {

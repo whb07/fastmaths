@@ -33,7 +33,7 @@ fn oracle_resolves_binades_cutoffs_and_fma_midpoints() {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
@@ -93,7 +93,7 @@ fn atan2_near_representable_angles_in_all_quadrants() {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
@@ -146,7 +146,7 @@ fn pow_and_hypot_near_output_boundaries() {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
@@ -180,7 +180,7 @@ fn erf_tiny_rounds_at_quarter_grid_boundaries() {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
@@ -246,7 +246,7 @@ fn unary_functions_cross_output_binades() {
 }
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]

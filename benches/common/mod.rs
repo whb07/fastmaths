@@ -1,5 +1,5 @@
 //! Shared benchmark helpers (a module, not a bench target): input
-//! generators, the glibc libm loaded with dlopen, and loops that call the
+//! generators, the system libm loaded with dlopen, and loops that call the
 //! function under test through a black-boxed function pointer.
 
 #![allow(dead_code)]
@@ -276,16 +276,28 @@ pub fn configure_criterion() -> Criterion {
 
 static LIBM_LIB: OnceLock<libloading::Library> = OnceLock::new();
 
-fn libm_library() -> &'static libloading::Library {
+#[cfg(target_os = "macos")]
+const DEFAULT_LIBM: &str = "/usr/lib/libSystem.B.dylib";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_LIBM: &str = "libm.so.6";
+
+/// The libm's exp10 symbol: libSystem exports it only as `__exp10`.
+#[cfg(target_os = "macos")]
+pub const EXP10: &str = "__exp10";
+#[cfg(not(target_os = "macos"))]
+pub const EXP10: &str = "exp10";
+
+/// The system libm (FASTMATHS_GLIBC_LIBM overrides the path), loaded once.
+pub fn libm_library() -> &'static libloading::Library {
     LIBM_LIB.get_or_init(|| {
         let path = std::env::var("FASTMATHS_GLIBC_LIBM")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "libm.so.6".to_string());
+            .unwrap_or_else(|| DEFAULT_LIBM.to_string());
         eprintln!("Using libm from {path} (set FASTMATHS_GLIBC_LIBM to override)");
         unsafe { libloading::Library::new(&path) }
-            .unwrap_or_else(|err| panic!("load glibc libm ({path}): {err}"))
+            .unwrap_or_else(|err| panic!("load libm ({path}): {err}"))
     })
 }
 
@@ -330,7 +342,6 @@ define_glibc_fns! {
     glibc_atanh => b"atanh\0"(x: f64) -> f64;
     glibc_erf => b"erf\0"(x: f64) -> f64;
     glibc_erfc => b"erfc\0"(x: f64) -> f64;
-    glibc_exp10 => b"exp10\0"(x: f64) -> f64;
     glibc_sinh => b"sinh\0"(x: f64) -> f64;
     glibc_cosh => b"cosh\0"(x: f64) -> f64;
     glibc_tanh => b"tanh\0"(x: f64) -> f64;
@@ -364,6 +375,13 @@ define_glibc_fns! {
     glibc_fma => b"fma\0"(x: f64, y: f64, z: f64) -> f64;
     glibc_lgamma => b"lgamma\0"(x: f64) -> f64;
     glibc_tgamma => b"tgamma\0"(x: f64) -> f64;
+}
+
+#[inline(always)]
+pub fn glibc_exp10(x: f64) -> f64 {
+    static SYM: OnceLock<unsafe extern "C" fn(f64) -> f64> = OnceLock::new();
+    let f = *SYM.get_or_init(|| load_libm_sym(EXP10.as_bytes()));
+    unsafe { f(x) }
 }
 
 #[inline(always)]
