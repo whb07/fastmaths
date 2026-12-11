@@ -11,7 +11,7 @@ use super::kernels::{
 use super::utils::quiet;
 use super::utils::{
     div_by_zero, domain_nan, f64_toward_zero, fma_dispatch, maybe_near_boundary, narrow, narrow_cr,
-    overflow, round_tiny, underflow,
+    overflow, round_tiny, underflow, with_sign_of,
 };
 use super::{EXP_MASK, SIGN_BIT};
 use super::{copysign, signbit};
@@ -43,7 +43,7 @@ fn erf_impl<const HW: bool>(x: f32) -> f32 {
         return round_tiny(one, -one);
     }
     let r = kernels::erf::<HW>(f32::from_bits(ax) as f64);
-    let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     if maybe_near_boundary(r, ERF_BAND) {
         return erf_slow(x);
     }
@@ -146,37 +146,18 @@ pub fn lgamma_r(x: f32) -> (f32, i32) {
 /// 12 (bit pattern): where Stirling's series takes over.
 const LGAMMA_STIRLING: u32 = 0x4140_0000;
 
-/// The gamma-logarithm kernels for the positive finite bit pattern `u`, in
-/// the form the CPU supports (see `fma_dispatch`).
+fma_dispatch! {
+    /// The gamma-logarithm kernels for the positive finite bit pattern `u`.
+    fn lgamma_kernel(u: u32) -> f64 = lgamma_kernels;
+}
+
 #[inline(always)]
-fn lgamma_kernel(u: u32) -> f64 {
-    #[inline(always)]
-    fn kernel<const HW: bool>(u: u32) -> f64 {
-        if u >= LGAMMA_STIRLING {
-            kernels::lgamma_stirling::<HW>(u)
-        } else {
-            kernels::lgamma::<HW>(f64::from(f32::from_bits(u)))
-        }
+fn lgamma_kernels<const HW: bool>(u: u32) -> f64 {
+    if u >= LGAMMA_STIRLING {
+        kernels::lgamma_stirling::<HW>(u)
+    } else {
+        kernels::lgamma::<HW>(f64::from(f32::from_bits(u)))
     }
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2")
-    ))]
-    {
-        #[target_feature(enable = "fma")]
-        unsafe fn with_fma(u: u32) -> f64 {
-            kernel::<true>(u)
-        }
-        if crate::math::fma_available() {
-            // SAFETY: fma_available() checked that the CPU supports FMA.
-            return unsafe { with_fma(u) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::math::fma_available() {
-        return kernel::<true>(u);
-    }
-    kernel::<false>(u)
 }
 
 #[cold]
@@ -563,26 +544,7 @@ fn bessel_n<const HW: bool>(is_y: bool, n: u32, x: f64) -> Option<f64> {
     Some(lead * sum)
 }
 
-/// [`bessel_n`] in the form the CPU supports (see `fma_dispatch`).
-#[inline(always)]
-fn bessel_n_kernel(is_y: bool, n: u32, x: f64) -> Option<f64> {
-    #[cfg(any(
-        target_arch = "x86_64",
-        all(target_arch = "x86", target_feature = "sse2")
-    ))]
-    {
-        #[target_feature(enable = "fma")]
-        unsafe fn with_fma(is_y: bool, n: u32, x: f64) -> Option<f64> {
-            bessel_n::<true>(is_y, n, x)
-        }
-        if crate::math::fma_available() {
-            // SAFETY: fma_available() checked that the CPU supports FMA.
-            return unsafe { with_fma(is_y, n, x) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::math::fma_available() {
-        return bessel_n::<true>(is_y, n, x);
-    }
-    bessel_n::<false>(is_y, n, x)
+fma_dispatch! {
+    /// [`bessel_n`] in the form the CPU supports.
+    fn bessel_n_kernel(is_y: bool, n: u32, x: f64) -> Option<f64> = bessel_n;
 }

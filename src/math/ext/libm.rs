@@ -55,8 +55,6 @@ pub(crate) trait Format:
     const ERFC_SATURATE: f64;
     /// `x` below which `tgamma(x)` underflows.
     const TGAMMA_UNDERFLOW: f64;
-    /// `(n - 1)!` is exactly representable for integers `n` up to this.
-    const TGAMMA_EXACT_MAX: f64;
 
     fn is_nan(self) -> bool;
     /// Signaling NaN (for `F80`, also the unsupported x87 encodings).
@@ -591,11 +589,10 @@ pub(crate) fn fmod<T: Format>(x: T, y: T) -> T {
     }
     let ex = x.to_ext();
     let ey = y.to_ext();
-    if ex.cmp_abs(ey) == Ordering::Less {
-        return x;
-    }
-    if ex.cmp_abs(ey) == Ordering::Equal {
-        return copysign(T::ZERO, x);
+    match ex.cmp_abs(ey) {
+        Ordering::Less => return x,
+        Ordering::Equal => return copysign(T::ZERO, x),
+        Ordering::Greater => {}
     }
     // PREC-bit integer significands; `rem << step` stays below 2^127.
     let mut rem = sig::<T>(ex);
@@ -606,7 +603,11 @@ pub(crate) fn fmod<T: Format>(x: T, y: T) -> T {
         rem = (rem << step) % div;
         n -= step;
     }
-    rem %= div;
+    // Equal exponents: both significands have PREC bits, so one subtraction
+    // reduces (after the loop, rem is already below div).
+    if rem >= div {
+        rem -= div;
+    }
     if rem == 0 {
         return copysign(T::ZERO, x);
     }
@@ -643,7 +644,7 @@ pub(crate) fn remquo<T: Format>(x: T, y: T) -> (T, i32) {
                 let step = n.min(127 - T::PREC as i32);
                 let num = rem << step;
                 let q = num / my;
-                rem = num % my;
+                rem = num - q * my;
                 q_low = if step >= 3 {
                     (q as u32) & 7
                 } else {
@@ -1555,9 +1556,10 @@ pub(crate) fn tgamma<T: Format>(x: T) -> T {
     } else if xf > 1756.0 {
         return T::overflow(false);
     }
-    // Small integers: the factorial is formed exactly (it fits 192 bits) and
-    // rounded once; up to `TGAMMA_EXACT_MAX` it is exact in the format.
-    if !x.is_sign_negative() && trunc(x) == x && (1.0..=T::TGAMMA_EXACT_MAX).contains(&xf) {
+    // Small integers: (n - 1)! is formed exactly (45! is below 2^192) and
+    // rounded once, so the result is correctly rounded and raises INEXACT
+    // only when the factorial is not representable in the format.
+    if !x.is_sign_negative() && trunc(x) == x && (1.0..=46.0).contains(&xf) {
         let n = xf as u64;
         let mut p = ExtFloat::ONE;
         for k in 2..n {

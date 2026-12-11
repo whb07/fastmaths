@@ -132,7 +132,7 @@ pub(super) fn exp2_64<const HW: bool>(z: f64) -> f64 {
 /// exponent plus 150 (so it is positive) and its 23 fraction bits, with
 /// subnormals normalized.
 #[inline(always)]
-fn split_exponent(ix: u32) -> (u32, u32) {
+pub(super) fn split_exponent(ix: u32) -> (u32, u32) {
     let e = ix >> 23;
     let mant = ix & 0x007f_ffff;
     if e == 0 {
@@ -195,21 +195,11 @@ pub(super) fn ln<const HW: bool>(ix: u32) -> f64 {
 }
 
 /// Approximate `log2(x)` for a positive finite nonzero `f32` bit pattern
-/// (exact for a power of two).
+/// (exact for a power of two); with `ACCURATE`, the degree-6 series
+/// (relative error below 2^-46), for `pow`.
 #[inline(always)]
-pub(super) fn log2<const HW: bool>(ix: u32) -> f64 {
-    let (e, i, r, r2, q) = log_reduce::<HW, false>(ix);
-    mla::<HW>(
-        mla::<HW>(r2, q, r),
-        INV_LN2,
-        e + f64::from_bits(LOG_LOG2C[i]),
-    )
-}
-
-/// [`log2`] with a degree-6 series (relative error below 2^-46), for `pow`.
-#[inline(always)]
-pub(super) fn log2_accurate<const HW: bool>(ix: u32) -> f64 {
-    let (e, i, r, r2, q) = log_reduce::<HW, true>(ix);
+pub(super) fn log2<const HW: bool, const ACCURATE: bool>(ix: u32) -> f64 {
+    let (e, i, r, r2, q) = log_reduce::<HW, ACCURATE>(ix);
     mla::<HW>(
         mla::<HW>(r2, q, r),
         INV_LN2,
@@ -389,18 +379,11 @@ static CUBE_SIGNIFICANDS: [u32; 1024] = {
     table
 };
 
-/// A positive finite nonzero `f32` bit pattern as [`split_exponent`] gives
-/// it, for [`maybe_cube`] and [`cbrt`].
-#[inline(always)]
-pub(super) fn cbrt_split(ix: u32) -> (u32, u32) {
-    split_exponent(ix)
-}
-
 /// Whether the value can be the cube of an `f32`: its significand is that of
 /// `n^3` for an odd `n < 256` (the exponent is not looked at). Integer-only;
 /// true for every exact cube and for about one input in 2^16.
 #[inline(always)]
-pub(super) fn maybe_cube((_, mant): (u32, u32)) -> bool {
+pub(super) fn maybe_cube(mant: u32) -> bool {
     let sig = mant | 0x0080_0000;
     CUBE_SIGNIFICANDS[(sig.wrapping_mul(CUBE_HASH) >> 22) as usize] == sig
 }

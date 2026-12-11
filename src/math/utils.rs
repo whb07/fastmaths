@@ -169,11 +169,28 @@ pub(super) fn quiet_nan(x: f64) -> f64 {
     x + x
 }
 
+/// [`quiet_nan`] for two operands at least one of which is a NaN (`x + y`).
+#[cold]
+#[inline(never)]
+pub(super) fn quiet_nan2(x: f64, y: f64) -> f64 {
+    x + y
+}
+
 /// `x`, which the optimizer cannot see through.
 #[inline(always)]
 pub(super) fn opaque(x: f64) -> f64 {
     // SAFETY: a read of a valid, initialized local.
     unsafe { core::ptr::read_volatile(&x) }
+}
+
+/// A scalar division the compiler can neither widen nor speculate. Left
+/// alone, it may turn a division whose dividend sits in a vector register
+/// into a two-lane division, and the unused lane (`0 / 0`, `x / 0`) raises
+/// INVALID or DIVBYZERO. A volatile read of each operand keeps it scalar and
+/// on its own path. For cold code whose flags must be exact.
+#[inline(always)]
+pub(super) fn scalar_div(a: f64, b: f64) -> f64 {
+    opaque(a) / opaque(b)
 }
 
 /// `x`, after a store the optimizer cannot remove, so the operation that

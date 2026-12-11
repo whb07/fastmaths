@@ -359,16 +359,15 @@ impl<const N: usize> Mp<N> {
         x.mul(r).ldexp(self.exp >> 1)
     }
 
-    /// Nearest integer (ties away) as `i64` (`|self| < 2^62`) and `self - k`.
-    pub fn round_i64(self) -> (i64, Self) {
+    /// Nearest integer (ties away) as `i64` (`|self| < 2^62`).
+    pub fn round_i64(self) -> i64 {
         if self.is_zero() || self.exp < -1 {
-            return (0, self);
+            return 0;
         }
         let half = Self::one().ldexp(-1);
         let s = self.abs().add(half);
         let k = (s.m[0] >> (63 - s.exp as u32)) as i64;
-        let k = if self.sign { -k } else { k };
-        (k, self.sub(Self::from_i64(k)))
+        if self.sign { -k } else { k }
     }
 
     /// Floor as `i64`, saturating for `|self| >= 2^62`.
@@ -492,7 +491,7 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
     let pio2 = pi::<N>().ldexp(-1);
     if x.exp < 2 {
         // |x| < 4: subtract k * pi/2 at full precision.
-        let (k, _) = x.div(pio2).round_i64();
+        let k = x.div(pio2).round_i64();
         let r = x.sub(pio2.mul(Mp::from_i64(k)));
         return ((k & 3) as u8, r);
     }

@@ -100,26 +100,8 @@ pub(super) fn underflow(negative: bool) -> f32 {
     range_product(UNDERFLOW_SCALE, negative)
 }
 
-/// Raise `INVALID` when returning an integer or bit-computed result.
-#[cold]
-#[inline(never)]
-pub(super) fn raise_invalid() {
-    domain_nan(0.0);
-}
-
-/// Raise `UNDERFLOW | INEXACT`.
-#[cold]
-#[inline(never)]
-pub(super) fn raise_underflow() {
-    underflow(false);
-}
-
-/// Raise `INEXACT`.
-#[cold]
-#[inline(never)]
-pub(super) fn raise_inexact() {
-    keep(opaque(1.0f32) + f32::from_bits(0x2d00_0000)); // 1 + 2^-37
-}
+// Flag-only helpers: the binary64 ones raise the same flags.
+pub(super) use crate::math::utils::{raise_inexact, raise_invalid, raise_underflow};
 
 /// Round a result less than half an `f32` ULP from `x` in the direction of
 /// `delta` (same tininess convention as the `f64` crate's `round_tiny`).
@@ -155,16 +137,23 @@ pub(super) fn narrow(y: f64) -> f32 {
     keep(y as f32)
 }
 
-/// Defines the public function `$name` as `$imp::<HW>`, where `HW` says
+/// The binary64 value `r` (nonnegative, or of the sign of `x` already) with
+/// the sign bit of `x` set in.
+#[inline(always)]
+pub(super) fn with_sign_of(r: f64, x: f32) -> f64 {
+    f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & super::SIGN_BIT) << 32))
+}
+
+/// Defines the function `$name` as `$imp::<HW>`, where `HW` says
 /// whether hardware FMA may be used: known at compile time on AArch64 and in
 /// x86 builds with the `fma` target feature, otherwise detected at run time
 /// (through a `#[target_feature(enable = "fma")]` wrapper), as for the `f64`
 /// routines (`dispatch_fma`).
 macro_rules! fma_dispatch {
-    ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $imp:ident;) => {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $imp:ident;) => {
         $(#[$meta])*
         #[inline]
-        pub fn $name($($arg: $ty),*) -> $ret {
+        $vis fn $name($($arg: $ty),*) -> $ret {
             #[cfg(any(
                 target_arch = "x86_64",
                 all(target_arch = "x86", target_feature = "sse2")

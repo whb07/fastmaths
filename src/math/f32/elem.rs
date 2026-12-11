@@ -15,7 +15,7 @@ use super::kernels::{
 };
 use super::utils::{
     div_by_zero, domain_nan, fma_dispatch, maybe_near_boundary, narrow, narrow_cr, near_boundary,
-    overflow, round_tiny, underflow,
+    overflow, round_tiny, underflow, with_sign_of,
 };
 use super::utils::{quiet, quiet2};
 use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
@@ -333,7 +333,7 @@ fn log2_impl<const HW: bool>(x: f32) -> f32 {
         return 0.0; // +0 in every mode
     }
     // Powers of two give exact integers without INEXACT.
-    finish_kernel::<LOG_BAND>(kernels::log2::<HW>(u), x, log2_slow)
+    finish_kernel::<LOG_BAND>(kernels::log2::<HW, false>(u), x, log2_slow)
 }
 
 #[cold]
@@ -594,7 +594,7 @@ fn asin_impl<const HW: bool>(x: f32) -> f32 {
     }
     if ax < 0x3f80_0000 {
         let r = kernels::asin::<HW>(f32::from_bits(ax) as f64);
-        let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+        let r = with_sign_of(r, x);
         if !maybe_near_boundary(r, ASIN_BAND) {
             return r as f32;
         }
@@ -746,7 +746,7 @@ fn sinh_impl<const HW: bool>(x: f32) -> f32 {
         return overflow(signbit(x));
     }
     let r = kernels::sinh::<HW>(f32::from_bits(ax) as f64);
-    let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     finish_kernel::<HYP_BAND>(r, x, sinh_slow)
 }
 
@@ -817,7 +817,7 @@ fn tanh_impl<const HW: bool>(x: f32) -> f32 {
         return round_tiny(one, -one);
     }
     let r = kernels::tanh::<HW>(f32::from_bits(ax) as f64);
-    let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     finish_kernel::<HYP_BAND>(r, x, tanh_slow)
 }
 
@@ -846,7 +846,7 @@ fn asinh_impl<const HW: bool>(x: f32) -> f32 {
         return round_tiny(x, -x);
     }
     let r = kernels::asinh::<HW>(f32::from_bits(ax) as f64);
-    let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     finish_kernel::<LOG1P_BAND>(r, x, asinh_slow)
 }
 
@@ -912,7 +912,7 @@ fn atanh_impl<const HW: bool>(x: f32) -> f32 {
         return round_tiny(x, x);
     }
     let r = kernels::atanh::<HW>(f32::from_bits(ax) as f64);
-    let r = f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     finish_kernel::<LOG1P_BAND>(r, x, atanh_slow)
 }
 
@@ -940,7 +940,7 @@ fn pow_impl<const HW: bool>(x: f32, y: f32) -> f32 {
     // Fast path: x positive normal or subnormal (not 1), y finite with more
     // than five fractional bits (so x^y is never exact) and |y log2 x| < 126.
     if ux.wrapping_sub(1) < EXP_MASK - 1 && ux != 0x3f80_0000 && pow_y_not_dyadic(uy) {
-        let w = y as f64 * kernels::log2_accurate::<HW>(ux);
+        let w = y as f64 * kernels::log2::<HW, true>(ux);
         if w.abs() < 126.0 {
             let r = kernels::exp2_64::<HW>(w * 64.0);
             if !near_boundary(r, POW_BAND) {

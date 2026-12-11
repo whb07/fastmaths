@@ -2,7 +2,9 @@
 
 use super::super::arch::{HAS_ROUNDING_MODE, Rounding, rounding_mode};
 use super::kernels;
-use super::utils::{domain_nan, fma_dispatch, keep, maybe_near_boundary, narrow, opaque, overflow};
+use super::utils::{
+    domain_nan, fma_dispatch, keep, maybe_near_boundary, narrow, opaque, overflow, with_sign_of,
+};
 use super::utils::{quiet, quiet2};
 use super::{EXP_MASK, SIGN_BIT};
 
@@ -270,9 +272,7 @@ pub fn hypot(x: f32, y: f32) -> f32 {
     let ay = y.to_bits() & !SIGN_BIT;
     // hypot(+-inf, qNaN) = +inf; a signaling NaN gives a quiet NaN with INVALID.
     if ax >= EXP_MASK || ay >= EXP_MASK {
-        let x_snan = ax > EXP_MASK && (ax & (1 << 22)) == 0;
-        let y_snan = ay > EXP_MASK && (ay & (1 << 22)) == 0;
-        if x_snan || y_snan {
+        if super::classify::is_snan(x) || super::classify::is_snan(y) {
             return quiet2(x, y);
         }
         if ax == EXP_MASK || ay == EXP_MASK {
@@ -342,12 +342,12 @@ fn cbrt_impl<const HW: bool>(x: f32) -> f32 {
     }
     // Exact cubes must not raise INEXACT, so they (and a few look-alikes)
     // leave before the kernel's inexact arithmetic.
-    let parts = kernels::cbrt_split(ax);
-    if kernels::maybe_cube(parts) {
+    let parts = kernels::split_exponent(ax);
+    if kernels::maybe_cube(parts.1) {
         return cbrt_slow(x);
     }
     let r = kernels::cbrt::<HW>(parts);
-    let r = f64::from_bits(r.to_bits() | (u64::from(u & SIGN_BIT) << 32));
+    let r = with_sign_of(r, x);
     if maybe_near_boundary(r, kernels::CBRT_BAND) {
         return cbrt_slow(x);
     }

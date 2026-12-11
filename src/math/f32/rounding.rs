@@ -13,11 +13,6 @@ const TWO63: f32 = 9_223_372_036_854_775_808.0; // 2^63, exact in f32
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse4.1"
 ))]
-const ROUND_NEAREST: i32 = 0x00;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
-))]
 const ROUND_FLOOR: i32 = 0x01;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
@@ -384,7 +379,6 @@ pub fn nearbyint(x: f32) -> f32 {
         target_feature = "sse4.1"
     ))]
     {
-        let _ = ROUND_NEAREST;
         roundss::<{ ROUND_CURRENT | ROUND_NO_EXC }>(x)
     }
     #[cfg(all(

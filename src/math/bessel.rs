@@ -28,7 +28,7 @@ use super::trig::reduce_and_sincos_shifted_dd;
 use super::triple_double::{
     Td, exact_mul_err, sincos_shifted_td, td_add, td_div, td_div_f64, td_mul, td_mul_f64, td_sub,
 };
-use super::utils::{div_by_zero, round_if_determined, round_tiny};
+use super::utils::{div_by_zero, round_if_determined, round_tiny, scalar_div};
 use super::{domain_nan, fasttwosum, frexp, ln, mla, mul_err, scalbn, sqrt, two_sum};
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
@@ -309,11 +309,13 @@ fn dd_mul_f64<const HW: bool>(a: (f64, f64), b: f64) -> (f64, f64) {
 
 #[inline(always)]
 fn dd_div<const HW: bool>(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-    let q1 = a.0 / b.0;
+    // Scalar divisions: only cold paths use this, and their flags must not
+    // depend on how the compiler pairs the quotients (see `scalar_div`).
+    let q1 = scalar_div(a.0, b.0);
     let r = dd_sub(a, dd_mul_f64::<HW>(b, q1));
-    let q2 = r.0 / b.0;
+    let q2 = scalar_div(r.0, b.0);
     let r2 = dd_sub(r, dd_mul_f64::<HW>(b, q2));
-    let q3 = r2.0 / b.0;
+    let q3 = scalar_div(r2.0, b.0);
     let (s, e) = two_sum(q1, q2);
     dd_add((s, e), (q3, 0.0))
 }

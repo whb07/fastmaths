@@ -193,25 +193,11 @@ pub(crate) fn reduce_pio2(x: ExtFloat) -> (u8, ExtFloat) {
             return ((k & 3) as u8, r);
         }
     }
-    // Exact integer Payne-Hanek against 17,280-bit `TWO_OVER_PI_EXT`.
-    // Represent |x| = M * 2^(exp - 127) where M = x.hi (128-bit integer, bit 127 set;
-    // note F80 and F128 inputs always have x.lo == 0!).
-    // We want (|x| * (2 / pi)) mod 4.
-    // Let b = exp - 127: we need bits of (2/pi) from bit position `start = b - 2`
-    // (where bit 0 of TWO_OVER_PI_EXT has weight 2^-1, so bit p has weight 2^-(p+1)).
-    // Weight of M * TWO_OVER_PI_EXT_bit(p) = 2^(b - (p + 1)) -> integer bits are at p <= b - 1,
-    // quadrant bits (2^1, 2^0) are at p = b - 2, b - 1, and fractional bits start at p = b.
-    // Wait: M is 128 bits [0..127] so M * 2^b has MSB at 2^(b + 127) = 2^exp!
-    // To capture the 2 quadrant bits of M * (2/pi) * 2^b AND 320 fractional bits:
-    // we need bits of (2/pi) starting at bit index `bit_start = (exp - 1).max(0)`?
-    // Check: bit `p` of (2/pi) has weight `2^-(p + 1)`.
-    // Multiplying by `M * 2^(exp - 127)` gives top contribution `2^127 * 2^(exp - 127) * 2^-(p + 1) = 2^(exp - p - 1)`.
-    // For the quadrant bit `2^1` to be inside our window (not dropped above), we need `exp - p - 1 >= 1`,
-    // i.e. `p <= exp - 2`. Wait: the LSB of `M` is `2^(exp - 127)`, so bit `p` contributes `2^(exp - 127 - p - 1)`!
-    // Actually, for `2^0` (units place of `|x| * 2/pi`):
-    // Contribution of bit `p` of `(2/pi)` times `2^j` of `M` (`j in 0..128`) is `2^(exp - 127 + j - p - 1)`.
-    // Any bit `p` with `exp - 128 - p >= 2` (i.e. `p <= exp - 130`) contributes an integer multiple of 4 (dropped mod 4!).
-    // So we start at `bit_start = (exp - 130).max(0)` and take 7 u64 words (448 bits)!
+    // Exact integer Payne-Hanek against the 17,280-bit `TWO_OVER_PI_EXT`.
+    // |x| = M 2^(exp - 127) with M = x.hi (bit 127 set; inputs have lo == 0),
+    // and bit p of 2/pi has weight 2^-(p + 1): its product with bit j of M
+    // has weight 2^(exp - 128 + j - p). For p <= exp - 130 that is a multiple
+    // of 4 for every j and drops out modulo 4, so the window starts there.
     let bit_start = (x.exp - 130).max(0) as usize;
     let word_idx = bit_start >> 6;
     let bit_sh = (bit_start & 63) as u32;

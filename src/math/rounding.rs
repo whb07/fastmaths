@@ -6,6 +6,7 @@
 
 use super::arch::{Rounding, rounding_mode};
 use super::copysign;
+use super::utils::quiet_nan;
 
 #[cfg(not(target_arch = "aarch64"))]
 const TOINT: f64 = 4503599627370496.0; // 2^52
@@ -49,7 +50,7 @@ fn floor_f64(x: f64) -> f64 {
     let sx = u >> 63;
     let e = ((u >> 52) & 0x7ff) as i32;
     if e == 0x7ff {
-        return x + x; // inf, or NaN quieted
+        return if x.is_nan() { quiet_nan(x) } else { x };
     }
     let j0 = e - 1023;
     if j0 < 0 {
@@ -105,7 +106,7 @@ pub fn trunc(x: f64) -> f64 {
     )))]
     {
         if !x.is_finite() {
-            return x + x; // inf, or NaN quieted
+            return if x.is_nan() { quiet_nan(x) } else { x };
         }
         trunc_bits(x)
     }
@@ -170,7 +171,7 @@ pub fn ceil(x: f64) -> f64 {
     )))]
     {
         if !x.is_finite() {
-            return x + x; // inf, or NaN quieted
+            return if x.is_nan() { quiet_nan(x) } else { x };
         }
         let t = trunc_bits(x);
         if x > t { t + 1.0 } else { t }
@@ -200,7 +201,7 @@ pub fn round(x: f64) -> f64 {
         }
         // Already an integer or inf, returned as is; a NaN, quieted. (Not
         // x + 0.0: LLVM folds that to x, not counting the quieting.)
-        if x.is_nan() { x + x } else { x }
+        if x.is_nan() { quiet_nan(x) } else { x }
     }
 }
 
@@ -229,7 +230,7 @@ pub fn rint(x: f64) -> f64 {
         }
         // Already an integer or inf, returned as is; a NaN, quieted. (Not
         // x + 0.0: LLVM folds that to x, not counting the quieting.)
-        if x.is_nan() { x + x } else { x }
+        if x.is_nan() { quiet_nan(x) } else { x }
     }
 }
 
@@ -363,7 +364,7 @@ pub(crate) fn nearbyint_bits(x: f64) -> f64 {
     let e = ((ux >> 52) & 0x7ff) as i32 - 1023;
     if e >= 52 || ux << 1 == 0 {
         // Already an integer (or +-0), or inf/NaN: x + x quiets a NaN.
-        return if e == 1024 { x + x } else { x };
+        return if x.is_nan() { quiet_nan(x) } else { x };
     }
     // x = (q + rem / 2^f) with the integer part q and the fraction rem,
     // compared with half = 2^(f - 1). For 0 < |x| < 1/2 only rem < half

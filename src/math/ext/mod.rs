@@ -400,7 +400,7 @@ impl ExtFloat {
         }
     }
 
-    /// Fast multiply by `u64`.
+    /// Product with an integer.
     #[inline]
     pub fn mul_u64(self, k: u64) -> Self {
         self.mul(Self::from_u64(k))

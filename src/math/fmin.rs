@@ -16,7 +16,7 @@ pub fn fmin(x: f64, y: f64) -> f64 {
         // One quiet NaN: the other operand. A signaling NaN: a quiet NaN,
         // raising INVALID (IEEE 754-2008 minNum, as glibc).
         return if super::is_snan(x) || super::is_snan(y) {
-            x + y
+            super::utils::quiet_nan2(x, y)
         } else if x.is_nan() {
             y
         } else {

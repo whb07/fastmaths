@@ -85,32 +85,23 @@ pub(super) fn td_mul_f64<const HW: bool>(a: Td, b: f64) -> Td {
     td_renorm(p0, m, c + cb + e1 + a.2 * b)
 }
 
-/// A scalar division the compiler cannot widen. Left alone, it turns a
-/// division whose dividend sits in a vector register into a two-lane
-/// division, and the unused lane (`0 / 0`, `x / 0`) raises INVALID or
-/// DIVBYZERO. A volatile read of each operand keeps it scalar.
-#[inline(always)]
-fn scalar_div(a: f64, b: f64) -> f64 {
-    super::utils::opaque(a) / super::utils::opaque(b)
-}
-
 #[inline(always)]
 pub(super) fn td_div_f64<const HW: bool>(a: Td, b: f64) -> Td {
-    let q0 = scalar_div(a.0, b);
+    let q0 = super::utils::scalar_div(a.0, b);
     let r1 = td_sub(a, td_mul_f64::<HW>((q0, 0.0, 0.0), b));
-    let q1 = scalar_div(r1.0, b);
+    let q1 = super::utils::scalar_div(r1.0, b);
     let r2 = td_sub(r1, td_mul_f64::<HW>((q1, 0.0, 0.0), b));
-    let q2 = scalar_div(r2.0, b);
+    let q2 = super::utils::scalar_div(r2.0, b);
     td_renorm(q0, q1, q2)
 }
 
 #[inline(always)]
 pub(super) fn td_div<const HW: bool>(a: Td, b: Td) -> Td {
-    let q0 = scalar_div(a.0, b.0);
+    let q0 = super::utils::scalar_div(a.0, b.0);
     let r1 = td_sub(a, td_mul_f64::<HW>(b, q0));
-    let q1 = scalar_div(r1.0, b.0);
+    let q1 = super::utils::scalar_div(r1.0, b.0);
     let r2 = td_sub(r1, td_mul_f64::<HW>(b, q1));
-    let q2 = scalar_div(r2.0, b.0);
+    let q2 = super::utils::scalar_div(r2.0, b.0);
     td_renorm(q0, q1, q2)
 }
 

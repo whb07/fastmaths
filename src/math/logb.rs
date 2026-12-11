@@ -20,7 +20,7 @@ pub fn logb(x: f64) -> f64 {
         return if ux == f64::INFINITY.to_bits() {
             f64::INFINITY
         } else {
-            x + x
+            super::utils::quiet_nan(x)
         };
     }
     // A subnormal is a 52-bit integer times 2^-1074.

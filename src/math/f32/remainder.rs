@@ -44,7 +44,11 @@ pub fn fmod(x: f32, y: f32) -> f32 {
         rem = (rem << step) % div;
         n -= step;
     }
-    rem %= div;
+    // Equal exponents: both significands are in [2^23, 2^24), so one
+    // subtraction reduces (after the loop, rem is already below div).
+    if rem >= div {
+        rem -= div;
+    }
     if rem == 0 {
         return f32::from_bits(sx);
     }

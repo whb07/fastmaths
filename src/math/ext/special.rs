@@ -59,7 +59,7 @@ fn erf_series(x: ExtFloat) -> ExtFloat {
         }
         denom += 2;
     }
-    let coeff = INV_SQRT_PI.ldexp(1).mul(exp(x.mul(x).neg()));
+    let coeff = INV_SQRT_PI.ldexp(1).mul(exp(two_x2.ldexp(-1).neg()));
     coeff.mul(sum)
 }
 

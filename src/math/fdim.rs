@@ -11,6 +11,6 @@ pub fn fdim(x: f64, y: f64) -> f64 {
         0.0
     } else {
         // A NaN argument, quieted.
-        x + y
+        super::utils::quiet_nan2(x, y)
     }
 }

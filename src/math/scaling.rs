@@ -122,31 +122,58 @@ mod tests {
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod inlined_flag_tests {
     use super::{frexp, scalbn};
-    use crate::math::modf;
-    use crate::math::test_fenv::with_ieee_flags;
+    use crate::math::test_fenv::{INVALID, with_ieee_flags};
+    use crate::math::{
+        ceil, fdim, floor, fmax, fmin, logb, modf, nearbyint, nextafter, rint, round, trunc,
+    };
     use core::hint::black_box as bb;
 
-    /// `frexp`, `scalbn(x, 0)` and `modf` raise nothing for a large finite
-    /// argument, also when inlined with a constant second argument (the NaN
-    /// path's `x + x` must not run speculatively: it would overflow).
+    /// The exact functions raise nothing for finite arguments, also when
+    /// inlined with a constant argument: a NaN path's `x + x` or `x + y`
+    /// must not run speculatively (it would raise OVERFLOW or INEXACT).
     #[test]
-    fn exact_scaling_functions_raise_no_flags_when_inlined() {
+    fn exact_functions_raise_no_flags_when_inlined() {
+        macro_rules! clean {
+            ($e:expr) => {{
+                let (_, flags) = with_ieee_flags(|| $e);
+                assert_eq!(flags, 0, "{}: flags {flags:#x}", stringify!($e));
+            }};
+        }
         for bits in [
             0x7fe0_0000_0000_0123u64,
             0x7fef_ffff_ffff_ffff,
             0x4340_0000_0000_0001,
+            0x0000_0000_0000_027c,
+            0x3ff8_0000_0000_0000,
         ] {
             let x = f64::from_bits(bits);
-            let (_, flags) = with_ieee_flags(|| frexp(bb(x)).0);
-            assert_eq!(flags, 0, "frexp({bits:#x})");
-            let (_, flags) = with_ieee_flags(|| scalbn(bb(x), 0));
-            assert_eq!(flags, 0, "scalbn({bits:#x}, 0)");
-            let (_, flags) = with_ieee_flags(|| modf(bb(x)).0);
-            assert_eq!(flags, 0, "modf({bits:#x})");
-            let (_, flags) = with_ieee_flags(|| modf(bb(-x)).1);
-            assert_eq!(flags, 0, "modf(-{bits:#x})");
+            clean!(frexp(bb(x)).0);
+            clean!(scalbn(bb(x), 0));
+            clean!(modf(bb(x)).0);
+            clean!(modf(bb(-x)).1);
+            clean!(floor(bb(x)));
+            clean!(ceil(bb(-x)));
+            clean!(trunc(bb(x)));
+            clean!(round(bb(x)));
+            clean!(nearbyint(bb(x)));
+            clean!(logb(bb(x)));
+            clean!(fmax(bb(x), 1.0));
+            clean!(fmin(bb(x), 1.0));
+            clean!(fmax(bb(x), bb(x)));
+            clean!(fdim(bb(1.0), bb(x).abs().max(1.0)));
+            clean!(nextafter(bb(x), bb(x)));
         }
-        let (_, flags) = with_ieee_flags(|| modf(bb(2.5f64)).0);
-        assert_eq!(flags, 0);
+        clean!(rint(bb(f64::MAX)));
+        clean!(fdim(bb(5e-324), 1e308));
+        // A signaling NaN is still quieted, with INVALID.
+        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        for f in [floor, ceil, trunc, round, rint, nearbyint, logb] {
+            let (r, flags) = with_ieee_flags(|| f(bb(snan)));
+            assert_eq!(r.to_bits(), 0x7ff8_0000_0000_0001);
+            assert_eq!(flags, INVALID);
+        }
+        let (r, flags) = with_ieee_flags(|| fmax(bb(snan), 1.0));
+        assert_eq!(r.to_bits(), 0x7ff8_0000_0000_0001);
+        assert_eq!(flags, INVALID);
     }
 }

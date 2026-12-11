@@ -19,10 +19,6 @@ def bits(x):
     return struct.unpack("<Q", struct.pack("<d", float(x)))[0]
 
 
-def f64(x):
-    return float(x)
-
-
 def round_sig(x, nbits):
     """Round positive Decimal x to nbits significant bits (nearest)."""
     e = 0
@@ -117,6 +113,7 @@ def atan(x):
 print()
 print("/// `[c, atan(c)]` with `c = 2^e (1 + (2 j + 1)/32)` at index `16 (e + 6) + j`,")
 print("/// `e = -6..=5`, `j = 0..=15`.")
+print("#[rustfmt::skip]")
 print("pub(super) static ATAN_TAB: [[u64; 2]; 192] = [")
 for e in range(-6, 6):
     for j in range(16):
@@ -147,6 +144,7 @@ def erf(x):
 # recurrence H_(k+1) = 2 c H_k - 2 k H_(k-1).
 print()
 print("/// `erf(c + t) = sum_k ERF_TAB[i][k] t^k` for `c = i/16`, `|t| <= 1/32`.")
+print("#[rustfmt::skip]")
 print("pub(super) static ERF_TAB: [[u64; 10]; 65] = [")
 for i in range(65):
     c = D(i) / 16
@@ -174,6 +172,7 @@ def erfc_scaled(x):
 print()
 print("/// `erfc(c + t) exp((c + t)^2) = sum_k ERFCX_TAB[i][k] t^k` for `c = 2 + i/8`,")
 print("/// `|t| <= 1/16`.")
+print("#[rustfmt::skip]")
 print("pub(super) static ERFCX_TAB: [[u64; 11]; 66] = [")
 for i in range(66):
     c = 2 + D(i) / 8
@@ -243,6 +242,7 @@ def interpolant(f, c, h, degree):
 print()
 print("/// `Gamma(c + t) = sum_k GAMMA_TAB[i][k] t^k` for `c = 1 + (2 i + 1)/32`,")
 print("/// `|t| <= 1/32`.")
+print("#[rustfmt::skip]")
 print("pub(super) static GAMMA_TAB: [[u64; 13]; 16] = [")
 for i in range(16):
     row = interpolant(gamma, 1 + D(2 * i + 1) / 32, D(1) / 32, 12)

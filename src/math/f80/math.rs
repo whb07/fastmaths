@@ -24,7 +24,6 @@ impl Format for F80 {
     const ERFC_UNDERFLOW: f64 = 107.0;
     const ERFC_SATURATE: f64 = -8.0;
     const TGAMMA_UNDERFLOW: f64 = -1765.0;
-    const TGAMMA_EXACT_MAX: f64 = 21.0;
 
     format_forwarding!(F80);
 

@@ -25,7 +25,6 @@ impl Format for F128 {
     const ERFC_UNDERFLOW: f64 = 107.5;
     const ERFC_SATURATE: f64 = -10.0;
     const TGAMMA_UNDERFLOW: f64 = -1775.0;
-    const TGAMMA_EXACT_MAX: f64 = 35.0;
 
     format_forwarding!(F128);
 
