@@ -10,6 +10,21 @@
 mod math;
 #[cfg(test)]
 mod tests;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+// The tests shared with the other extended format, instantiated for this one.
+#[allow(clippy::duplicate_mod)]
+#[path = "../ext/tests_exact.rs"]
+mod tests_exact;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tests_format;
 
 pub use math::{
     FP_ILOGB0, FP_ILOGBNAN, FP_INFINITE, FP_NAN, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, acos, acosh,
@@ -21,7 +36,7 @@ pub use math::{
 };
 
 use super::arch::{Rounding, rounding_mode};
-use super::ext::{ExtFloat, round_ext_to_ieee};
+use super::ext::{ExtFloat, div_sig, round_ext_to_ieee};
 use super::utils::{
     div_by_zero as raise_div_by_zero_f64, overflow as raise_overflow_f64, raise_inexact,
     raise_invalid, raise_underflow,
@@ -86,6 +101,9 @@ impl F80 {
     pub const NEG_INFINITY: Self = Self::from_bits(0x8000_0000_0000_0000, 0xffff);
     /// Canonical quiet NaN.
     pub const NAN: Self = Self::from_bits(0xc000_0000_0000_0000, 0x7fff);
+    /// x87 default NaN ("real indefinite", negative quiet NaN) produced by invalid
+    /// operations, matching glibc `*l` results on `x86_64`.
+    pub(super) const DEFAULT_NAN: Self = Self::from_bits(0xc000_0000_0000_0000, 0xffff);
     /// Smallest positive normal (`2^-16382`).
     pub const MIN_POSITIVE: Self = Self::from_bits(0x8000_0000_0000_0000, 0x0001);
     /// Smallest positive subnormal (`2^-16445`).
@@ -199,6 +217,13 @@ impl F80 {
         )
     }
 
+    /// Whether `self` is a signaling NaN or an unsupported encoding (both raise
+    /// `INVALID` when used as an operand).
+    #[inline(always)]
+    pub(super) const fn is_snan(self) -> bool {
+        matches!(self.kind(), Kind80::SignalingNan | Kind80::Unsupported)
+    }
+
     /// Whether `self` is `±∞`.
     #[inline(always)]
     pub const fn is_infinite(self) -> bool {
@@ -240,9 +265,42 @@ impl F80 {
             }
             _ => {
                 raise_invalid();
-                Self::NAN
+                Self::DEFAULT_NAN
             }
         }
+    }
+
+    /// NaN result of a two-operand operation when at least one operand is NaN or an
+    /// unsupported encoding, following the x87 rules: unsupported encodings give the
+    /// default NaN; with two NaNs the larger significand wins (quiet NaN preferred
+    /// over signaling); `INVALID` is raised for signaling or unsupported operands.
+    pub(super) fn nan2(a: Self, b: Self) -> Self {
+        let (ka, kb) = (a.kind(), b.kind());
+        if ka == Kind80::Unsupported || kb == Kind80::Unsupported {
+            raise_invalid();
+            return Self::DEFAULT_NAN;
+        }
+        let a_nan = matches!(ka, Kind80::QuietNan | Kind80::SignalingNan);
+        let b_nan = matches!(kb, Kind80::QuietNan | Kind80::SignalingNan);
+        if ka == Kind80::SignalingNan || kb == Kind80::SignalingNan {
+            raise_invalid();
+        }
+        let pick = if a_nan && b_nan {
+            let a_q = ka == Kind80::QuietNan;
+            let b_q = kb == Kind80::QuietNan;
+            if a_q != b_q {
+                if a_q { a } else { b }
+            } else if (b.mantissa & 0x7fff_ffff_ffff_ffff) > (a.mantissa & 0x7fff_ffff_ffff_ffff) {
+                b
+            } else {
+                a
+            }
+        } else if a_nan {
+            a
+        } else {
+            b
+        };
+        Self::from_bits(pick.mantissa | 0xc000_0000_0000_0000, pick.sign_exp)
     }
 
     /// Exact conversion from `f64` (every `f64` is exactly representable in `F80`).
@@ -325,9 +383,16 @@ impl F80 {
                     (if neg { 1u64 << 63 } else { 0 }) | 0x7ff8_0000_0000_0000 | payload,
                 );
             }
-            Kind80::SignalingNan | Kind80::Unsupported => {
+            Kind80::SignalingNan => {
                 raise_invalid();
-                return f64::NAN;
+                let payload = (self.mantissa >> 11) & ((1u64 << 51) - 1);
+                return f64::from_bits(
+                    (if neg { 1u64 << 63 } else { 0 }) | 0x7ff8_0000_0000_0000 | payload,
+                );
+            }
+            Kind80::Unsupported => {
+                raise_invalid();
+                return f64::from_bits(0xfff8_0000_0000_0000);
             }
             Kind80::Normal | Kind80::Subnormal => {}
         }
@@ -363,9 +428,14 @@ impl F80 {
                 let payload = ((self.mantissa >> 40) as u32) & ((1u32 << 22) - 1);
                 return f32::from_bits((if neg { 1u32 << 31 } else { 0 }) | 0x7fc0_0000 | payload);
             }
-            Kind80::SignalingNan | Kind80::Unsupported => {
+            Kind80::SignalingNan => {
                 raise_invalid();
-                return f32::NAN;
+                let payload = ((self.mantissa >> 40) as u32) & ((1u32 << 22) - 1);
+                return f32::from_bits((if neg { 1u32 << 31 } else { 0 }) | 0x7fc0_0000 | payload);
+            }
+            Kind80::Unsupported => {
+                raise_invalid();
+                return f32::from_bits(0xffc0_0000);
             }
             Kind80::Normal | Kind80::Subnormal => {}
         }
@@ -375,10 +445,7 @@ impl F80 {
         if ovf {
             let _ = raise_overflow_f64(neg);
             let mode = rounding_mode();
-            let finite = matches!(
-                (neg, mode),
-                (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-            );
+            let finite = mode.rounds_inward(neg);
             return if finite {
                 if neg { -f32::MAX } else { f32::MAX }
             } else if neg {
@@ -436,16 +503,7 @@ impl F80 {
         }
         let (sig, biased, ovf, unf, inexact) = round_ext_to_ieee(v, 64, -16382, 16383, mode);
         if ovf {
-            let _ = raise_overflow_f64(v.sign);
-            let finite = matches!(
-                (v.sign, mode),
-                (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-            );
-            return if finite {
-                Self::from_bits(0xffff_ffff_ffff_ffff, sign_bit | 0x7ffe)
-            } else {
-                Self::from_bits(0x8000_0000_0000_0000, sign_bit | 0x7fff)
-            };
+            return Self::overflow(v.sign);
         }
         if unf {
             raise_underflow();
@@ -458,10 +516,7 @@ impl F80 {
     pub(super) fn overflow(neg: bool) -> Self {
         let mode = rounding_mode();
         let _ = raise_overflow_f64(neg);
-        let finite = matches!(
-            (neg, mode),
-            (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-        );
+        let finite = mode.rounds_inward(neg);
         let sign_bit = if neg { 0x8000u16 } else { 0 };
         if finite {
             Self::from_bits(0xffff_ffff_ffff_ffff, sign_bit | 0x7ffe)
@@ -492,7 +547,7 @@ impl F80 {
 
     pub(super) fn domain_nan() -> Self {
         raise_invalid();
-        Self::NAN
+        Self::DEFAULT_NAN
     }
 }
 
@@ -509,11 +564,8 @@ impl Neg for F80 {
 impl Add for F80 {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         if self.is_infinite() || rhs.is_infinite() {
             if self.is_infinite()
@@ -557,11 +609,8 @@ impl Sub for F80 {
 impl Mul for F80 {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
         if self.is_infinite() || rhs.is_infinite() {
@@ -585,11 +634,8 @@ impl Mul for F80 {
 impl Div for F80 {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
         if self.is_infinite() {
@@ -616,42 +662,15 @@ impl Div for F80 {
         }
         let a = self.to_ext();
         let b = rhs.to_ext();
-        let ma = (a.hi >> 64) as u64;
-        let mb = (b.hi >> 64) as u64;
-        div_f80_exact(neg, a.exp - b.exp, ma, mb)
+        let (q, adj, inexact) = div_sig(a.hi, b.hi);
+        let ext = ExtFloat {
+            sign: neg,
+            exp: a.exp - b.exp + adj,
+            hi: q,
+            lo: u64::from(inexact),
+        };
+        F80::from_ext_rounded(ext, false)
     }
-}
-
-/// Exact IEEE 754 64-bit division `a / b` (`a, b` normalized with bit 63 set),
-/// honoring active rounding mode and IEEE flags.
-fn div_f80_exact(neg: bool, mut exp: i32, a: u64, b: u64) -> F80 {
-    // Long-division producing 64-bit significand + exact remainder.
-    let mut rem = a as u128;
-    let div = b as u128;
-    if rem < div {
-        rem <<= 1;
-        exp -= 1;
-    }
-    let mut q: u64 = 0;
-    for _ in 0..64 {
-        q <<= 1;
-        if rem >= div {
-            rem -= div;
-            q |= 1;
-        }
-        rem <<= 1;
-    }
-    let guard = rem >= div;
-    let sticky = if guard { rem > div } else { rem != 0 };
-    let ext = ExtFloat {
-        sign: neg,
-        exp,
-        hi: ((q as u128) << 64)
-            | (if guard { 1u128 << 63 } else { 0 })
-            | (if sticky { 1 } else { 0 }),
-        lo: 0,
-    };
-    F80::from_ext_rounded(ext, false)
 }
 
 impl PartialEq for F80 {

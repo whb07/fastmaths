@@ -286,6 +286,11 @@ const DEFAULT_LIBM: &str = "libm.so.6";
 pub const EXP10: &str = "__exp10";
 #[cfg(not(target_os = "macos"))]
 pub const EXP10: &str = "exp10";
+/// The single-precision `exp10` likewise.
+#[cfg(target_os = "macos")]
+pub const EXP10F: &str = "__exp10f";
+#[cfg(not(target_os = "macos"))]
+pub const EXP10F: &str = "exp10f";
 
 /// The system libm (FASTMATHS_GLIBC_LIBM overrides the path), loaded once.
 pub fn libm_library() -> &'static libloading::Library {
@@ -323,6 +328,12 @@ macro_rules! define_glibc_fns {
 }
 
 define_glibc_fns! {
+    glibc_j0 => b"j0\0"(x: f64) -> f64;
+    glibc_j1 => b"j1\0"(x: f64) -> f64;
+    glibc_y0 => b"y0\0"(x: f64) -> f64;
+    glibc_y1 => b"y1\0"(x: f64) -> f64;
+    glibc_jn => b"jn\0"(n: i32, x: f64) -> f64;
+    glibc_yn => b"yn\0"(n: i32, x: f64) -> f64;
     glibc_exp => b"exp\0"(x: f64) -> f64;
     glibc_exp2 => b"exp2\0"(x: f64) -> f64;
     glibc_expm1 => b"expm1\0"(x: f64) -> f64;

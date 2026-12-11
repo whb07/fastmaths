@@ -59,9 +59,22 @@ fn f32_special_cases_and_exact_identities() {
     assert_eq!(rint(3.5), 4.0);
     assert_eq!(nearbyint(2.5), 2.0);
     assert_eq!(lrint(-9_223_372_036_854_775_808.0), i64::MIN);
-    assert_eq!(llrint(9_223_372_036_854_775_808.0), i64::MIN);
-    assert_eq!(lround(f32::NAN), i64::MIN);
-    assert_eq!(llround(f32::INFINITY), i64::MIN);
+    // Out of range and NaN: glibc's value on each platform, as for `f64`
+    // (x86's "integer indefinite"; AArch64 saturates and gives 0 for NaN).
+    let (too_big, nan) = if cfg!(target_arch = "aarch64") {
+        (i64::MAX, 0)
+    } else {
+        (i64::MIN, i64::MIN)
+    };
+    assert_eq!(llrint(9_223_372_036_854_775_808.0), too_big);
+    assert_eq!(lrint(1e30), too_big);
+    assert_eq!(lrint(-1e30), i64::MIN);
+    assert_eq!(lrint(f32::NAN), nan);
+    assert_eq!(lround(f32::NAN), nan);
+    assert_eq!(llround(f32::INFINITY), too_big);
+    assert_eq!(lround(1e30), too_big);
+    assert_eq!(lround(2.5), 3);
+    assert_eq!(lround(-2.5), -3);
 
     // Exact remainders
     assert_eq!(fmod(5.5, 2.0), 1.5);
@@ -497,7 +510,19 @@ mod mpfr_tests {
         );
         assert_eq!(with_ieee_flags(|| nearbyint(black_box(1.5))).1, 0);
         assert_eq!(with_ieee_flags(|| rint(black_box(1.5))).1, INEXACT);
-        assert_eq!(with_ieee_flags(|| lround(black_box(1.5))).1, 0);
+        // AArch64's FCVTAS (glibc's lroundf there) raises INEXACT for a
+        // fractional argument; elsewhere lround raises nothing.
+        let lround_fraction = if cfg!(target_arch = "aarch64") {
+            INEXACT
+        } else {
+            0
+        };
+        assert_eq!(
+            with_ieee_flags(|| lround(black_box(1.5))).1,
+            lround_fraction
+        );
+        assert_eq!(with_ieee_flags(|| lround(black_box(3.0))).1, 0);
+        assert_eq!(with_ieee_flags(|| lrint(black_box(1e30))).1, INVALID);
         assert_eq!(with_ieee_flags(|| lround(black_box(f32::NAN))).1, INVALID);
         assert_eq!(
             with_ieee_flags(|| fmod(black_box(5.5), black_box(2.0))).1,
@@ -646,4 +671,129 @@ mod mpfr_tests {
             }
         }
     }
+}
+
+/// Exact functions raise nothing, also when inlined into the caller with a
+/// constant argument, where the compiler could run a NaN path's `x + x`
+/// (or an exact subtraction) speculatively on a finite operand.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn exact_functions_raise_no_flags_when_inlined() {
+    use crate::math::test_fenv::{INVALID, with_ieee_flags};
+    use core::hint::black_box as bb;
+
+    let big = f32::from_bits(0x7f00_0062); // above 2^127
+    let small = f32::from_bits(0x0000_027c);
+    macro_rules! clean {
+        ($e:expr) => {{
+            let (_, flags) = with_ieee_flags(|| $e);
+            assert_eq!(flags, 0, "{}: flags {flags:#x}", stringify!($e));
+        }};
+    }
+    clean!(fmax(bb(3.0e38), bb(3.0e38)));
+    clean!(fmax(bb(small), 1.0));
+    clean!(fmin(bb(small), 1.0));
+    clean!(fmax(bb(big), 1.0));
+    clean!(fmin(bb(big), 1.0));
+    clean!(fdim(bb(small), 3e38));
+    clean!(frexp(bb(big)).0);
+    clean!(frexp(bb(f32::from_bits(0x7f00_020a))).0);
+    clean!(scalbn(bb(big), 0));
+    clean!(ldexp(bb(big), 0));
+    clean!(scalbln(bb(big), 0));
+    clean!(modf(bb(big)).0);
+    clean!(modf(bb(f32::from_bits(0x4c00_011c))).0);
+    clean!(modf(bb(1.5f32)).0);
+    clean!(copysign(bb(big), -1.0));
+    clean!(trunc(bb(big)));
+    clean!(floor(bb(big)));
+    // A signaling NaN is quieted with INVALID even next to a literal zero.
+    let snan = f32::from_bits(0x7fa0_0001);
+    let (r, flags) = with_ieee_flags(|| hypot(bb(snan), -0.0));
+    assert_eq!(r.to_bits(), 0x7fe0_0001);
+    assert_eq!(flags, INVALID);
+    let (r, flags) = with_ieee_flags(|| fmax(bb(snan), 1.0));
+    assert_eq!(r.to_bits(), 0x7fe0_0001);
+    assert_eq!(flags, INVALID);
+}
+
+/// `pow(x, 2)` and `pow(x, 0.5)` take exact shortcuts: `x^2` must be the one
+/// correct rounding of the exact square (the same value and flags as the
+/// correctly rounded `fma(x, x, 0)`), and `x^(1/2)` the square root, in
+/// every rounding mode, with the C99 special cases unchanged.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn pow_square_and_square_root_shortcuts() {
+    use crate::math::test_fenv::{INVALID, with_ieee_flags};
+    use crate::test_rounding::{
+        FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+    };
+    use core::hint::black_box as bb;
+
+    let mut xs = std::vec![
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        3.0,
+        -3.0,
+        1.5e-23,
+        -1.5e-23,
+        2.0e19,
+        1.9e19,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x1a51_2b63),
+        f32::from_bits(0x1a80_0000),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let mut st = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..20_000 {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        let x = f32::from_bits(st as u32);
+        if !x.is_nan() {
+            xs.push(x);
+        }
+    }
+    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+        with_rounding_mode(mode, || {
+            for &x in &xs {
+                let (got, flags) = with_ieee_flags(|| pow(bb(x), bb(2.0)));
+                let (want, want_flags) = with_ieee_flags(|| fma(bb(x), bb(x), bb(0.0)));
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "pow({x:e}, 2) mode {mode:#x}"
+                );
+                assert_eq!(flags, want_flags, "pow({x:e}, 2) mode {mode:#x}");
+                if x >= 0.0 && x.is_finite() && !(x == 0.0 && x.is_sign_negative()) {
+                    let (got, flags) = with_ieee_flags(|| pow(bb(x), bb(0.5)));
+                    let (want, want_flags) = with_ieee_flags(|| sqrt(bb(x)));
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "pow({x:e}, 0.5) mode {mode:#x}"
+                    );
+                    assert_eq!(flags, want_flags, "pow({x:e}, 0.5) mode {mode:#x}");
+                }
+            }
+        });
+    }
+    assert_eq!(pow(-0.0, 0.5).to_bits(), 0.0f32.to_bits());
+    assert_eq!(pow(f32::NEG_INFINITY, 0.5), f32::INFINITY);
+    assert_eq!(pow(f32::INFINITY, 0.5), f32::INFINITY);
+    let (r, flags) = with_ieee_flags(|| pow(bb(-4.0), bb(0.5)));
+    assert!(r.is_nan());
+    assert_eq!(flags, INVALID);
+    assert!(pow(f32::NAN, 2.0).is_nan());
+    let (r, flags) = with_ieee_flags(|| pow(bb(f32::from_bits(0x7fa0_0001)), bb(2.0)));
+    assert_eq!(r.to_bits(), 0x7fe0_0001);
+    assert_eq!(flags, INVALID);
 }

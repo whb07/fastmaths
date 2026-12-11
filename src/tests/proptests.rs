@@ -1497,7 +1497,7 @@ proptest! {
     fn ptest_cosh(x in ptest_cosh_inputs()) {
         let actual = fastmaths::cosh(x);
         let expected = cosh_reference(x);
-        assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("cosh({x})"));
+        assert_ulp_eq(actual, expected, COSH_ULP_TOL, &format!("cosh({x})"));
     }
 
     #[test]

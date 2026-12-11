@@ -578,6 +578,15 @@ fn log_inline<const HW: bool>(ix: u64, tail: &mut f64) -> f64 {
     y
 }
 
+/// `ln(x)` for a positive finite `x` as `hi + lo`, to about 2^-67 relative
+/// (the logarithm of `pow`).
+#[inline(always)]
+pub(super) fn ln_dd_pow<const HW: bool>(x: f64) -> (f64, f64) {
+    let mut lo = 0.0;
+    let hi = log_inline::<HW>(normalized_bits(x), &mut lo);
+    (hi, lo)
+}
+
 #[inline(always)]
 fn mul_log<const HW: bool>(y: f64, hi: f64, lo: f64) -> (f64, f64) {
     if HW {

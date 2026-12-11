@@ -159,6 +159,16 @@ fn nearest_integer_from(x: f64, r: f64) -> f64 {
 // folding, `keep` makes a result observable, and the callers that guard
 // error paths stay out of line.
 
+/// The quiet NaN for a NaN `x` (`x + x`, raising INVALID if `x` is
+/// signaling). Out of line: inlined into a caller, the addition could be
+/// hoisted out of its branch and run on a finite `x`, raising OVERFLOW or
+/// INEXACT in a function that must raise nothing.
+#[cold]
+#[inline(never)]
+pub(super) fn quiet_nan(x: f64) -> f64 {
+    x + x
+}
+
 /// `x`, which the optimizer cannot see through.
 #[inline(always)]
 pub(super) fn opaque(x: f64) -> f64 {
@@ -254,7 +264,7 @@ pub(super) fn raise_inexact() {
 #[cold]
 #[inline(never)]
 pub(super) fn round_tiny(x: f64, delta: f64) -> f64 {
-    use super::arch::{Rounding, rounding_mode};
+    use super::arch::rounding_mode;
 
     let ax = x.to_bits() & !(1 << 63);
     if ax == 0 {
@@ -267,10 +277,7 @@ pub(super) fn round_tiny(x: f64, delta: f64) -> f64 {
         || (ax == f64::MIN_POSITIVE.to_bits()
             && x.is_sign_negative() != delta.is_sign_negative()
             && (!cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-                || matches!(
-                    (x.is_sign_negative(), rounding_mode()),
-                    (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-                )))
+                || rounding_mode().rounds_inward(x.is_sign_negative())))
     {
         raise_underflow();
     }
@@ -328,6 +335,24 @@ pub(crate) fn fma_t<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
         return unsafe { super::fma_hw(a, b, c) };
     }
     super::fma::fma_soft(a, b, c)
+}
+
+/// `hi + lo` rounded in the active rounding mode, if every value within `err`
+/// of it rounds to the same `f64` (Ziv's rounding test); `None` otherwise or if
+/// `err` is not finite.
+#[inline(always)]
+pub(crate) fn round_if_determined(hi: f64, lo: f64, err: f64) -> Option<f64> {
+    let up = hi + (lo + err);
+    let down = hi + (lo - err);
+    if up == down { Some(up) } else { None }
+}
+
+/// Whether the active rounding mode is round-to-nearest, read from the
+/// control register: unlike [`rounds_to_nearest`] it raises no flags, for
+/// paths whose result may be exact (e.g. `sin(x) = x` for tiny `x`).
+#[inline(always)]
+pub(crate) fn mode_is_nearest() -> bool {
+    matches!(super::arch::rounding_mode(), super::arch::Rounding::Nearest)
 }
 
 /// Whether the current rounding mode is round-to-nearest, tested with two

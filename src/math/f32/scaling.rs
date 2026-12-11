@@ -1,14 +1,12 @@
 //! `f32` scaling and decomposition: `frexp`, `ldexp`, `scalbn`, `scalbln`, `logb`, `ilogb`, `modf`.
 
 use super::copysign;
+use super::utils::quiet;
 use super::utils::{div_by_zero, keep, opaque, overflow, raise_invalid, underflow};
+use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 
 /// glibc-compatible `FP_ILOGB0` and `FP_ILOGBNAN` constants.
 pub use super::super::{FP_ILOGB0, FP_ILOGBNAN};
-
-const SIGN_BIT: u32 = 0x8000_0000;
-const EXP_MASK: u32 = 0x7f80_0000;
-const MANT_MASK: u32 = 0x007f_ffff;
 
 /// Split `x` into normalized mantissa `m` in `[0.5, 1.0)` and base-2 exponent `e`
 /// so `x = m * 2^e`.
@@ -17,7 +15,7 @@ pub fn frexp(x: f32) -> (f32, i32) {
     let mut u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax == 0 || ax >= EXP_MASK {
-        return (if ax > EXP_MASK { x + x } else { x }, 0);
+        return (if ax > EXP_MASK { quiet(x) } else { x }, 0);
     }
     let mut e = (ax >> 23) as i32;
     if e == 0 {
@@ -38,7 +36,7 @@ pub fn scalbn(mut x: f32, mut n: i32) -> f32 {
     let u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax == 0 || ax >= EXP_MASK {
-        return if ax > EXP_MASK { x + x } else { x };
+        return if ax > EXP_MASK { quiet(x) } else { x };
     }
     if n == 0 {
         return x;
@@ -103,7 +101,11 @@ pub fn logb(x: f32) -> f32 {
         return div_by_zero(-1.0);
     }
     if ax >= EXP_MASK {
-        return if ax == EXP_MASK { f32::INFINITY } else { x + x };
+        return if ax == EXP_MASK {
+            f32::INFINITY
+        } else {
+            quiet(x)
+        };
     }
     let e = (ax >> 23) as i32;
     if e == 0 {
@@ -148,7 +150,7 @@ pub fn modf(x: f32) -> (f32, f32) {
         if ax == EXP_MASK {
             return (copysign(0.0, x), x);
         }
-        let q = x + x;
+        let q = quiet(x);
         return (q, q);
     }
     let e = ((ax >> 23) as i32) - 127;
@@ -163,5 +165,7 @@ pub fn modf(x: f32) -> (f32, f32) {
         return (copysign(0.0, x), x);
     }
     let i = f32::from_bits(u & !mask);
-    (x - i, i)
+    // Exact; the volatile read keeps the subtraction on this path (run
+    // speculatively on other inputs it could raise INEXACT).
+    (opaque(x) - i, i)
 }

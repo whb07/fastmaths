@@ -1,10 +1,7 @@
 //! Exact IEEE 754 `f32` remainders: `fmod`, `remainder`, `remquo`.
 
 use super::utils::domain_nan2;
-
-const SIGN_BIT: u32 = 0x8000_0000;
-const EXP_MASK: u32 = 0x7f80_0000;
-const MANT_MASK: u32 = 0x007f_ffff;
+use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 
 /// Floating-point remainder of `x / y` truncated toward zero (exact, no `INEXACT`).
 #[inline]

@@ -9,6 +9,21 @@
 mod math;
 #[cfg(test)]
 mod tests;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+// The tests shared with the other extended format, instantiated for this one.
+#[allow(clippy::duplicate_mod)]
+#[path = "../ext/tests_exact.rs"]
+mod tests_exact;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tests_format;
 
 pub use math::{
     FP_ILOGB0, FP_ILOGBNAN, FP_INFINITE, FP_NAN, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, acos, acosh,
@@ -20,7 +35,8 @@ pub use math::{
 };
 
 use super::arch::{Rounding, rounding_mode};
-use super::ext::{ExtFloat, round_ext_to_ieee};
+use super::ext::mul_128x128;
+use super::ext::{ExtFloat, div_sig, round_ext_to_ieee};
 use super::utils::{
     div_by_zero as raise_div_by_zero_f64, overflow as raise_overflow_f64, raise_inexact,
     raise_invalid, raise_underflow,
@@ -162,6 +178,23 @@ impl F128 {
         Self(self.0 | QNAN_BIT)
     }
 
+    /// NaN result of a two-operand operation when at least one operand is NaN
+    /// (AArch64 / soft-fp rule: a signaling NaN takes priority, then the first
+    /// operand; `INVALID` is raised for any signaling NaN).
+    #[inline]
+    pub(super) fn nan2(a: Self, b: Self) -> Self {
+        let invalid = a.is_snan() || b.is_snan();
+        let pick = if a.is_snan() || (a.is_nan() && !b.is_snan()) {
+            a
+        } else {
+            b
+        };
+        if invalid {
+            raise_invalid();
+        }
+        Self(pick.0 | QNAN_BIT)
+    }
+
     /// Exact conversion from `f64`.
     #[inline]
     pub fn from_f64(x: f64) -> Self {
@@ -301,16 +334,7 @@ impl F128 {
         }
         let (sig, biased, ovf, unf, inexact) = round_ext_to_ieee(v, 113, -16382, 16383, mode);
         if ovf {
-            let _ = raise_overflow_f64(v.sign);
-            let finite = matches!(
-                (v.sign, mode),
-                (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-            );
-            return if finite {
-                Self(sign_bit | (0x7ffe_u128 << 112) | FRAC_MASK)
-            } else {
-                Self(sign_bit | EXP_MASK)
-            };
+            return Self::overflow(v.sign);
         }
         if unf {
             raise_underflow();
@@ -323,10 +347,7 @@ impl F128 {
     pub(super) fn overflow(neg: bool) -> Self {
         let mode = rounding_mode();
         let _ = raise_overflow_f64(neg);
-        let finite = matches!(
-            (neg, mode),
-            (_, Rounding::TowardZero) | (false, Rounding::Down) | (true, Rounding::Up)
-        );
+        let finite = mode.rounds_inward(neg);
         let sign_bit = if neg { SIGN_BIT } else { 0 };
         if finite {
             Self(sign_bit | (0x7ffe_u128 << 112) | FRAC_MASK)
@@ -374,11 +395,8 @@ impl Neg for F128 {
 impl Add for F128 {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         if self.is_infinite() || rhs.is_infinite() {
             if self.is_infinite()
@@ -420,11 +438,8 @@ impl Sub for F128 {
 impl Mul for F128 {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
         if self.is_infinite() || rhs.is_infinite() {
@@ -470,32 +485,11 @@ impl Mul for F128 {
     }
 }
 
-/// Exact 128x128 -> 256-bit unsigned product `(hi, lo)`.
-pub(super) fn mul_128x128(a: u128, b: u128) -> (u128, u128) {
-    let a0 = a as u64 as u128;
-    let a1 = (a >> 64) as u64 as u128;
-    let b0 = b as u64 as u128;
-    let b1 = (b >> 64) as u64 as u128;
-
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-
-    let mid1 = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
-    let lo = (p00 & 0xffff_ffff_ffff_ffff) | (mid1 << 64);
-    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid1 >> 64);
-    (hi, lo)
-}
-
 impl Div for F128 {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        if self.is_nan() {
-            return self.quiet_nan();
-        }
-        if rhs.is_nan() {
-            return rhs.quiet_nan();
+        if self.is_nan() || rhs.is_nan() {
+            return Self::nan2(self, rhs);
         }
         let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
         if self.is_infinite() {
@@ -520,32 +514,15 @@ impl Div for F128 {
         if self.is_zero() {
             return if neg { Self::NEG_ZERO } else { Self::ZERO };
         }
-        // Exact 113-bit binary restoring division with exact guard + sticky!
+        // Exact quotient (Newton reciprocal + exact 256-bit remainder check).
         let a = self.to_ext();
         let b = rhs.to_ext();
-        let mut rem = a.hi >> 15; // 113 bits, bit 112 set
-        let div = b.hi >> 15;
-        let mut exp = a.exp - b.exp;
-        if rem < div {
-            rem <<= 1;
-            exp -= 1;
-        }
-        let mut q: u128 = 0;
-        for _ in 0..113 {
-            q <<= 1;
-            if rem >= div {
-                rem -= div;
-                q |= 1;
-            }
-            rem <<= 1;
-        }
-        let guard = rem >= div;
-        let sticky = if guard { rem > div } else { rem != 0 };
+        let (q, adj, inexact) = div_sig(a.hi, b.hi);
         let q_ext = ExtFloat {
             sign: neg,
-            exp,
-            hi: (q << 15) | (if guard { 1u128 << 14 } else { 0 }) | (if sticky { 1 } else { 0 }),
-            lo: 0,
+            exp: a.exp - b.exp + adj,
+            hi: q,
+            lo: u64::from(inexact),
         };
         Self::from_ext_rounded(q_ext, false)
     }

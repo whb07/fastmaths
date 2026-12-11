@@ -1,13 +1,34 @@
 //! Bessel functions of the first and second kind: `j0`, `j1`, `jn`, `y0`, `y1`, `yn`.
 //!
-//! Combines fast Ziv-guarded `f64` paths (for `|x| <= 2` and `|x| >= 38`),
-//! double-double arithmetic (`mul_err::<HW>` / `two_sum`), triple-double (~158-bit)
-//! cold fallbacks for root cancellation, and the shared `pi / 64` Payne-Hanek range
-//! reduction from `trig.rs` (giving `sin`/`cos` of `x - pi/4`, `x - 3*pi/4`, and
-//! `x - n*pi/2 - pi/4` directly across the full finite `f64` range).
+//! The fast paths evaluate in double-double with an error bound and a Ziv
+//! rounding test:
+//! - `J_0`, `J_1` on `[0, 38)` and `Y_0`, `Y_1` on `[2, 38)`: MPFR-generated
+//!   degree-16 Taylor expansions on short intervals (`bessel_data.rs`); an
+//!   interval next to a zero is expanded about the zero itself, so results keep
+//!   full relative accuracy there.
+//! - `Y_0`, `Y_1` on `(0, 2)`: `(2/pi) ln(x/2) J_nu(x)` plus power series, with
+//!   the logarithm of `pow` (2^-67 relative).
+//! - `x >= 38`: Hankel's asymptotic expansion with the phase `x - (2nu+1) pi/4`
+//!   from the shared `pi / 64` Payne-Hanek reduction in `trig.rs`.
+//! - `jn`, `yn`: forward recurrence (`Y_n`, and `J_n` for `n <= x`) or Miller's
+//!   backward recurrence (`J_n`, `n > x`) from those seeds, with propagated
+//!   error bounds.
+//!
+//! When the rounding test fails (mostly next to a zero), a cold fallback
+//! recomputes the power series or the Hankel expansion in triple-double
+//! (~158 bits). The kernels' error bounds are themselves checked against
+//! MPFR in every rounding mode (`fast_kernel_error_bounds_hold_all_modes`).
 
-use super::trig::{reduce_and_sincos_shifted_dd, reduce_ph_frac_td};
-use super::utils::{div_by_zero, round_tiny};
+use super::bessel_data::{
+    HANKEL_P0, HANKEL_P1, HANKEL_Q0, HANKEL_Q1, J0_TAB, J1_TAB, JN_SERIES, Y0_S0, Y0_TAB, Y1_T1,
+    Y1_TAB,
+};
+use super::pow::ln_dd_pow;
+use super::trig::reduce_and_sincos_shifted_dd;
+use super::triple_double::{
+    Td, exact_mul_err, sincos_shifted_td, td_add, td_div, td_div_f64, td_mul, td_mul_f64, td_sub,
+};
+use super::utils::{div_by_zero, round_if_determined, round_tiny};
 use super::{domain_nan, fasttwosum, frexp, ln, mla, mul_err, scalbn, sqrt, two_sum};
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
@@ -18,13 +39,6 @@ const SQRT_2_OVER_PI_TD: Td = (
     f64::from_bits(0x3fe9_8845_33d4_3651),
     f64::from_bits(0xbc8c_bc0d_30eb_fd15),
     f64::from_bits(0xb90c_7402_c7d6_0cfb),
-);
-
-/// `pi / 64` in triple-double (~159 bits).
-const PI_OVER_64_TD: Td = (
-    f64::from_bits(0x3fa9_21fb_5444_2d18),
-    f64::from_bits(0x3c41_a626_3314_5c07),
-    f64::from_bits(0xb8cf_1976_b7ed_8fbc),
 );
 
 /// Euler-Mascheroni constant `gamma` in triple-double (~159 bits).
@@ -53,208 +67,13 @@ const TWO_OVER_PI_DD: (f64, f64) = (TWO_OVER_PI_TD.0, TWO_OVER_PI_TD.1);
 const EULER_GAMMA_DD: (f64, f64) = (EULER_GAMMA_TD.0, EULER_GAMMA_TD.1);
 const LN2_DD: (f64, f64) = (LN2_TD.0, LN2_TD.1);
 
-const TWO_POW_500: f64 = f64::from_bits(0x5f30_0000_0000_0000); // 2^500
-const TWO_POW_NEG_500: f64 = f64::from_bits(0x20b0_0000_0000_0000); // 2^-500
-const TWO_POW_512: f64 = f64::from_bits(0x5ff0_0000_0000_0000); // 2^512
-const TWO_POW_NEG_512: f64 = f64::from_bits(0x1ff0_0000_0000_0000); // 2^-512
-const TWO_POW_256: f64 = f64::from_bits(0x4ff0_0000_0000_0000); // 2^256
-const TWO_POW_NEG_256: f64 = f64::from_bits(0x2ff0_0000_0000_0000); // 2^-256
-const TWO_POW_100: f64 = f64::from_bits(0x4630_0000_0000_0000); // 2^100
-
-// ---- Fast-path Taylor coefficients for |x| <= 2 (in t = x^2 / 4 <= 1) ----
-
-const J0_C2: f64 = f64::from_bits(0x3fd0_0000_0000_0000);
-const J0_C3: f64 = f64::from_bits(0xbf9c_71c7_1c71_c71c);
-const J0_C4: f64 = f64::from_bits(0x3f5c_71c7_1c71_c71c);
-const J0_C5: f64 = f64::from_bits(0xbf12_3456_789a_bcdf);
-const J0_C6: f64 = f64::from_bits(0x3ec0_2e85_c089_8b71);
-const J0_C7: f64 = f64::from_bits(0xbe65_22a4_3f65_486a);
-const J0_C8: f64 = f64::from_bits(0x3e05_22a4_3f65_486a);
-const J0_C9: f64 = f64::from_bits(0xbda0_b313_289b_e0b9);
-const J0_C10: f64 = f64::from_bits(0x3d35_6018_85e6_3e5d);
-const J0_C11: f64 = f64::from_bits(0xbcc6_9ca9_cf3b_7f54);
-const J0_C12: f64 = f64::from_bits(0x3c54_197a_7f51_54bc);
-
-const J1_C1: f64 = f64::from_bits(0xbfe0_0000_0000_0000);
-const J1_C2: f64 = f64::from_bits(0x3fb5_5555_5555_5555);
-const J1_C3: f64 = f64::from_bits(0xbf7c_71c7_1c71_c71c);
-const J1_C4: f64 = f64::from_bits(0x3f36_c16c_16c1_6c17);
-const J1_C5: f64 = f64::from_bits(0xbee8_45c8_a0ce_5129);
-const J1_C6: f64 = f64::from_bits(0x3e92_7e4f_b778_9f5c);
-const J1_C7: f64 = f64::from_bits(0xbe35_22a4_3f65_486a);
-const J1_C8: f64 = f64::from_bits(0x3dd2_c975_8daf_5cd0);
-const J1_C9: f64 = f64::from_bits(0xbd6a_b81e_a75f_cdf4);
-const J1_C10: f64 = f64::from_bits(0x3cff_1769_7cf1_cf13);
-const J1_C11: f64 = f64::from_bits(0xbc8e_2637_bef9_ff1a);
-
-const Y0_H1: f64 = f64::from_bits(0xbff0_0000_0000_0000);
-const Y0_H2: f64 = f64::from_bits(0x3fd8_0000_0000_0000);
-const Y0_H3: f64 = f64::from_bits(0xbfaa_12f6_84bd_a12f);
-const Y0_H4: f64 = f64::from_bits(0x3f6d_a12f_684b_da13);
-const Y0_H5: f64 = f64::from_bits(0xbf24_c88d_634a_424b);
-const Y0_H6: f64 = f64::from_bits(0x3ed3_d297_0bdb_b137);
-const Y0_H7: f64 = f64::from_bits(0xbe7b_6682_a64d_5cf7);
-const Y0_H8: f64 = f64::from_bits(0x3e1c_b8ac_ea43_b17d);
-const Y0_H9: f64 = f64::from_bits(0xbdb7_9f06_8734_aa1b);
-const Y0_H10: f64 = f64::from_bits(0x3d4f_4dcc_2465_f674);
-const Y0_H11: f64 = f64::from_bits(0xbce1_1243_67d4_5fb2);
-const Y0_H12: f64 = f64::from_bits(0x3c6f_2fc0_7de4_0da8);
-
-const Y1_H0: f64 = f64::from_bits(0x3ff0_0000_0000_0000);
-const Y1_H1: f64 = f64::from_bits(0xbff4_0000_0000_0000);
-const Y1_H2: f64 = f64::from_bits(0x3fd1_c71c_71c7_1c72);
-const Y1_H3: f64 = f64::from_bits(0xbf9b_da12_f684_bda1);
-const Y1_H4: f64 = f64::from_bits(0x3f58_d76b_5493_2710);
-const Y1_H5: f64 = f64::from_bits(0xbf0c_b8fa_35c0_f11c);
-const Y1_H6: f64 = f64::from_bits(0x3eb7_509d_2f88_8715);
-const Y1_H7: f64 = f64::from_bits(0xbe5c_0f97_c848_873a);
-const Y1_H8: f64 = f64::from_bits(0x3dfa_0d4e_bed6_6059);
-const Y1_H9: f64 = f64::from_bits(0xbd93_3b1f_34a8_210f);
-const Y1_H10: f64 = f64::from_bits(0x3d27_1eaa_0787_1598);
-const Y1_H11: f64 = f64::from_bits(0xbcb7_136a_746d_c4eb);
-
-// Fast Hankel coefficients in powers of w = 1 / (8*x)^2 (for x >= 38).
-const H_P0: [f64; 7] = [
-    f64::from_bits(0x3ff0_0000_0000_0000),
-    f64::from_bits(0xc012_0000_0000_0000),
-    f64::from_bits(0x407c_b600_0000_0000),
-    f64::from_bits(0xc102_51ee_8000_0000),
-    f64::from_bits(0x4198_4bd1_aa98_0000),
-    f64::from_bits(0xc23b_8118_d37f_f700),
-    f64::from_bits(0x42e7_bc2e_5772_9724),
-];
-const H_Q0: [f64; 6] = [
-    f64::from_bits(0xbff0_0000_0000_0000),
-    f64::from_bits(0x4042_c000_0000_0000),
-    f64::from_bits(0xc0bd_11e0_0000_0000),
-    f64::from_bits(0x414b_a4c5_9800_0000),
-    f64::from_bits(0xc1e8_616a_64f6_c000),
-    f64::from_bits(0x4291_3aaf_ea4e_5774),
-];
-const H_P1: [f64; 7] = [
-    f64::from_bits(0x3ff0_0000_0000_0000),
-    f64::from_bits(0x401e_0000_0000_0000),
-    f64::from_bits(0xc082_7500_0000_0000),
-    f64::from_bits(0x4105_a6a5_8000_0000),
-    f64::from_bits(0xc19b_8920_d268_0000),
-    f64::from_bits(0x423e_6643_dc4a_1100),
-    f64::from_bits(0xc2e9_cc8b_6a2e_a449),
-];
-const H_Q1: [f64; 6] = [
-    f64::from_bits(0x4008_0000_0000_0000),
-    f64::from_bits(0xc04a_4000_0000_0000),
-    f64::from_bits(0x40c1_c3d0_0000_0000),
-    f64::from_bits(0xc14f_e581_8800_0000),
-    f64::from_bits(0x41eb_3fb3_258c_4000),
-    f64::from_bits(0xc292_dec0_ab49_9cbc),
-];
-
-/// Ziv rounding-boundary check: returns true if every value in `[y - err, y + err]`
-/// rounds to `y` under the active IEEE 754 rounding mode.
-#[inline(always)]
-fn ziv_ok(y: f64, err: f64) -> bool {
-    (y + err) == (y - err)
-}
-
-// ---- Triple-double arithmetic (~158 bits, cold fallback for root cancellation) ----
-
-type Td = (f64, f64, f64);
-
-/// Exact 3-term sum `a + b = s + e1 + e2` in ALL four IEEE 754 rounding modes
-/// (unlike Knuth's `two_sum`, which loses precision in directed rounding when
-/// `|b| < ulp(a)` and `a + b` rounds away from `a`).
-#[inline(always)]
-fn td_two_sum(a: f64, b: f64) -> (f64, f64, f64) {
-    let (x, y) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
-    let s = x + y;
-    let d = s - x;
-    let e1 = y - d;
-    let e2 = if d.abs() >= y.abs() {
-        y - (e1 + d)
-    } else {
-        (y - e1) - d
-    };
-    (s, e1, e2)
-}
-
-#[inline(always)]
-fn td_renorm(a: f64, b: f64, c: f64) -> Td {
-    let (s, e1, e1b) = td_two_sum(a, b);
-    let (s2, e2, e2b) = td_two_sum(e1, c + e1b);
-    let (h, m, mb) = td_two_sum(s, s2);
-    let (m, l, _) = td_two_sum(m, e2 + e2b + mb);
-    (h, m, l)
-}
-
-#[inline(always)]
-fn td_add(a: Td, b: Td) -> Td {
-    let (s0, e0, e0b) = td_two_sum(a.0, b.0);
-    let (s1, e1, e1b) = td_two_sum(a.1, b.1);
-    let (s2, _, _) = td_two_sum(a.2, b.2);
-    let (t1, e2, e2b) = td_two_sum(s1, e0);
-    let t2 = s2 + e1 + e2 + e0b + e1b + e2b;
-    td_renorm(s0, t1, t2)
-}
-
-#[inline(always)]
-fn td_sub(a: Td, b: Td) -> Td {
-    td_add(a, (-b.0, -b.1, -b.2))
-}
-
-/// Exact `a * b - p` for `p = a * b`, used only in cold triple-double paths so
-/// `soft-fma` achieves full ~158-bit precision (unlike `mul_err::<false>`'s 26/27 split).
-#[inline(always)]
-fn exact_mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
-    if HW {
-        mul_err::<true>(a, b, p)
-    } else {
-        super::fma(a, b, -p)
-    }
-}
-
-#[inline(always)]
-fn td_mul<const HW: bool>(a: Td, b: Td) -> Td {
-    let p0 = a.0 * b.0;
-    let e0 = exact_mul_err::<HW>(a.0, b.0, p0);
-    let p1 = a.0 * b.1;
-    let e1 = exact_mul_err::<HW>(a.0, b.1, p1);
-    let p2 = a.1 * b.0;
-    let e2 = exact_mul_err::<HW>(a.1, b.0, p2);
-    let (m0, c0, c0b) = td_two_sum(p1, p2);
-    let (m1, c1, c1b) = td_two_sum(e0, m0);
-    let lo = c0 + c0b + c1 + c1b + e1 + e2 + a.0 * b.2 + a.2 * b.0 + a.1 * b.1;
-    td_renorm(p0, m1, lo)
-}
-
-#[inline(always)]
-fn td_mul_f64<const HW: bool>(a: Td, b: f64) -> Td {
-    let p0 = a.0 * b;
-    let e0 = exact_mul_err::<HW>(a.0, b, p0);
-    let p1 = a.1 * b;
-    let e1 = exact_mul_err::<HW>(a.1, b, p1);
-    let (m, c, cb) = td_two_sum(e0, p1);
-    td_renorm(p0, m, c + cb + e1 + a.2 * b)
-}
-
-#[inline(always)]
-fn td_div_f64<const HW: bool>(a: Td, b: f64) -> Td {
-    let q0 = a.0 / b;
-    let r1 = td_sub(a, td_mul_f64::<HW>((q0, 0.0, 0.0), b));
-    let q1 = r1.0 / b;
-    let r2 = td_sub(r1, td_mul_f64::<HW>((q1, 0.0, 0.0), b));
-    let q2 = r2.0 / b;
-    td_renorm(q0, q1, q2)
-}
-
-#[inline(always)]
-fn td_div<const HW: bool>(a: Td, b: Td) -> Td {
-    let q0 = a.0 / b.0;
-    let r1 = td_sub(a, td_mul_f64::<HW>(b, q0));
-    let q1 = r1.0 / b.0;
-    let r2 = td_sub(r1, td_mul_f64::<HW>(b, q1));
-    let q2 = r2.0 / b.0;
-    td_renorm(q0, q1, q2)
-}
+const TWO_POW_500: f64 = pow2(500);
+const TWO_POW_NEG_500: f64 = pow2(-500);
+const TWO_POW_512: f64 = pow2(512);
+const TWO_POW_NEG_512: f64 = pow2(-512);
+const TWO_POW_256: f64 = pow2(256);
+const TWO_POW_NEG_256: f64 = pow2(-256);
+const TWO_POW_100: f64 = pow2(100);
 
 #[inline(always)]
 fn td_sqrt<const HW: bool>(x: f64) -> Td {
@@ -278,42 +97,7 @@ fn td_sqrt<const HW: bool>(x: f64) -> Td {
 
 #[cold]
 #[inline(never)]
-fn sincos_shifted_td<const HW: bool>(x: f64, k_shift: usize) -> (Td, Td) {
-    let (k, f_td) = reduce_ph_frac_td(x);
-    let k_s = k.wrapping_add(k_shift) & 127;
-    // Nearest quadrant (multiples of 32 steps = pi/2).
-    let q = ((k_s + 16) >> 5) & 3;
-    let rem_k = (((k_s as i32) - (q as i32) * 32 + 64).rem_euclid(128)) - 64;
-    let steps = td_add((f64::from(rem_k), 0.0, 0.0), f_td);
-    let r = td_mul::<HW>(steps, PI_OVER_64_TD);
-    // |r| <= 16.5 * pi/64 < 0.81 -> 18 terms of sin/cos series reach < 2^-165.
-    let neg_r2 = {
-        let r2 = td_mul::<HW>(r, r);
-        (-r2.0, -r2.1, -r2.2)
-    };
-    let mut s_term = r;
-    let mut s_sum = r;
-    let mut c_term: Td = (1.0, 0.0, 0.0);
-    let mut c_sum = c_term;
-    for k in 1u32..=18 {
-        let k2 = f64::from(2 * k);
-        c_term = td_div_f64::<HW>(td_mul::<HW>(c_term, neg_r2), (k2 - 1.0) * k2);
-        c_sum = td_add(c_sum, c_term);
-        s_term = td_div_f64::<HW>(td_mul::<HW>(s_term, neg_r2), k2 * (k2 + 1.0));
-        s_sum = td_add(s_sum, s_term);
-    }
-    let neg = |v: Td| (-v.0, -v.1, -v.2);
-    match q {
-        0 => (s_sum, c_sum),
-        1 => (c_sum, neg(s_sum)),
-        2 => (neg(s_sum), neg(c_sum)),
-        _ => (neg(c_sum), s_sum),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn hankel_pq_td<const HW: bool>(mu: f64, x: f64) -> (Td, Td) {
+fn hankel_pq_td<const HW: bool>(two_nu: f64, x: f64) -> (Td, Td) {
     let inv_8x = td_div_f64::<HW>((0.125, 0.0, 0.0), x);
     let mut p: Td = (1.0, 0.0, 0.0);
     let mut q: Td = (0.0, 0.0, 0.0);
@@ -321,10 +105,11 @@ fn hankel_pq_td<const HW: bool>(mu: f64, x: f64) -> (Td, Td) {
     let mut prev_abs = f64::INFINITY;
     let mut m = 1u32;
     while m <= 64 {
+        // 4 nu^2 - (2m - 1)^2 as two exact factors (4 nu^2 itself is not
+        // representable from nu = 2^26.5 on).
         let odd = f64::from(2 * m - 1);
-        let num = mu - odd * odd;
-        let step = td_div_f64::<HW>(td_mul_f64::<HW>(inv_8x, num), f64::from(m));
-        let next = td_mul::<HW>(term, step);
+        let step = td_mul_f64::<HW>(td_mul_f64::<HW>(inv_8x, two_nu - odd), two_nu + odd);
+        let next = td_mul::<HW>(term, td_div_f64::<HW>(step, f64::from(m)));
         let next_abs = next.0.abs();
         if next_abs > prev_abs {
             break;
@@ -351,14 +136,14 @@ fn hankel_pq_td<const HW: bool>(mu: f64, x: f64) -> (Td, Td) {
 
 #[cold]
 #[inline(never)]
-fn asymp_td<const HW: bool, const IS_Y: bool>(mu: f64, k_shift: usize, x: f64) -> (f64, f64) {
+fn asymp_td<const HW: bool, const IS_Y: bool>(two_nu: f64, k_shift: usize, x: f64) -> (f64, f64) {
     let (sin_t, cos_t) = sincos_shifted_td::<HW>(x, k_shift);
     let amp = td_div::<HW>(SQRT_2_OVER_PI_TD, td_sqrt::<HW>(x));
-    let phase = if x >= f64::from_bits(0x4a40_0000_0000_0000) * (1.0 + mu) {
-        // x >= 2^165 * (1 + mu): Q = O((1+mu)/x) < 2^-165.
+    let phase = if x >= pow2(165) * (1.0 + two_nu * two_nu) {
+        // x >= 2^165 (1 + 4 nu^2): Q = O((1 + 4 nu^2) / x) < 2^-165.
         if IS_Y { sin_t } else { cos_t }
     } else {
-        let (p, q) = hankel_pq_td::<HW>(mu, x);
+        let (p, q) = hankel_pq_td::<HW>(two_nu, x);
         if IS_Y {
             td_add(td_mul::<HW>(p, sin_t), td_mul::<HW>(q, cos_t))
         } else {
@@ -394,43 +179,23 @@ fn ln_td<const HW: bool>(x: f64) -> Td {
     td_add(td_mul_f64::<HW>(LN2_TD, f64::from(e)), ln_m)
 }
 
+/// `J_0(x)` (`NU1 = false`) or `J_1(x)` from the power series in
+/// triple-double: terms `(-x^2/4)^k / (k! (k + nu)!)` times `(x/2)^nu`.
 #[cold]
 #[inline(never)]
-fn j0_series_td<const HW: bool>(x: f64) -> (f64, f64) {
+fn j_series_td<const HW: bool, const NU1: bool>(x: f64) -> (f64, f64) {
     let hx = 0.5 * x;
     let p = hx * hx;
     let pe = exact_mul_err::<HW>(hx, hx, p);
     let q_td: Td = (-p, -pe, 0.0);
-    let mut term: Td = (1.0, 0.0, 0.0);
+    let nu = if NU1 { 1.0 } else { 0.0 };
+    let mut term: Td = (if NU1 { hx } else { 1.0 }, 0.0, 0.0);
     let mut sum = term;
     let mut k = 1u32;
     while k < 120 {
         let kf = f64::from(k);
         term = td_mul::<HW>(term, q_td);
-        term = td_div_f64::<HW>(term, kf * kf);
-        sum = td_add(sum, term);
-        if term.0.abs() <= sum.0.abs() * 1e-47 && k > 8 {
-            break;
-        }
-        k += 1;
-    }
-    (sum.0, sum.1 + sum.2)
-}
-
-#[cold]
-#[inline(never)]
-fn j1_series_td<const HW: bool>(x: f64) -> (f64, f64) {
-    let hx = 0.5 * x;
-    let p = hx * hx;
-    let pe = exact_mul_err::<HW>(hx, hx, p);
-    let q_td: Td = (-p, -pe, 0.0);
-    let mut term: Td = (hx, 0.0, 0.0);
-    let mut sum = term;
-    let mut k = 1u32;
-    while k < 120 {
-        let kf = f64::from(k);
-        term = td_mul::<HW>(term, q_td);
-        term = td_div_f64::<HW>(term, kf * (kf + 1.0));
+        term = td_div_f64::<HW>(term, kf * (kf + nu));
         sum = td_add(sum, term);
         if term.0.abs() <= sum.0.abs() * 1e-47 && k > 8 {
             break;
@@ -553,366 +318,627 @@ fn dd_div<const HW: bool>(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     dd_add((s, e), (q3, 0.0))
 }
 
-/// Overflow-safe double-double square root across the full positive `f64` range.
+// ---- The accurate tier: triple-double ----
+
+/// `J_0(x)` in triple-double precision, as `hi + lo`.
 #[inline(always)]
-fn dd_sqrt<const HW: bool>(x: f64) -> (f64, f64) {
-    let (xs, scale) = if x > TWO_POW_500 {
-        (x * TWO_POW_NEG_512, TWO_POW_256)
-    } else if x < TWO_POW_NEG_500 {
-        (x * TWO_POW_512, TWO_POW_NEG_256)
+fn j0_td<const HW: bool>(x: f64) -> (f64, f64) {
+    if x < 38.0 {
+        j_series_td::<HW, false>(x)
+    } else {
+        asymp_td::<HW, false>(0.0, 112, x)
+    }
+}
+
+/// `Y_0(x)` in triple-double precision, as `hi + lo`.
+#[inline(always)]
+fn y0_td<const HW: bool>(x: f64) -> (f64, f64) {
+    if x < 38.0 {
+        y0_series_td::<HW>(x)
+    } else {
+        asymp_td::<HW, true>(0.0, 112, x)
+    }
+}
+
+/// `J_1(x)` in triple-double precision, as `hi + lo`.
+#[inline(always)]
+fn j1_td<const HW: bool>(x: f64) -> (f64, f64) {
+    if x < 38.0 {
+        j_series_td::<HW, true>(x)
+    } else {
+        asymp_td::<HW, false>(2.0, 80, x)
+    }
+}
+
+/// `Y_1(x)` in triple-double precision, as `hi + lo`.
+#[inline(always)]
+fn y1_td<const HW: bool>(x: f64) -> (f64, f64) {
+    if x < 38.0 {
+        y1_series_td::<HW>(x)
+    } else {
+        asymp_td::<HW, true>(2.0, 80, x)
+    }
+}
+
+// ---- Fast double-double kernels with a Ziv rounding test ----
+//
+// Each kernel returns an unrounded double-double approximation `hi + lo` and a
+// bound `err` on its absolute error (about 2^-67 relative). `ziv_round` accepts
+// the result when every value within the bound rounds to the same `f64` in the
+// active rounding mode, which then is the correctly rounded result. Otherwise
+// (about one input in 10^4, mostly next to a zero of the function) the caller
+// falls back to the slower extended-precision evaluations above.
+
+/// `2^e` for `-1022 <= e <= 1023`.
+const fn pow2(e: i32) -> f64 {
+    f64::from_bits(((1023 + e) as u64) << 52)
+}
+
+const POW2_M48: f64 = pow2(-48);
+const POW2_M49: f64 = pow2(-49);
+const POW2_M64: f64 = pow2(-64);
+const POW2_M67: f64 = pow2(-67);
+const POW2_M66: f64 = pow2(-66);
+const POW2_M73: f64 = pow2(-73);
+const POW2_M76: f64 = pow2(-76);
+const POW2_M96: f64 = pow2(-96);
+const POW2_M98: f64 = pow2(-98);
+const POW2_200: f64 = pow2(200);
+
+/// Unrounded double-double result `hi + lo` with absolute error at most `err`.
+#[derive(Clone, Copy)]
+struct Approx {
+    hi: f64,
+    lo: f64,
+    err: f64,
+}
+
+impl Approx {
+    /// A value that always fails Ziv's test (sends the caller to its slow path).
+    const FAIL: Approx = Approx {
+        hi: 0.0,
+        lo: 0.0,
+        err: f64::INFINITY,
+    };
+
+    /// A double-double taken as exact (error not tracked).
+    #[inline(always)]
+    fn exact(v: (f64, f64)) -> Self {
+        Approx {
+            hi: v.0,
+            lo: v.1,
+            err: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn neg_if(self, neg: bool) -> Self {
+        if neg {
+            Approx {
+                hi: -self.hi,
+                lo: -self.lo,
+                err: self.err,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// The result rounded in the active rounding mode, if `[hi + lo - err, hi + lo + err]`
+/// rounds to a single `f64` (Ziv's test). A non-finite `err` always fails.
+#[inline(always)]
+fn ziv_round(a: Approx) -> Option<f64> {
+    round_if_determined(a.hi, a.lo, a.err)
+}
+
+/// `(ah + al) + (th + tl) * (sh + sl)` as a normalized double-double.
+#[inline(always)]
+fn dd_horner_step<const HW: bool>(
+    ah: f64,
+    al: f64,
+    th: f64,
+    tl: f64,
+    sh: f64,
+    sl: f64,
+) -> (f64, f64) {
+    let p = sh * th;
+    let pe = mul_err::<HW>(sh, th, p);
+    let (s, e) = two_sum(ah, p);
+    let rest = e + (pe + mla::<HW>(sh, tl, mla::<HW>(sl, th, al)));
+    let mut lo = 0.0;
+    let hi = fasttwosum(s, rest, &mut lo);
+    (hi, lo)
+}
+
+/// Double-double reciprocal `k / x` for `x` with `|x| <= 2^1000`, `k` a small power of two.
+#[inline(always)]
+fn dd_recip<const HW: bool>(k: f64, x: f64) -> (f64, f64) {
+    let i = k / x;
+    let p = x * i;
+    let pe = mul_err::<HW>(x, i, p);
+    // k - p is exact (Sterbenz) and so is the product error; dividing it by x
+    // as a product with i / k (exact: k is a power of two) costs 2^-105.
+    (i, ((k - p) - pe) * (i / k))
+}
+
+type Row = [u64; 25];
+
+/// Evaluates the degree-16 Taylor expansion stored in `row` (see
+/// `scripts/generate_bessel_tables.c`) at `x`: `sum a_k t^k` with
+/// `t = x - (c_hi + c_lo)`, the first six terms in double-double.
+#[inline(always)]
+fn taylor_eval<const HW: bool>(row: &Row, x: f64) -> Approx {
+    let c = |k: usize| f64::from_bits(row[k]);
+    // x - c_hi is exact: x and c_hi are within a factor of two (c_hi >= 1/4,
+    // |x - c_hi| <= 3/8 * c_hi), or c_hi = 0.
+    let (th, tl) = two_sum(x - c(0), -c(1));
+    // Terms t^6 .. t^16 in binary64, by pairs (Estrin) to shorten the
+    // dependency chain: the rounding stays within a few ulps of the leading
+    // terms, far inside the 2^-49 allowed for below.
+    let t2 = th * th;
+    let t4 = t2 * t2;
+    let pair = |k: usize| mla::<HW>(c(k + 1), th, c(k));
+    let low = mla::<HW>(
+        mla::<HW>(pair(14), t2, pair(12)),
+        t4,
+        mla::<HW>(pair(10), t2, pair(8)),
+    );
+    let high = mla::<HW>(c(18), t2, pair(16));
+    let q = mla::<HW>(high, t4 * t4, low);
+    let (mut sh, mut sl) = (q, 0.0);
+    for k in (0..6).rev() {
+        (sh, sl) = dd_horner_step::<HW>(c(2 + k), c(19 + k), th, tl, sh, sl);
+    }
+    let t6 = t4 * t2;
+    // Rounding in the f64 part (terms t^6 and above), plus truncation (below
+    // 2^-69.9 relative, checked by the generator) and double-double rounding.
+    let err = t6 * (q.abs() + c(8).abs()) * POW2_M49 + sh.abs() * POW2_M67;
+    Approx {
+        hi: sh,
+        lo: sl,
+        err,
+    }
+}
+
+/// [`taylor_eval`] in plain binary64, for the `f32` routines: the same
+/// expansion without the double-double head, good to a few ulps of the
+/// result (also next to a zero, whose interval is expanded about it).
+#[inline(always)]
+fn taylor_eval_f64<const HW: bool>(row: &Row, x: f64) -> f64 {
+    let c = |k: usize| f64::from_bits(row[k]);
+    let t = (x - c(0)) - c(1);
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let t8 = t4 * t4;
+    // a_k is entry 2 + k; pairs, then Estrin's scheme.
+    let pair = |k: usize| mla::<HW>(c(k + 3), t, c(k + 2));
+    let quad = |k: usize| mla::<HW>(pair(k + 2), t2, pair(k));
+    let low = mla::<HW>(quad(4), t4, quad(0));
+    let high = mla::<HW>(quad(12), t4, quad(8));
+    mla::<HW>(mla::<HW>(c(18), t8, high), t8, low)
+}
+
+/// Approximate `J_0(x)` (`NU1 = false`) or `J_1(x)` for `0 <= x < 38`, for `f32`.
+#[inline(always)]
+pub(super) fn j_table_f64<const HW: bool, const NU1: bool>(x: f64) -> f64 {
+    let tab = if NU1 { &J1_TAB } else { &J0_TAB };
+    // SAFETY: 0 <= 4 x < 152.
+    taylor_eval_f64::<HW>(&tab[unsafe { (x * 4.0).to_int_unchecked::<usize>() }], x)
+}
+
+/// Approximate `Y_0(x)` (`NU1 = false`) or `Y_1(x)` for `2 <= x < 38`, for `f32`.
+#[inline(always)]
+pub(super) fn y_table_f64<const HW: bool, const NU1: bool>(x: f64) -> f64 {
+    let tab = if NU1 { &Y1_TAB } else { &Y0_TAB };
+    let (base, step, off) = if x < 8.0 {
+        (2.0, 16.0, 0.0)
+    } else {
+        (8.0, 4.0, 96.0)
+    };
+    // SAFETY: the index is in 0..216 (see `y_table`).
+    let i = unsafe { ((x - base) * step + off).to_int_unchecked::<usize>() };
+    taylor_eval_f64::<HW>(&tab[i], x)
+}
+
+/// `J_0` or `J_1` table lookup for `0 <= x < 38` (intervals of width 1/4).
+#[inline(always)]
+fn j_table<const HW: bool>(tab: &[Row; 152], x: f64) -> Approx {
+    taylor_eval::<HW>(&tab[(x * 4.0) as usize], x)
+}
+
+/// `Y_0` or `Y_1` table lookup for `2 <= x < 38` (width 1/16 below 8, then 1/4).
+#[inline(always)]
+fn y_table<const HW: bool>(tab: &[Row; 216], x: f64) -> Approx {
+    // Both subtractions are exact. Select the operands before the single
+    // conversion: a branch-free conversion of a negative value would raise
+    // INVALID (aarch64 fcvtzu).
+    let (base, step, off) = if x < 8.0 {
+        (2.0, 16.0, 0.0)
+    } else {
+        (8.0, 4.0, 96.0)
+    };
+    taylor_eval::<HW>(&tab[((x - base) * step + off) as usize], x)
+}
+
+/// `1 / sqrt(x)` in double-double for `38 <= x < inf`.
+#[inline(always)]
+fn inv_sqrt_dd<const HW: bool>(x: f64) -> (f64, f64) {
+    let (xs, post) = if x >= TWO_POW_512 {
+        (x * TWO_POW_NEG_512, TWO_POW_NEG_256)
     } else {
         (x, 1.0)
     };
     let s = sqrt(xs);
+    let r = 1.0 / s;
     let s2 = s * s;
-    let rem = (xs - s2) - mul_err::<HW>(s, s, s2);
-    let corr = rem / (s + s);
-    let (hi, lo) = two_sum(s, corr);
-    (hi * scale, lo * scale)
+    let s2e = mul_err::<HW>(s, s, s2);
+    // (xs - s^2) / (2 s), the division as a product with r / 2 (2^-105).
+    let sl = ((xs - s2) - s2e) * (0.5 * r);
+    let p = s * r;
+    let pe = mul_err::<HW>(s, r, p);
+    let e = (1.0 - p) - pe;
+    // 1 / (s + sl) = r (1 + e) - r^2 sl + ...
+    let rl = r * mla::<HW>(-sl, r, e);
+    (r * post, rl * post)
 }
 
-/// Full ~105-bit double-double natural logarithm for positive finite `x`.
-#[inline(never)]
-fn ln_dd_106<const HW: bool>(x: f64) -> (f64, f64) {
-    let (mut m, mut e) = frexp(x);
-    if m < core::f64::consts::FRAC_1_SQRT_2 {
-        m *= 2.0;
-        e -= 1;
+/// The parts of Hankel's expansion shared by the orders and kinds at one `x`:
+/// `sin` and `cos` of the phase `chi = x + shift * pi / 64` and the amplitude
+/// `sqrt(2 / (pi x))`, all in double-double.
+struct HankelBasis {
+    sin: (f64, f64),
+    cos: (f64, f64),
+    amp: (f64, f64),
+}
+
+impl HankelBasis {
+    #[inline(always)]
+    fn new<const HW: bool>(x: f64, shift: usize) -> Self {
+        let (sin, cos) = reduce_and_sincos_shifted_dd::<HW>(x, shift);
+        let amp = dd_mul::<HW>(SQRT_2_OVER_PI_DD, inv_sqrt_dd::<HW>(x));
+        HankelBasis { sin, cos, amp }
     }
-    let num = two_sum(m, -1.0);
-    let den = two_sum(m, 1.0);
-    let t = dd_div::<HW>(num, den);
-    let t2 = dd_mul::<HW>(t, t);
-    let mut sum = (0.0, 0.0);
-    let mut pow = t;
-    for k in (1u32..=29).step_by(2) {
-        let term = dd_div::<HW>(pow, (f64::from(k), 0.0));
-        sum = dd_add(sum, term);
-        if k < 29 {
-            pow = dd_mul::<HW>(pow, t2);
+
+    /// The basis for the phase `chi - pi/2`: sin -> -cos, cos -> sin.
+    #[inline(always)]
+    fn quarter_turn_back(&self) -> Self {
+        HankelBasis {
+            sin: (-self.cos.0, -self.cos.1),
+            cos: self.sin,
+            amp: self.amp,
         }
     }
-    let ln_m = (2.0 * sum.0, 2.0 * sum.1);
-    let e_ln2 = dd_mul_f64::<HW>(LN2_DD, f64::from(e));
-    dd_add(e_ln2, ln_m)
 }
 
-// ---- Exact power-series kernels in double-double for |x| < 16 ----
-
-#[inline(never)]
-fn j0_series_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let hx = 0.5 * x;
-    let p = hx * hx;
-    let pe = mul_err::<HW>(hx, hx, p);
-    let q_dd = (-p, -pe);
-
-    let mut term = (1.0, 0.0);
-    let mut sum = term;
-    let mut k = 1u32;
-    while k < 64 {
-        let kf = f64::from(k);
-        term = dd_mul::<HW>(term, q_dd);
-        term = dd_div::<HW>(term, (kf * kf, 0.0));
-        sum = dd_add(sum, term);
-        if term.0.abs() <= sum.0.abs() * 1e-31 {
-            break;
-        }
-        k += 1;
-    }
-    sum
-}
-
-#[inline(never)]
-fn j1_series_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let hx = 0.5 * x;
-    let p = hx * hx;
-    let pe = mul_err::<HW>(hx, hx, p);
-    let q_dd = (-p, -pe);
-
-    let mut term = (hx, 0.0);
-    let mut sum = term;
-    let mut k = 1u32;
-    while k < 64 {
-        let kf = f64::from(k);
-        term = dd_mul::<HW>(term, q_dd);
-        term = dd_div::<HW>(term, (kf * (kf + 1.0), 0.0));
-        sum = dd_add(sum, term);
-        if term.0.abs() <= sum.0.abs() * 1e-31 {
-            break;
-        }
-        k += 1;
-    }
-    sum
-}
-
-#[inline(never)]
-fn y0_series_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let hx = 0.5 * x;
-    let p = hx * hx;
-    let pe = mul_err::<HW>(hx, hx, p);
-    let q_dd = (-p, -pe);
-
-    let mut term = (1.0, 0.0);
-    let mut j0_sum = term;
-    let mut h_sum = (0.0, 0.0);
-    let mut harm = (0.0, 0.0);
-    let mut k = 1u32;
-    while k < 64 {
-        let kf = f64::from(k);
-        harm = dd_add(harm, dd_div::<HW>((1.0, 0.0), (kf, 0.0)));
-        term = dd_mul::<HW>(term, q_dd);
-        term = dd_div::<HW>(term, (kf * kf, 0.0));
-        j0_sum = dd_add(j0_sum, term);
-        let h_term = dd_mul::<HW>(term, harm);
-        h_sum = dd_add(h_sum, h_term);
-        if h_term.0.abs() <= (j0_sum.0.abs() + h_sum.0.abs()) * 1e-31 && k >= 4 {
-            break;
-        }
-        k += 1;
-    }
-
-    let log_x = ln_dd_106::<HW>(x);
-    let log_half_x_gamma = dd_add(dd_sub(log_x, LN2_DD), EULER_GAMMA_DD);
-    let total = dd_sub(dd_mul::<HW>(log_half_x_gamma, j0_sum), h_sum);
-    dd_mul::<HW>(TWO_OVER_PI_DD, total)
-}
-
-#[inline(never)]
-fn y1_series_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    let hx = 0.5 * x;
-    let p = hx * hx;
-    let pe = mul_err::<HW>(hx, hx, p);
-    let q_dd = (-p, -pe);
-
-    let mut term = (hx, 0.0);
-    let mut j1_sum = term;
-    let mut harm_kp1 = (1.0, 0.0);
-    let mut h_sum = term;
-    let mut k = 1u32;
-    while k < 64 {
-        let kf = f64::from(k);
-        let kp1 = kf + 1.0;
-        let harm_k = harm_kp1;
-        harm_kp1 = dd_add(harm_kp1, dd_div::<HW>((1.0, 0.0), (kp1, 0.0)));
-        term = dd_mul::<HW>(term, q_dd);
-        term = dd_div::<HW>(term, (kf * kp1, 0.0));
-        j1_sum = dd_add(j1_sum, term);
-        let h_term = dd_mul::<HW>(term, dd_add(harm_k, harm_kp1));
-        h_sum = dd_add(h_sum, h_term);
-        if h_term.0.abs() <= (j1_sum.0.abs() + h_sum.0.abs()) * 1e-31 && k >= 4 {
-            break;
-        }
-        k += 1;
-    }
-
-    let log_x = ln_dd_106::<HW>(x);
-    let log_half_x_gamma = dd_add(dd_sub(log_x, LN2_DD), EULER_GAMMA_DD);
-    let inv_x = dd_div::<HW>((1.0, 0.0), (x, 0.0));
-    let half_h = (0.5 * h_sum.0, 0.5 * h_sum.1);
-    let total = dd_sub(
-        dd_sub(dd_mul::<HW>(log_half_x_gamma, j1_sum), inv_x),
-        half_h,
-    );
-    dd_mul::<HW>(TWO_OVER_PI_DD, total)
-}
-
-// ---- Double-double Hankel asymptotic expansion for x >= 38 ----
-
-/// Evaluate Hankel `(P_nu(x), Q_nu(x))` in double-double for arbitrary `mu = 4*nu^2`.
+/// `sqrt(2 / (pi x)) (P lead + Q other)` with `lead, other = cos(chi), -sin(chi)`
+/// for `J` and `sin(chi), cos(chi)` for `Y` (from `basis`);
+/// `P = 1 + p`, `Q = q + qt` (`p`, `q` in double-double, `qt` small).
+/// `tail_err` bounds the error of the parts of `P` and `Q` computed in
+/// binary64 and `trunc` the series truncation, both relative to the
+/// amplitude.
 #[inline(always)]
-fn hankel_pq_dd_mu<const HW: bool>(mu: f64, x: f64) -> ((f64, f64), (f64, f64)) {
-    let inv_8x = dd_div::<HW>((0.125, 0.0), (x, 0.0));
-    let mut p = (1.0, 0.0);
-    let mut q = (0.0, 0.0);
-    let mut term = (1.0, 0.0);
-    let mut prev_abs = f64::INFINITY;
-    let mut m = 1u32;
-    while m <= 48 {
+fn hankel_combine<const HW: bool, const IS_Y: bool>(
+    basis: &HankelBasis,
+    p: (f64, f64),
+    q: (f64, f64),
+    qt: f64,
+    tail_err: f64,
+    trunc: f64,
+) -> Approx {
+    let ((sh, sl), (ch, cl)) = (basis.sin, basis.cos);
+    let (lh, ll, oh, ol) = if IS_Y {
+        (sh, sl, ch, cl)
+    } else {
+        (ch, cl, -sh, -sl)
+    };
+    let qo = dd_mul::<HW>(q, (oh, ol));
+    let pl = dd_mul::<HW>(p, (lh, ll));
+    let (s, e) = two_sum(lh, qo.0);
+    let (s, e2) = two_sum(s, pl.0);
+    let mut phl = 0.0;
+    let phh = fasttwosum(s, (e + e2) + (ll + qo.1 + pl.1 + qt * oh), &mut phl);
+    let amp = basis.amp;
+    let (hi, lo) = dd_mul::<HW>(amp, (phh, phl));
+    let err = amp.0 * (POW2_M73 + trunc + tail_err);
+    Approx { hi, lo, err }
+}
+
+/// `chi = x - pi/4` (order 0) or `x - 3 pi/4` (order 1), in steps of `pi/64`.
+const fn hankel01_shift(nu1: bool) -> usize {
+    if nu1 { 80 } else { 112 }
+}
+
+/// Hankel asymptotic expansion of `J_nu` / `Y_nu` (`nu` = 0 or 1) for `x >= 38`.
+#[inline(always)]
+fn hankel01<const HW: bool, const NU1: bool, const IS_Y: bool>(x: f64) -> Approx {
+    let basis = HankelBasis::new::<HW>(x, hankel01_shift(NU1));
+    hankel01_with::<HW, NU1, IS_Y>(x, &basis, hankel_recip::<HW>(x))
+}
+
+/// `(C_0(x), C_1(x))` (`J` or `Y`) for `x >= 38`, sharing the range reduction
+/// and amplitude: the order-1 phase is the order-0 phase minus `pi/2`.
+#[inline(always)]
+fn hankel01_pair<const HW: bool, const IS_Y: bool>(x: f64) -> (Approx, Approx) {
+    let b0 = HankelBasis::new::<HW>(x, hankel01_shift(false));
+    let b1 = b0.quarter_turn_back();
+    let recip = hankel_recip::<HW>(x);
+    (
+        hankel01_with::<HW, false, IS_Y>(x, &b0, recip),
+        hankel01_with::<HW, true, IS_Y>(x, &b1, recip),
+    )
+}
+
+/// `1 / x` in double-double where the Hankel tails need it (`x < 2^200`);
+/// above, it is unused and not computed (for `x` near `f64::MAX` it would be
+/// subnormal and raise UNDERFLOW).
+#[inline(always)]
+fn hankel_recip<const HW: bool>(x: f64) -> (f64, f64) {
+    if x < POW2_200 {
+        dd_recip::<HW>(1.0, x)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// `hankel01` given the basis and `hankel_recip(x)`.
+#[inline(always)]
+fn hankel01_with<const HW: bool, const NU1: bool, const IS_Y: bool>(
+    x: f64,
+    basis: &HankelBasis,
+    (i, il): (f64, f64),
+) -> Approx {
+    let (pc, qc) = if NU1 {
+        (&HANKEL_P1, &HANKEL_Q1)
+    } else {
+        (&HANKEL_P0, &HANKEL_Q0)
+    };
+    if x >= POW2_200 {
+        // |Q| < 2^-198 and |P - 1| < 2^-400: the leading term is exact to 2^-190.
+        return hankel_combine::<HW, IS_Y>(basis, (0.0, 0.0), (0.0, 0.0), 0.0, 0.0, 0.0);
+    }
+    // w = 1 / x^2 in double-double.
+    let wh = i * i;
+    let wl = mla::<HW>(2.0 * i, il, mul_err::<HW>(i, i, wh));
+    let hp = |k: usize| f64::from_bits(pc[k][0]);
+    let hq = |k: usize| f64::from_bits(qc[k][0]);
+    let mut pp = hp(11);
+    let mut qq = hq(11);
+    for k in (2..11).rev() {
+        pp = mla::<HW>(pp, wh, hp(k));
+        qq = mla::<HW>(qq, wh, hq(k));
+    }
+    // P - 1 = w (p1 + w pp) and x Q = q0 + w (q1 + w qq), with P - 1 up to
+    // 2^-14 and Q - q0 / x up to 2^-19 at x = 38: the first two coefficients
+    // (exact, each much larger than what is added to it) and the products
+    // are in double-double, leaving only terms of order w^2 to binary64.
+    let lead = |c: f64, t: f64| {
+        let mut lo = 0.0;
+        let hi = fasttwosum(c, t, &mut lo);
+        dd_mul::<HW>((hi, lo), (wh, wl))
+    };
+    let (tp, tq) = (wh * pp, wh * qq);
+    let p = lead(hp(1), tp);
+    let qw = lead(hq(1), tq);
+    let mut xql = 0.0;
+    let xqh = fasttwosum(hq(0), qw.0, &mut xql);
+    let q = dd_mul::<HW>((xqh, xql + qw.1), (i, il));
+    let tail_err = ((tp * wh).abs() + (tq * wh * i).abs()) * POW2_M49;
+    // First omitted terms at x = 38 are below 2^-77.
+    hankel_combine::<HW, IS_Y>(basis, p, q, 0.0, tail_err, POW2_M76)
+}
+
+/// Hankel asymptotic expansion of `J_n` / `Y_n` for `x >= 38` and `x > 16 n^2`
+/// (or `x >= 2^302`), summing the series terms on the fly.
+#[inline(always)]
+fn hankel_general<const HW: bool, const IS_Y: bool>(n_abs: u32, x: f64) -> Approx {
+    // chi = x - n pi/2 - pi/4.
+    let shift = hankel_shift(n_abs);
+    if x >= POW2_200 {
+        // |Q| < 2^64 / 2^203 and |P - 1| below that squared.
+        return hankel_combine::<HW, IS_Y>(
+            &HankelBasis::new::<HW>(x, shift),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            0.0,
+            0.0,
+            0.0,
+        );
+    }
+    if n_abs >= 1 << 26 {
+        // 4 n^2 is no longer exact; leave these to the slow path.
+        return Approx::FAIL;
+    }
+    let nf = f64::from(n_abs);
+    let mu = 4.0 * nf * nf;
+    let (i, il) = dd_recip::<HW>(1.0, x);
+    // Term m is prod_{j <= m} (mu - (2j - 1)^2) / (8 j x); odd m go to Q,
+    // even m to P, with signs + + - - + + ...
+    let c1 = (mu - 1.0) * 0.125;
+    let qh = c1 * i;
+    let ql = mla::<HW>(c1, il, mul_err::<HW>(c1, i, qh));
+    let mut term = qh;
+    let (mut pt, mut qt, mut tail_abs) = (0.0, 0.0, 0.0);
+    let mut trunc = f64::INFINITY;
+    let mut m = 2u32;
+    while m <= 64 {
         let odd = f64::from(2 * m - 1);
-        let num = mu - odd * odd;
-        let step = dd_div::<HW>(dd_mul_f64::<HW>(inv_8x, num), (f64::from(m), 0.0));
-        let next = dd_mul::<HW>(term, step);
-        let next_abs = next.0.abs();
-        if next_abs > prev_abs {
+        let next = term * (((mu - odd * odd) * 0.125 / f64::from(m)) * i);
+        if next.abs() >= term.abs() {
+            // The asymptotic series starts to diverge: the error is below the last term.
+            trunc = term.abs();
             break;
         }
-        term = next;
-        prev_abs = next_abs;
-        let signed = if ((m >> 1) & 1) != 0 {
-            (-term.0, -term.1)
+        let signed = if (m >> 1) & 1 != 0 { -next } else { next };
+        if m & 1 == 0 {
+            pt += signed;
         } else {
-            term
-        };
-        if (m & 1) == 0 {
-            p = dd_add(p, signed);
-        } else {
-            q = dd_add(q, signed);
+            qt += signed;
         }
-        if next_abs <= 1e-32 {
+        tail_abs += next.abs();
+        term = next;
+        if next.abs() < POW2_M96 {
+            trunc = POW2_M96;
             break;
         }
         m += 1;
     }
-    (p, q)
+    // Each term carries the rounding of the ones before it (up to an ulp
+    // apiece in the directed modes).
+    hankel_combine::<HW, IS_Y>(
+        &HankelBasis::new::<HW>(x, shift),
+        (pt, 0.0),
+        (qh, ql),
+        qt,
+        tail_abs * POW2_M48,
+        trunc,
+    )
 }
 
-/// Evaluate `J_nu(x)` or `Y_nu(x)` in double-double for asymptotic `x`,
-/// falling back to 158-bit triple-double when `|phase| < 1e-8` (root cancellation).
+/// `ln(x / 2) + gamma` and `ln(x)`, both in double-double.
 #[inline(always)]
-fn asymp_dd<const HW: bool, const IS_Y: bool>(mu: f64, k_shift: usize, x: f64) -> (f64, f64) {
-    let (sin_t, cos_t) = reduce_and_sincos_shifted_dd::<HW>(x, k_shift);
-    let amp = dd_div::<HW>(SQRT_2_OVER_PI_DD, dd_sqrt::<HW>(x));
-    let phase = if x >= f64::from_bits(0x4700_0000_0000_0000) * (1.0 + mu) {
-        if IS_Y { sin_t } else { cos_t }
-    } else {
-        let (p, q) = hankel_pq_dd_mu::<HW>(mu, x);
-        if IS_Y {
-            dd_add(dd_mul::<HW>(p, sin_t), dd_mul::<HW>(q, cos_t))
-        } else {
-            dd_sub(dd_mul::<HW>(p, cos_t), dd_mul::<HW>(q, sin_t))
-        }
-    };
-    if phase.0.abs() < 1e-8 {
-        return asymp_td::<HW, IS_Y>(mu, k_shift, x);
+fn log_half_x_gamma<const HW: bool>(x: f64) -> ((f64, f64), (f64, f64)) {
+    let lx = ln_dd_pow::<HW>(x);
+    (dd_add(lx, dd_sub(EULER_GAMMA_DD, LN2_DD)), lx)
+}
+
+/// `t = (x / 2)^2` in double-double (`x >= 2^-500`).
+#[inline(always)]
+fn quarter_square<const HW: bool>(x: f64) -> (f64, f64) {
+    let hx = 0.5 * x;
+    let th = hx * hx;
+    (th, mul_err::<HW>(hx, hx, th))
+}
+
+/// `Y_0(x)` for `0 < x < 2`: `(2/pi) [(ln(x/2) + gamma) J_0(x) - S_0(x^2/4)]`.
+#[inline(always)]
+fn y0_small<const HW: bool>(x: f64) -> Approx {
+    y0_small_with::<HW>(x, log_half_x_gamma::<HW>(x))
+}
+
+/// `y0_small` given `(ln(x/2) + gamma, ln(x))`.
+#[inline(always)]
+fn y0_small_with<const HW: bool>(x: f64, logs: ((f64, f64), (f64, f64))) -> Approx {
+    let (l, lx) = logs;
+    if x < pow2(-40) {
+        // J_0(x) = 1 and S_0 = -x^2/4 to within 2^-82 relative.
+        let (hi, lo) = dd_mul::<HW>(TWO_OVER_PI_DD, l);
+        let err = hi.abs() * POW2_M64 + lx.0.abs() * POW2_M64;
+        return Approx { hi, lo, err };
     }
-    dd_mul::<HW>(amp, phase)
+    let j = j_table::<HW>(&J0_TAB, x);
+    let (th, tl) = quarter_square::<HW>(x);
+    let s = |k: usize| (f64::from_bits(Y0_S0[k][0]), f64::from_bits(Y0_S0[k][1]));
+    // S_0(t) = t (s_1 + t (s_2 + ...)), entry k - 1 holding s_k; t < 1 and
+    // |s_17| < 2^-94.
+    let mut q = s(15).0;
+    for k in (6..15).rev() {
+        q = mla::<HW>(q, th, s(k).0);
+    }
+    let (mut sh, mut sl) = (q, 0.0);
+    for k in (0..6).rev() {
+        let (ah, al) = s(k);
+        (sh, sl) = dd_horner_step::<HW>(ah, al, th, tl, sh, sl);
+    }
+    let sum = dd_mul::<HW>((sh, sl), (th, tl));
+    let lj = dd_mul::<HW>(l, (j.hi, j.lo));
+    let (hi, lo) = dd_mul::<HW>(TWO_OVER_PI_DD, dd_sub(lj, sum));
+    // The logarithm is accurate to about 2^-67 relative to ln(x).
+    let err = (lx.0.abs() + 0.125) * j.hi.abs() * POW2_M66
+        + (lj.0.abs() + sum.0.abs()) * POW2_M98
+        + l.0.abs() * j.err;
+    Approx { hi, lo, err }
 }
 
+/// `Y_1(x)` for `2^-600 <= x < 2`:
+/// `(2/pi) [(ln(x/2) + gamma) J_1(x) - 1/x - (x/4) T_1(x^2/4)]`.
 #[inline(always)]
-fn j0_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    if x < 16.0 {
-        let r = j0_series_dd::<HW>(x);
-        if r.0.abs() < 1e-6 {
-            return j0_series_td::<HW>(x);
-        }
-        r
+fn y1_small<const HW: bool>(x: f64) -> Approx {
+    if x < pow2(-54) {
+        // Y_1(x) = -2/(pi x) (1 + O(x^2 ln x)).
+        let (hi, lo) = dd_mul::<HW>(TWO_OVER_PI_DD, dd_recip::<HW>(-1.0, x));
+        return Approx {
+            hi,
+            lo,
+            err: hi.abs() * POW2_M98,
+        };
+    }
+    y1_small_with::<HW>(x, log_half_x_gamma::<HW>(x))
+}
+
+/// `y1_small` for `2^-54 <= x < 2` given `(ln(x/2) + gamma, ln(x))`.
+#[inline(always)]
+fn y1_small_with<const HW: bool>(x: f64, logs: ((f64, f64), (f64, f64))) -> Approx {
+    let (l, lx) = logs;
+    let j = j_table::<HW>(&J1_TAB, x);
+    let inv = dd_recip::<HW>(1.0, x);
+    let (th, tl) = quarter_square::<HW>(x);
+    let c = |k: usize| (f64::from_bits(Y1_T1[k][0]), f64::from_bits(Y1_T1[k][1]));
+    // T_1(t) = sum_k c_k t^k with t < 1 and |c_17| < 2^-90.
+    let mut q = c(16).0;
+    for k in (6..16).rev() {
+        q = mla::<HW>(q, th, c(k).0);
+    }
+    let (mut sh, mut sl) = (q, 0.0);
+    for k in (0..6).rev() {
+        let (ah, al) = c(k);
+        (sh, sl) = dd_horner_step::<HW>(ah, al, th, tl, sh, sl);
+    }
+    let qx = dd_mul_f64::<HW>((sh, sl), 0.25 * x);
+    let lj = dd_mul::<HW>(l, (j.hi, j.lo));
+    let total = dd_sub(dd_sub(lj, inv), qx);
+    let (hi, lo) = dd_mul::<HW>(TWO_OVER_PI_DD, total);
+    let err = (lx.0.abs() + 0.125) * j.hi.abs() * POW2_M66
+        + (lj.0.abs() + inv.0 + qx.0.abs()) * POW2_M98
+        + l.0.abs() * j.err;
+    Approx { hi, lo, err }
+}
+
+/// `J_0(x)` for `2^-28 <= x < inf`.
+#[inline(always)]
+fn j0_approx<const HW: bool>(x: f64) -> Approx {
+    if x < 38.0 {
+        j_table::<HW>(&J0_TAB, x)
+    } else {
+        hankel01::<HW, false, false>(x)
+    }
+}
+
+/// `J_1(x)` for `2^-28 <= x < inf`.
+#[inline(always)]
+fn j1_approx<const HW: bool>(x: f64) -> Approx {
+    if x < 38.0 {
+        j_table::<HW>(&J1_TAB, x)
+    } else {
+        hankel01::<HW, true, false>(x)
+    }
+}
+
+/// `Y_0(x)` for `0 < x < inf` (normal or subnormal).
+#[inline(always)]
+fn y0_approx<const HW: bool>(x: f64) -> Approx {
+    if x < 2.0 {
+        y0_small::<HW>(x)
     } else if x < 38.0 {
-        j0_series_td::<HW>(x)
+        y_table::<HW>(&Y0_TAB, x)
     } else {
-        asymp_dd::<HW, false>(0.0, 112, x)
+        hankel01::<HW, false, true>(x)
     }
 }
 
+/// `Y_1(x)` for `2^-600 <= x < inf`.
 #[inline(always)]
-fn y0_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    if x < 16.0 {
-        let r = y0_series_dd::<HW>(x);
-        if r.0.abs() < 1e-6 {
-            return y0_series_td::<HW>(x);
-        }
-        r
+fn y1_approx<const HW: bool>(x: f64) -> Approx {
+    if x < 2.0 {
+        y1_small::<HW>(x)
     } else if x < 38.0 {
-        y0_series_td::<HW>(x)
+        y_table::<HW>(&Y1_TAB, x)
     } else {
-        asymp_dd::<HW, true>(0.0, 112, x)
+        hankel01::<HW, true, true>(x)
     }
 }
 
-#[inline(always)]
-fn j1_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    if x < 16.0 {
-        let r = j1_series_dd::<HW>(x);
-        if r.0.abs() < 1e-6 && x > 1e-5 {
-            return j1_series_td::<HW>(x);
-        }
-        r
-    } else if x < 38.0 {
-        j1_series_td::<HW>(x)
-    } else {
-        asymp_dd::<HW, false>(4.0, 80, x)
-    }
-}
-
-#[inline(always)]
-fn y1_dd<const HW: bool>(x: f64) -> (f64, f64) {
-    if x < 16.0 {
-        let r = y1_series_dd::<HW>(x);
-        if r.0.abs() < 1e-6 {
-            return y1_series_td::<HW>(x);
-        }
-        r
-    } else if x < 38.0 {
-        y1_series_td::<HW>(x)
-    } else {
-        asymp_dd::<HW, true>(4.0, 80, x)
-    }
-}
-
-// ---- Fast Ziv-guarded f64 paths for |x| <= 2 and |x| >= 38 ----
-
-#[inline(always)]
-fn eval_j0_fast_poly<const HW: bool>(t: f64) -> f64 {
-    let p = mla::<HW>(t, J0_C12, J0_C11);
-    let p = mla::<HW>(t, p, J0_C10);
-    let p = mla::<HW>(t, p, J0_C9);
-    let p = mla::<HW>(t, p, J0_C8);
-    let p = mla::<HW>(t, p, J0_C7);
-    let p = mla::<HW>(t, p, J0_C6);
-    let p = mla::<HW>(t, p, J0_C5);
-    let p = mla::<HW>(t, p, J0_C4);
-    let p = mla::<HW>(t, p, J0_C3);
-    mla::<HW>(t, p, J0_C2)
-}
-
-#[inline(always)]
-fn eval_j1_fast_poly<const HW: bool>(t: f64) -> f64 {
-    let p = mla::<HW>(t, J1_C11, J1_C10);
-    let p = mla::<HW>(t, p, J1_C9);
-    let p = mla::<HW>(t, p, J1_C8);
-    let p = mla::<HW>(t, p, J1_C7);
-    let p = mla::<HW>(t, p, J1_C6);
-    let p = mla::<HW>(t, p, J1_C5);
-    let p = mla::<HW>(t, p, J1_C4);
-    let p = mla::<HW>(t, p, J1_C3);
-    let p = mla::<HW>(t, p, J1_C2);
-    mla::<HW>(t, p, J1_C1)
-}
-
-#[inline(always)]
-fn eval_hankel_fast<const HW: bool>(x: f64, cp: &[f64; 7], cq: &[f64; 6]) -> (f64, f64) {
-    let inv_8x = 0.125 / x;
-    let w = inv_8x * inv_8x;
-    let p = mla::<HW>(w, cp[6], cp[5]);
-    let p = mla::<HW>(w, p, cp[4]);
-    let p = mla::<HW>(w, p, cp[3]);
-    let p = mla::<HW>(w, p, cp[2]);
-    let p = mla::<HW>(w, p, cp[1]);
-    let p = mla::<HW>(w, p, cp[0]);
-
-    let q = mla::<HW>(w, cq[5], cq[4]);
-    let q = mla::<HW>(w, q, cq[3]);
-    let q = mla::<HW>(w, q, cq[2]);
-    let q = mla::<HW>(w, q, cq[1]);
-    let q = mla::<HW>(w, q, cq[0]);
-    (p, inv_8x * q)
-}
-
-#[inline(always)]
-fn asymp_fast_try<const HW: bool, const IS_Y: bool>(
-    x: f64,
-    k_shift: usize,
-    cp: &[f64; 7],
-    cq: &[f64; 6],
-) -> Option<f64> {
-    let (sin_t, cos_t) = reduce_and_sincos_shifted_dd::<HW>(x, k_shift);
-    let (p, q) = if x >= f64::from_bits(0x4700_0000_0000_0000) {
-        (1.0, 0.0)
-    } else {
-        eval_hankel_fast::<HW>(x, cp, cq)
-    };
-    let phase = if IS_Y {
-        mla::<HW>(p, sin_t.0, q * cos_t.0)
-    } else {
-        mla::<HW>(p, cos_t.0, -q * sin_t.0)
-    };
-    let amp = SQRT_2_OVER_PI_DD.0 / sqrt(x);
-    let y = amp * phase;
-    let mag = amp * (p.abs() + q.abs());
-    let err = 1e-13 * mag;
-    if ziv_ok(y, err) { Some(y) } else { None }
-}
-
-// ---- Public entry points: j0, y0, j1, y1, jn, yn ----
+// ---- Public entry points: j0, y0, j1, y1 ----
 
 #[inline(always)]
 fn j0_impl<const HW: bool>(x: f64) -> f64 {
@@ -931,22 +957,16 @@ fn j0_impl<const HW: bool>(x: f64) -> f64 {
         return round_tiny(1.0, -1.0);
     }
     let ax_f = f64::from_bits(ax);
-    if ax <= 0x4000_0000_0000_0000 {
-        // |x| <= 2.0: fast Taylor polynomial with Ziv rounding-boundary check.
-        let hx = 0.5 * ax_f;
-        let t = hx * hx;
-        let p = eval_j0_fast_poly::<HW>(t);
-        let y = (1.0 - t) + t * t * p;
-        if ziv_ok(y, 1e-14) {
-            return y;
-        }
-    } else if ax >= 0x4043_0000_0000_0000 {
-        // |x| >= 38.0: fast Hankel asymptotic with Ziv check.
-        if let Some(y) = asymp_fast_try::<HW, false>(ax_f, 112, &H_P0, &H_Q0) {
-            return y;
-        }
+    if let Some(r) = ziv_round(j0_approx::<HW>(ax_f)) {
+        return r;
     }
-    let (hi, lo) = j0_dd::<HW>(ax_f);
+    j0_slow::<HW>(ax_f)
+}
+
+#[cold]
+#[inline(never)]
+fn j0_slow<const HW: bool>(x: f64) -> f64 {
+    let (hi, lo) = j0_td::<HW>(x);
     hi + lo
 }
 
@@ -981,42 +1001,22 @@ fn y0_impl<const HW: bool>(x: f64) -> f64 {
     if bits >> 63 != 0 {
         return domain_nan(x);
     }
-    if ax < 0x3c90_0000_0000_0000 {
-        // x < 2^-54: J_0(x) = 1 + O(x^2), h_sum = O(x^2).
-        let log_x = ln_dd_106::<HW>(x);
-        let lhg = dd_add(dd_sub(log_x, LN2_DD), EULER_GAMMA_DD);
-        let (hi, lo) = dd_mul::<HW>(TWO_OVER_PI_DD, lhg);
-        return hi + lo;
+    if let Some(r) = ziv_round(y0_approx::<HW>(x)) {
+        return r;
     }
-    if ax <= 0x4000_0000_0000_0000 {
-        // 2^-54 <= x <= 2.0: fast Taylor + ln(x) with Ziv check (catches root at 0.893577).
-        let hx = 0.5 * x;
-        let t = hx * hx;
-        let j0_v = (1.0 - t) + t * t * eval_j0_fast_poly::<HW>(t);
-        let hs = mla::<HW>(t, Y0_H12, Y0_H11);
-        let hs = mla::<HW>(t, hs, Y0_H10);
-        let hs = mla::<HW>(t, hs, Y0_H9);
-        let hs = mla::<HW>(t, hs, Y0_H8);
-        let hs = mla::<HW>(t, hs, Y0_H7);
-        let hs = mla::<HW>(t, hs, Y0_H6);
-        let hs = mla::<HW>(t, hs, Y0_H5);
-        let hs = mla::<HW>(t, hs, Y0_H4);
-        let hs = mla::<HW>(t, hs, Y0_H3);
-        let hs = mla::<HW>(t, hs, Y0_H2);
-        let hs = t * mla::<HW>(t, hs, Y0_H1);
-        let lhg = (ln(x) - LN2_DD.0) + EULER_GAMMA_DD.0;
-        let t1 = lhg * j0_v;
-        let y = TWO_OVER_PI_DD.0 * (t1 - hs);
-        let err = 1e-13 * (t1.abs() + hs.abs() + 1.0);
-        if ziv_ok(y, err) {
-            return y;
-        }
-    } else if ax >= 0x4043_0000_0000_0000 {
-        if let Some(y) = asymp_fast_try::<HW, true>(x, 112, &H_P0, &H_Q0) {
-            return y;
-        }
+    y0_slow::<HW>(x)
+}
+
+#[cold]
+#[inline(never)]
+fn y0_slow<const HW: bool>(x: f64) -> f64 {
+    if x < pow2(-54) {
+        // J_0(x) = 1 and the series vanish to 2^-108 relative.
+        let lhg = td_add(td_sub(ln_td::<HW>(x), LN2_TD), EULER_GAMMA_TD);
+        let r = td_mul::<HW>(TWO_OVER_PI_TD, lhg);
+        return r.0 + (r.1 + r.2);
     }
-    let (hi, lo) = y0_dd::<HW>(x);
+    let (hi, lo) = y0_td::<HW>(x);
     hi + lo
 }
 
@@ -1041,7 +1041,8 @@ fn j1_impl<const HW: bool>(x: f64) -> f64 {
     let ax = bits & !SIGN_BIT;
     if ax >= EXP_MASK {
         if ax == EXP_MASK {
-            return 0.0;
+            // glibc returns 1/x: -0.0 at -inf.
+            return if bits >> 63 != 0 { -0.0 } else { 0.0 };
         }
         return x + x;
     }
@@ -1050,33 +1051,31 @@ fn j1_impl<const HW: bool>(x: f64) -> f64 {
     }
     if ax < 0x3e30_0000_0000_0000 {
         // |x| < 2^-28: J_1(x) = x/2 * (1 - x^2/8 + ...), magnitude strictly below |x|/2.
-        let half = 0.5 * x;
-        if half == 0.0 {
-            return super::underflow(bits >> 63 != 0);
+        if ax < 2 * f64::MIN_POSITIVE.to_bits() && ax & 1 != 0 {
+            // x/2 is not representable: the result lies just inside the
+            // midpoint of two subnormals, so it rounds to the inner one
+            // unless the mode rounds away from zero (one rounding, not a
+            // rounded half rounded again).
+            let neg = bits >> 63 != 0;
+            let away = super::arch::rounding_mode().rounds_away(neg);
+            super::utils::raise_underflow();
+            return f64::from_bits((bits & SIGN_BIT) | ((ax >> 1) + u64::from(away)));
         }
+        let half = 0.5 * x;
         return round_tiny(half, -half);
     }
     let neg = bits >> 63 != 0;
     let ax_f = f64::from_bits(ax);
-    if ax <= 0x4000_0000_0000_0000 {
-        let hx = 0.5 * x;
-        let t = hx * hx;
-        let y = hx * (1.0 + t * eval_j1_fast_poly::<HW>(t));
-        if ziv_ok(y, 1e-14 * hx.abs()) {
-            return y;
-        }
-    } else if ax >= 0x4043_0000_0000_0000 {
-        if let Some(y) = asymp_fast_try::<HW, false>(ax_f, 80, &H_P1, &H_Q1) {
-            // Re-check Ziv on signed value so directed rounding direction matches.
-            let ys = if neg { -y } else { y };
-            let err = 1e-13 * (SQRT_2_OVER_PI_DD.0 / sqrt(ax_f));
-            if ziv_ok(ys, err) {
-                return ys;
-            }
-        }
+    if let Some(r) = ziv_round(j1_approx::<HW>(ax_f).neg_if(neg)) {
+        return r;
     }
-    let (hi, lo) = j1_dd::<HW>(ax_f);
-    let (hi, lo) = if neg { (-hi, -lo) } else { (hi, lo) };
+    j1_slow::<HW>(ax_f, neg)
+}
+
+#[cold]
+#[inline(never)]
+fn j1_slow<const HW: bool>(ax: f64, neg: bool) -> f64 {
+    let (hi, lo) = apply_dd_sign(j1_td::<HW>(ax), neg);
     hi + lo
 }
 
@@ -1113,7 +1112,7 @@ fn y1_signed_impl<const HW: bool>(x: f64, negate: bool) -> f64 {
     }
     if ax < 0x3c90_0000_0000_0000 {
         // x < 2^-54: Y_1(x) = -2/(pi*x) * (1 + O(x^2 ln x)).
-        // Scale x by 2^100 so dd_div never overflows split_26 in soft-fma for x ~ 1e-308.
+        // Scale x by 2^100 so the quotient never overflows before the final step.
         let xs = x * TWO_POW_100;
         let num = if negate {
             TWO_OVER_PI_DD
@@ -1127,36 +1126,16 @@ fn y1_signed_impl<const HW: bool>(x: f64, negate: bool) -> f64 {
         }
         return hi_s + q.1 * TWO_POW_100;
     }
-    if !negate && ax <= 0x4000_0000_0000_0000 {
-        let hx = 0.5 * x;
-        let t = hx * hx;
-        let j1_v = hx * (1.0 + t * eval_j1_fast_poly::<HW>(t));
-        let hs = mla::<HW>(t, Y1_H11, Y1_H10);
-        let hs = mla::<HW>(t, hs, Y1_H9);
-        let hs = mla::<HW>(t, hs, Y1_H8);
-        let hs = mla::<HW>(t, hs, Y1_H7);
-        let hs = mla::<HW>(t, hs, Y1_H6);
-        let hs = mla::<HW>(t, hs, Y1_H5);
-        let hs = mla::<HW>(t, hs, Y1_H4);
-        let hs = mla::<HW>(t, hs, Y1_H3);
-        let hs = mla::<HW>(t, hs, Y1_H2);
-        let hs = mla::<HW>(t, hs, Y1_H1);
-        let hs = 0.5 * hx * mla::<HW>(t, hs, Y1_H0);
-        let lhg = (ln(x) - LN2_DD.0) + EULER_GAMMA_DD.0;
-        let t1 = lhg * j1_v;
-        let inv_x = 1.0 / x;
-        let y = TWO_OVER_PI_DD.0 * ((t1 - inv_x) - hs);
-        let err = 1e-13 * (t1.abs() + inv_x + hs.abs());
-        if ziv_ok(y, err) {
-            return y;
-        }
-    } else if !negate && ax >= 0x4043_0000_0000_0000 {
-        if let Some(y) = asymp_fast_try::<HW, true>(x, 80, &H_P1, &H_Q1) {
-            return y;
-        }
+    if let Some(r) = ziv_round(y1_approx::<HW>(x).neg_if(negate)) {
+        return r;
     }
-    let (hi, lo) = y1_dd::<HW>(x);
-    let (hi, lo) = if negate { (-hi, -lo) } else { (hi, lo) };
+    y1_slow::<HW>(x, negate)
+}
+
+#[cold]
+#[inline(never)]
+fn y1_slow<const HW: bool>(x: f64, negate: bool) -> f64 {
+    let (hi, lo) = apply_dd_sign(y1_td::<HW>(x), negate);
     hi + lo
 }
 
@@ -1188,13 +1167,125 @@ pub fn y1(x: f64) -> f64 {
 fn debye_exponent(nf: f64, x: f64) -> f64 {
     let r = x / nf;
     let s = sqrt((1.0 - r) * (1.0 + r));
-    nf * (s - ln((1.0 + s) / r))
+    // ln((1 + s) / r) = ln((1 + s) n) - ln(x) without forming (1 + s) / r,
+    // which overflows (raising OVERFLOW) for subnormal x; (1 + s) n <= 2^32.
+    nf * (s - (ln((1.0 + s) * nf) - ln(x)))
 }
 
 #[inline(always)]
 fn apply_dd_sign(v: (f64, f64), neg: bool) -> (f64, f64) {
     if neg { (-v.0, -v.1) } else { v }
 }
+
+/// Rescaling of a three-term recurrence whose current value `b` passed 2^256:
+/// multiply everything by 2^-e with 2^e <= |b| < 2^(e+1). Callers keep
+/// |b| < 2^256 * 2^632 (|2k/x| < 2^632 for x >= 2^-600), so 257 <= e <= 888;
+/// parts below 2^(e-960) (at most 2^-960 relative) are flushed to zero rather
+/// than underflowing.
+struct Rescale {
+    e: i32,
+    s: f64,
+    floor: f64,
+}
+
+impl Rescale {
+    #[inline(always)]
+    fn new(b: f64) -> Self {
+        let e = ((b.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        Rescale {
+            e,
+            s: pow2(-e),
+            floor: pow2(e - 960),
+        }
+    }
+
+    /// Select before multiplying, so no underflowing product is formed even
+    /// if the compiler evaluates both arms.
+    #[inline(always)]
+    fn apply(&self, v: f64) -> f64 {
+        (if v.abs() < self.floor { 0.0 } else { v }) * self.s
+    }
+}
+
+/// Runs `C_{k+1} = (2k/x) C_k - C_{k-1}` from `(C_0, C_1)` to `C_n` (`n >= 2`,
+/// `x >= 2^-600`) in double-double, keeping `|C_k|` below 2^256 by rescaling (the
+/// returned exponent `scale` means the true value is `result * 2^scale`).
+///
+/// Error bound: an error `e_0` in `C_0` reaches `C_n` multiplied by `A_n`,
+/// the solution of the same recurrence from `(1, 0)` (and `e_1` by `B_n`,
+/// from `(0, 1)`); both are run alongside in `f64`. Rounding errors of about
+/// 2^-104 per step are bounded the same way.
+#[inline(always)]
+fn recur_up<const HW: bool>(c0: Approx, c1: Approx, n: u32, x: f64) -> (Approx, i32) {
+    let inv_x = dd_recip::<HW>(2.0, x);
+    let mut a = (c0.hi, c0.lo);
+    let mut b = (c1.hi, c1.lo);
+    let (mut pa, mut pb) = (1.0f64, 0.0f64);
+    let (mut qa, mut qb) = (0.0f64, 1.0f64);
+    let mut big = c0.hi.abs().max(c1.hi.abs());
+    let mut scale = 0i32;
+    for k in 1..n {
+        if b.0.abs() > TWO_POW_256 {
+            let r = Rescale::new(b.0);
+            a = (r.apply(a.0), r.apply(a.1));
+            b = (r.apply(b.0), r.apply(b.1));
+            pa = r.apply(pa);
+            pb = r.apply(pb);
+            qa = r.apply(qa);
+            qb = r.apply(qb);
+            big = r.apply(big);
+            scale += r.e;
+        }
+        let f = dd_mul_f64::<HW>(inv_x, f64::from(k));
+        let next = dd_sub(dd_mul::<HW>(b, f), a);
+        let np = mla::<HW>(pb, f.0, -pa);
+        pa = pb;
+        pb = np;
+        let nq = mla::<HW>(qb, f.0, -qa);
+        qa = qb;
+        qb = nq;
+        a = b;
+        b = next;
+        big = big.max(b.0.abs());
+    }
+    // Rounding errors (about 2^-104 relative per step) injected at step k are
+    // amplified like the initial errors; for the growing solution (Y_n) they
+    // stay relative to |C_n| <= big, and while oscillating (J_n, n <= x) the
+    // amplification |A_n| + |B_n| is O(1). Capping it keeps the bound finite
+    // for Y_n, where the cap is never reached relative to big.
+    // Clamped below so that the products cannot underflow.
+    let (pb, qb) = (pb.abs().max(pow2(-500)), qb.abs().max(pow2(-500)));
+    let growth = (pb + qb).min(pow2(20));
+    let err = c0.err * pb + c1.err * qb + f64::from(n) * POW2_M96 * big * (1.0 + growth);
+    (
+        Approx {
+            hi: b.0,
+            lo: b.1,
+            err,
+        },
+        scale,
+    )
+}
+
+/// Rounds `a * 2^scale` (`scale >= 0`) in the active mode, handling overflow;
+/// `None` if Ziv's test fails. After a rescale `|a| >= 1`, so the result
+/// is far above the subnormal range and scaling it by `2^scale` is exact.
+#[inline(always)]
+fn finish_scaled(a: Approx, scale: i32) -> Option<f64> {
+    if scale == 0 {
+        return ziv_round(a);
+    }
+    // |result| >= 2^(scale - 300): overflow once that passes 2^1024.
+    if scale >= 1324 {
+        return Some(super::overflow(a.hi < 0.0));
+    }
+    // scalbn returns the overflow result (in the active mode) past the range.
+    Some(scalbn(ziv_round(a)?, scale))
+}
+
+/// Orders from which the forward recurrences skip the fast seeds (see
+/// `jn_impl`).
+const FAST_RECURRENCE_LIMIT: u32 = 1 << 20;
 
 #[inline(always)]
 fn jn_impl<const HW: bool>(n: i32, x: f64) -> f64 {
@@ -1217,141 +1308,262 @@ fn jn_impl<const HW: bool>(n: i32, x: f64) -> f64 {
         };
         return j1_impl::<HW>(arg);
     }
-    if ax == EXP_MASK {
-        return 0.0;
-    }
-    if ax == 0 {
+    if ax == EXP_MASK || ax == 0 {
+        // glibc: (-1)^n-signed zero (J(-n, x) = J(n, -x)).
         return if sign_out { -0.0 } else { 0.0 };
     }
 
     let ax_f = f64::from_bits(ax);
     let nf = f64::from(n_abs);
 
-    // O(1) Debye early-underflow check for large n > x:
-    // J_n(x) < exp(debye_exponent(n, x)), so < -760 guarantees strict subnormal underflow (< 2^-1096).
-    if n_abs > 64 && ax_f < nf && debye_exponent(nf, ax_f) < -760.0 {
+    // O(1) Debye early-underflow check for n > x: J_n(x) < exp(debye_exponent(n, x)),
+    // so < -760 guarantees strict subnormal underflow (< 2^-1096). It is not
+    // needed for n <= 64 and x >= 2^-11, where J_n(x) >= 0.75 (x/2)^n / n!
+    // > 2^-1000. Past this check x > 2^-600, so 2n/x stays finite below.
+    if (n_abs > 64 || ax_f < pow2(-11)) && ax_f < nf && debye_exponent(nf, ax_f) < -760.0 {
         return super::underflow(sign_out);
     }
 
-    // Small x < 1: power series in double-double.
-    if ax_f < 1.0 {
-        let mut term = (1.0, 0.0);
-        let half = (0.5 * ax_f, 0.0);
-        for i in 1..=n_abs {
-            term = dd_mul::<HW>(term, half);
-            term = dd_div::<HW>(term, (f64::from(i), 0.0));
-            if term.0 == 0.0 {
-                return super::underflow(sign_out);
-            }
-        }
-        let mut sum = term;
-        let hx = 0.5 * ax_f;
-        let q = -hx * hx;
-        let qe = -mul_err::<HW>(hx, hx, -q);
-        let q_dd = (q, qe);
-        let mut k = 1u32;
-        while k < 64 {
-            let denom = f64::from(k) * (nf + f64::from(k));
-            term = dd_mul::<HW>(term, q_dd);
-            term = dd_div::<HW>(term, (denom, 0.0));
-            sum = dd_add(sum, term);
-            if term.0.abs() <= sum.0.abs() * 1e-31 {
-                break;
-            }
-            k += 1;
-        }
-        let (hi, lo) = apply_dd_sign(sum, sign_out);
-        let out = hi + lo;
-        if out == 0.0 {
-            return super::underflow(sign_out);
-        }
-        return out;
-    }
-
-    // Asymptotic O(1) path when x >= 38 and x >> n^2 (Hankel converges rapidly in <= 32 terms),
+    // Asymptotic O(1) path when x >= 38 and x >> n^2 (Hankel converges rapidly),
     // or x >= 2^302 (leading term exact to >106 bits for all i32 orders).
     if ax >= 0x52d0_0000_0000_0000 || (ax_f >= 38.0 && ax_f > 16.0 * nf * nf) {
-        let shift = (128u32.wrapping_sub((32 * (n_abs & 3) + 16) & 127)) as usize;
-        let mu = 4.0 * nf * nf;
-        let (hi, lo) = apply_dd_sign(asymp_dd::<HW, false>(mu, shift, ax_f), sign_out);
-        return hi + lo;
+        if let Some(r) = ziv_round(hankel_general::<HW, false>(n_abs, ax_f).neg_if(sign_out)) {
+            return r;
+        }
+        return asymp_slow::<HW, false>(n_abs, ax_f, sign_out);
     }
 
     if nf <= ax_f {
-        // Stable forward recurrence in double-double.
-        let inv_x = dd_div::<HW>((2.0, 0.0), (ax_f, 0.0));
-        let mut a = j0_dd::<HW>(ax_f);
-        let mut b = j1_dd::<HW>(ax_f);
-        for i in 1..n_abs {
-            let factor = dd_mul_f64::<HW>(inv_x, f64::from(i));
-            let next = dd_sub(dd_mul::<HW>(b, factor), a);
-            a = b;
-            b = next;
+        // Forward recurrence (stable while k < x). Its error bound grows
+        // with n and rarely passes the rounding test for a huge order, so
+        // those go straight to the accurate seeds instead of recurring twice.
+        if n_abs < FAST_RECURRENCE_LIMIT {
+            let (j0s, j1s) = if ax_f < 38.0 {
+                (j0_approx::<HW>(ax_f), j1_approx::<HW>(ax_f))
+            } else {
+                hankel01_pair::<HW, false>(ax_f)
+            };
+            let (a, _) = recur_up::<HW>(j0s, j1s, n_abs, ax_f);
+            if let Some(r) = ziv_round(a.neg_if(sign_out)) {
+                return r;
+            }
         }
-        let (hi, lo) = apply_dd_sign(b, sign_out);
-        hi + lo
-    } else {
-        // Miller's backward recurrence for n > x in double-double.
-        let w = 2.0 * nf / ax_f;
-        let h = 2.0 / ax_f;
+        return jn_forward_slow::<HW>(n_abs, ax_f, sign_out);
+    }
+    if n_abs <= 22 && ax_f <= 2.0 && ax_f >= pow2(-11) {
+        if let Some(r) = ziv_round(jn_series_small::<HW>(n_abs, ax_f).neg_if(sign_out)) {
+            return r;
+        }
+    }
+    jn_miller::<HW>(n_abs, ax_f, sign_out)
+}
+
+/// `x - n pi/2 - pi/4` as steps of `pi / 64` to add to `x` (mod 128).
+#[inline(always)]
+fn hankel_shift(n_abs: u32) -> usize {
+    (112 - 32 * (n_abs & 3)) as usize
+}
+
+#[cold]
+#[inline(never)]
+fn asymp_slow<const HW: bool, const IS_Y: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
+    let two_n = 2.0 * f64::from(n_abs);
+    let (hi, lo) = apply_dd_sign(
+        asymp_td::<HW, IS_Y>(two_n, hankel_shift(n_abs), x),
+        sign_out,
+    );
+    hi + lo
+}
+
+#[cold]
+#[inline(never)]
+fn jn_forward_slow<const HW: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
+    let (a, _) = recur_up::<HW>(
+        Approx::exact(j0_td::<HW>(x)),
+        Approx::exact(j1_td::<HW>(x)),
+        n_abs,
+        x,
+    );
+    let a = a.neg_if(sign_out);
+    a.hi + a.lo
+}
+
+/// `J_n(x)` for `2^-11 <= x <= 2` and `2 <= n <= 22` from the power series
+/// `(x/2)^n sum_k c_k t^k`, `t = x^2/4 <= 1`, with the MPFR coefficients
+/// `c_k = (-1)^k / (n! k! (n+1)...(n+k))`: the terms shrink by at least 3
+/// each and alternate without cancelling (the sum is at least 2/3 c_0), the
+/// first four in double-double, and the omitted terms are below 2^-80.
+#[inline(always)]
+fn jn_series_small<const HW: bool>(n_abs: u32, x: f64) -> Approx {
+    let row = &JN_SERIES[(n_abs - 2) as usize];
+    let c = |k: usize| (f64::from_bits(row[2 * k]), f64::from_bits(row[2 * k + 1]));
+    let (th, tl) = quarter_square::<HW>(x);
+    let mut q = c(14).0;
+    for k in (4..14).rev() {
+        q = mla::<HW>(q, th, c(k).0);
+    }
+    let (mut sh, mut sl) = (q, 0.0);
+    for k in (0..4).rev() {
+        let (ah, al) = c(k);
+        (sh, sl) = dd_horner_step::<HW>(ah, al, th, tl, sh, sl);
+    }
+    // (x/2)^n by binary powering (x/2 is exact for x >= 2^-1021).
+    let mut p = (1.0, 0.0);
+    let mut base = (0.5 * x, 0.0);
+    let mut e = n_abs;
+    loop {
+        if e & 1 != 0 {
+            p = dd_mul::<HW>(p, base);
+        }
+        e >>= 1;
+        if e == 0 {
+            break;
+        }
+        base = dd_mul::<HW>(base, base);
+    }
+    let (hi, lo) = dd_mul::<HW>(p, (sh, sl));
+    // f64 tail (|c_4 t^4| <= 2^-13 c_0) plus about 2^-100 per operation.
+    Approx {
+        hi,
+        lo,
+        err: hi.abs() * POW2_M64,
+    }
+}
+
+/// `J_n(x)` for `0 < x < n` by Miller's backward recurrence: from
+/// `(C_{M+1}, C_M) = (0, 1)` the recurrence picks out the minimal solution
+/// `J`, with relative contamination by `Y` of about `(J_M Y_n) / (Y_M J_n)`,
+/// below `1 / q_k^2 < 2^-130` for `M = n + k` once `q_k` (which grows like
+/// `Y_{n+k} / Y_n`) exceeds 10^20. The values are normalized by the larger of
+/// `J_0(x)`, `J_1(x)`. The caller has excluded underflowing results with the
+/// Debye bound, so `x > 2^-600`.
+#[inline(never)]
+fn jn_miller<const HW: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
+    let nf = f64::from(n_abs);
+    let w = 2.0 * nf / x;
+    let h = 2.0 / x;
+    let mut k = 1u32;
+    // For w >= 10^10 the first step already passes 10^20 (and for a tiny x
+    // the product w z would overflow).
+    if w < 1.0e10 {
         let mut z = w + h;
         let mut q0 = w;
         let mut q1 = w * z - 1.0;
-        let mut k = 1u32;
-        while q1 < 1.0e32 {
+        while q1 < 1.0e20 {
             k += 1;
             z += h;
             let tmp = z * q1 - q0;
             q0 = q1;
             q1 = tmp;
         }
+    }
+    // For a tiny x, starting three orders up puts the truncation (x^6) far
+    // below the x^2 terms that decide the rounding (see `tiny_result`).
+    let tiny = x < pow2(-28);
+    let m = n_abs + if tiny { k.max(3) } else { k };
 
-        // Continued fraction for J_{n+1}(x) / J_n(x) in double-double.
-        let inv_x = dd_div::<HW>((2.0, 0.0), (ax_f, 0.0));
-        let mut t = (0.0, 0.0);
-        for i in (0..=k).rev() {
-            let d = dd_sub(dd_mul_f64::<HW>(inv_x, nf + f64::from(i)), t);
-            t = dd_div::<HW>((1.0, 0.0), d);
+    let inv_x = dd_recip::<HW>(2.0, x);
+    let mut a: (f64, f64) = (0.0, 0.0);
+    let mut b: (f64, f64) = (1.0, 0.0);
+    // Computed C_i = true C_i * 2^-scale (scale at the time of computation).
+    let mut scale = 0i32;
+    let (mut cn, mut cn_scale) = ((0.0, 0.0), 0i32);
+    for i in (1..=m).rev() {
+        if b.0.abs() > TWO_POW_256 {
+            let r = Rescale::new(b.0);
+            a = (r.apply(a.0), r.apply(a.1));
+            b = (r.apply(b.0), r.apply(b.1));
+            scale += r.e;
         }
-
-        let mut a = t;
-        let mut b = (1.0, 0.0);
-        let mut scale_exp = 0i32;
-
-        for i in (1..n_abs).rev() {
-            let factor = dd_mul_f64::<HW>(inv_x, f64::from(i));
-            let next = dd_sub(dd_mul::<HW>(b, factor), a);
-            a = b;
-            b = next;
-            if b.0.abs() > TWO_POW_500 {
-                a = (a.0 * TWO_POW_NEG_500, a.1 * TWO_POW_NEG_500);
-                b = (b.0 * TWO_POW_NEG_500, b.1 * TWO_POW_NEG_500);
-                scale_exp += 500;
-                if scale_exp > 1200 {
-                    return super::underflow(sign_out);
-                }
+        // C_{i-1} = (2i/x) C_i - C_{i+1}.
+        let f = dd_mul_f64::<HW>(inv_x, f64::from(i));
+        let next = dd_sub(dd_mul::<HW>(b, f), a);
+        a = b;
+        b = next;
+        if i - 1 == n_abs {
+            (cn, cn_scale) = (b, scale);
+        }
+    }
+    // b ~ J_0 and a ~ J_1 (with the same scale): J_n = J_0 cn / b * 2^-shift.
+    let shift = scale - cn_scale;
+    let (z0, w0) = if tiny {
+        // J_0 = 1 - x^2/4 to within x^4/64 < 2^-118 (J_0, the larger, is
+        // the seed used); J_1 = x/2 to within 2^-56.
+        let hx = 0.5 * x;
+        (
+            Approx {
+                hi: 1.0,
+                lo: if x > TWO_POW_NEG_500 { -(hx * hx) } else { 0.0 },
+                err: pow2(-100),
+            },
+            Approx {
+                hi: 0.5 * x,
+                lo: 0.0,
+                err: 0.5 * x * pow2(-56),
+            },
+        )
+    } else {
+        // J_1 is only needed when J_0 is small (then they cannot both be).
+        let z0 = j0_approx::<HW>(x);
+        let w0 = if z0.hi.abs() >= 0.25 {
+            Approx::exact((0.0, 0.0))
+        } else {
+            j1_approx::<HW>(x)
+        };
+        (z0, w0)
+    };
+    let use_j0 = z0.hi.abs() >= w0.hi.abs();
+    let (seed, den) = if use_j0 { (z0, b) } else { (w0, a) };
+    let ratio = dd_div::<HW>(dd_mul::<HW>(cn, (seed.hi, seed.lo)), den);
+    let (hi, lo) = apply_dd_sign(ratio, sign_out);
+    // The rounded value for a tiny x. The recurrence gives L = (x/2)^n / n!
+    // to 2^-90, and J_n(x) = L (1 - x^2 / (4n + 4) + ...) lies just inside
+    // it, by less than 2^-58. L is often representable (x^2/8, say), and
+    // then only the noise of `hi + lo` would decide a directed rounding:
+    // if `hi + lo` is within that noise of a representable value, round
+    // from just inside that value instead. The result is on the right side
+    // of L then, and below one ulp in any case.
+    let tiny_result = || {
+        let noise = hi.abs() * (f64::from(m) * POW2_M96);
+        let bits = hi.to_bits();
+        for c in [hi, f64::from_bits(bits + 1), f64::from_bits(bits - 1)] {
+            if ((hi - c) + lo).abs() <= noise {
+                return c - c * POW2_M96;
             }
         }
-        let z0 = j0_dd::<HW>(ax_f);
-        let w0 = j1_dd::<HW>(ax_f);
-        let ratio = if z0.0.abs() >= w0.0.abs() {
-            dd_div::<HW>(dd_mul::<HW>(t, z0), b)
-        } else {
-            dd_div::<HW>(dd_mul::<HW>(t, w0), a)
+        hi + lo
+    };
+    // Normal results scale exactly; Ziv's test then applies.
+    if shift == 0 || (shift < 900 && hi.abs() >= pow2(shift - 900)) {
+        let rel = seed.err / seed.hi.abs() + f64::from(m) * POW2_M96;
+        let approx = Approx {
+            hi,
+            lo,
+            err: hi.abs() * rel,
         };
-        let (hi, lo) = apply_dd_sign(ratio, sign_out);
-        let mut out = if scale_exp != 0 {
-            let s_hi = scalbn(hi, -scale_exp);
-            let s_lo = scalbn(lo, -scale_exp);
-            s_hi + s_lo
-        } else {
-            hi + lo
+        let r = match ziv_round(approx) {
+            Some(r) => r,
+            None if tiny => tiny_result(),
+            None => {
+                let accurate = if use_j0 {
+                    j0_td::<HW>(x)
+                } else {
+                    j1_td::<HW>(x)
+                };
+                let (h2, l2) =
+                    apply_dd_sign(dd_div::<HW>(dd_mul::<HW>(cn, accurate), den), sign_out);
+                h2 + l2
+            }
         };
-        if out == 0.0 {
-            out = super::underflow(sign_out);
-        }
-        out
+        return if shift == 0 { r } else { scalbn(r, -shift) };
     }
+    // Deep underflow: one rounding from the 53-bit value to the subnormal grid.
+    let value = if tiny { tiny_result() } else { hi + lo };
+    let out = scalbn(value, -shift.min(2000));
+    if out == 0.0 {
+        return super::underflow(sign_out);
+    }
+    out
 }
 
 #[cfg(any(
@@ -1397,6 +1609,12 @@ fn yn_impl<const HW: bool>(n: i32, x: f64) -> f64 {
 
     let nf = f64::from(n_abs);
 
+    // Y_n(x) ~ -(n-1)!/pi (2/x)^n for small x: |Y_n(x)| > 2^1200 / pi for
+    // n >= 2 and x < 2^-600.
+    if x < pow2(-600) {
+        return super::overflow(!sign_out);
+    }
+
     // O(1) Debye early-overflow check for large n > x:
     // |Y_n(x)| ~ exp(-debye_exponent(n, x)), so < -730 guarantees strict overflow (> 2^1053).
     if n_abs > 64 && x < nf && debye_exponent(nf, x) < -730.0 {
@@ -1405,35 +1623,49 @@ fn yn_impl<const HW: bool>(n: i32, x: f64) -> f64 {
 
     // Asymptotic O(1) path when x >= 2^302 or (x >= 38 and x > 16*n^2).
     if ax >= 0x52d0_0000_0000_0000 || (x >= 38.0 && x > 16.0 * nf * nf) {
-        let shift = (128u32.wrapping_sub((32 * (n_abs & 3) + 16) & 127)) as usize;
-        let mu = 4.0 * nf * nf;
-        let (hi, lo) = apply_dd_sign(asymp_dd::<HW, true>(mu, shift, x), sign_out);
-        return hi + lo;
+        if let Some(r) = ziv_round(hankel_general::<HW, true>(n_abs, x).neg_if(sign_out)) {
+            return r;
+        }
+        return asymp_slow::<HW, true>(n_abs, x, sign_out);
     }
 
-    // Forward recurrence in double-double (numerically stable for Y_n).
-    let inv_x = dd_div::<HW>((2.0, 0.0), (x, 0.0));
-    let mut a = y0_dd::<HW>(x);
-    let mut b = y1_dd::<HW>(x);
-    if !b.0.is_finite() {
-        return super::overflow(!sign_out);
-    }
-    for i in 1..n_abs {
-        let prev_neg = b.0 < 0.0;
-        let factor = dd_mul_f64::<HW>(inv_x, f64::from(i));
-        let next = dd_sub(dd_mul::<HW>(b, factor), a);
-        a = b;
-        b = next;
-        if !b.0.is_finite() {
-            return super::overflow(prev_neg ^ sign_out);
+    // Forward recurrence (numerically stable for Y_n).
+    if n_abs < FAST_RECURRENCE_LIMIT {
+        let (y0s, y1s) = if x < 2.0 && x >= pow2(-54) {
+            // Share the logarithm between both seeds.
+            let logs = log_half_x_gamma::<HW>(x);
+            (y0_small_with::<HW>(x, logs), y1_small_with::<HW>(x, logs))
+        } else if x < 38.0 {
+            (y0_approx::<HW>(x), y1_approx::<HW>(x))
+        } else {
+            hankel01_pair::<HW, true>(x)
+        };
+        let (a, scale) = recur_up::<HW>(y0s, y1s, n_abs, x);
+        if let Some(r) = finish_scaled(a.neg_if(sign_out), scale) {
+            return r;
         }
     }
-    let (hi, lo) = apply_dd_sign(b, sign_out);
-    let out = hi + lo;
-    if !out.is_finite() {
-        return super::overflow(hi < 0.0);
-    }
-    out
+    yn_forward_slow::<HW>(n_abs, x, sign_out)
+}
+
+#[cold]
+#[inline(never)]
+fn yn_forward_slow<const HW: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
+    // Below 2^-54 the fast seeds are already accurate to 2^-98.
+    let (y0s, y1s) = if x < pow2(-54) {
+        (y0_approx::<HW>(x), y1_approx::<HW>(x))
+    } else {
+        (Approx::exact(y0_td::<HW>(x)), Approx::exact(y1_td::<HW>(x)))
+    };
+    let (a, scale) = recur_up::<HW>(
+        Approx { err: 0.0, ..y0s },
+        Approx { err: 0.0, ..y1s },
+        n_abs,
+        x,
+    );
+    let a = a.neg_if(sign_out);
+    let r = a.hi + a.lo;
+    if scale == 0 { r } else { scalbn(r, scale) }
 }
 
 #[cfg(any(
@@ -1467,7 +1699,10 @@ mod tests {
         assert_eq!(j1(0.0).to_bits(), 0.0f64.to_bits());
         assert_eq!(j1(-0.0).to_bits(), (-0.0f64).to_bits());
         assert_eq!(j1(f64::INFINITY).to_bits(), 0.0f64.to_bits());
-        assert_eq!(j1(f64::NEG_INFINITY).to_bits(), 0.0f64.to_bits());
+        assert_eq!(j1(f64::NEG_INFINITY).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(jn(3, f64::NEG_INFINITY).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(jn(-3, f64::INFINITY).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(jn(-4, f64::NEG_INFINITY).to_bits(), 0.0f64.to_bits());
         assert!(j1(f64::NAN).is_nan());
         assert!(j1(f64::MAX).is_finite());
 
@@ -1500,6 +1735,440 @@ mod tests {
         assert_eq!(yn(-1, 0.0), f64::INFINITY);
         assert_eq!(yn(-2, 0.0), f64::NEG_INFINITY);
         assert_eq!(yn(-3, 0.0), f64::INFINITY);
+    }
+
+    /// Inputs that used to be misrounded (understated error bounds for the
+    /// small-argument `Y` and the Hankel kernels, an unchecked intermediate
+    /// tier), bit for bit against MPFR in every mode; uniform samples of
+    /// the ranges where those kernels run; and odd subnormal arguments of
+    /// `j1`, whose halving is inexact.
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn j01_y01_correctly_rounded_regressions() {
+        use crate::mpfr::Reference;
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box;
+        use rug::Float;
+        use rug::float::Round;
+
+        type Mp = fn(&mut Float, Round) -> core::cmp::Ordering;
+        let modes = [
+            (FE_TONEAREST, Round::Nearest),
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ];
+        let check = |name: &str, f: fn(f64) -> f64, mp: Mp, x: f64| {
+            let reference = Reference::unary(x, mp);
+            for (mode, round) in modes {
+                let got = with_rounding_mode(mode, || f(black_box(x)));
+                let want = reference.rounded(round);
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{name}({x:e}) [{:#018x}] mode {mode:#x}: {got:e} != {want:e}",
+                    x.to_bits()
+                );
+            }
+        };
+        let j0s = [54.14791542049019, 14.930937598114006];
+        let j1s = [
+            46.278611086173335,
+            13.3236870674073,
+            57.327525449415106,
+            38.47476625679725,
+        ];
+        let y0s = [1.1020932616154486, 40.32224703088026, 13.361102953130612];
+        let y1s = [1.1257196444314588, 41.356918088272614, 14.897424594373453];
+        for x in j0s {
+            check("j0", j0, Float::j0_round, x);
+        }
+        for x in j1s {
+            check("j1", j1, Float::j1_round, x);
+        }
+        for x in y0s {
+            check("y0", y0, Float::y0_round, x);
+        }
+        for x in y1s {
+            check("y1", y1, Float::y1_round, x);
+        }
+        for bits in [
+            1u64,
+            3,
+            7,
+            0x1001,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0001,
+        ] {
+            check("j1", j1, Float::j1_round, f64::from_bits(bits));
+            check("j1", j1, Float::j1_round, -f64::from_bits(bits));
+        }
+        let mut st = 0x2545_f491_4f6c_dd1du64;
+        for (lo, hi) in [(0.25, 2.0), (0.9, 1.3), (38.0, 60.0), (60.0, 1e4)] {
+            for _ in 0..1500 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let x = lo + (hi - lo) * ((st >> 11) as f64 / (1u64 << 53) as f64);
+                check("j0", j0, Float::j0_round, x);
+                check("j1", j1, Float::j1_round, x);
+                check("y0", y0, Float::y0_round, x);
+                check("y1", y1, Float::y1_round, x);
+            }
+        }
+    }
+
+    /// `jn`/`yn` of an order whose `4 n^2` is not representable, in the
+    /// Hankel region; and no spurious OVERFLOW from `jn(2, x)` at tiny `x`.
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn jn_yn_large_order_and_tiny_argument_regressions() {
+        use crate::math::test_fenv::{INEXACT, UNDERFLOW, with_ieee_flags};
+        use crate::mpfr::Reference;
+
+        let mut st = 0x1234_5678_9abc_def1u64;
+        for n in [123_456_789i32, 2_000_000_001, i32::MAX, 67_108_865] {
+            let nf = f64::from(n);
+            for _ in 0..200 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let u = (st >> 11) as f64 / (1u64 << 53) as f64;
+                let x = 16.0 * nf * nf * (1.0001 + 3.0 * u);
+                let rj = Reference::unary(x, |f, r| f.jn_round(n, r));
+                let ry = Reference::unary(x, |f, r| f.yn_round(n, r));
+                assert!(rj.within(jn(n, x), 1.0), "jn({n}, {x:e})");
+                assert!(ry.within(yn(n, x), 1.0), "yn({n}, {x:e})");
+            }
+        }
+        let x = 7.395713332170479e17;
+        let r = Reference::unary(x, |f, r| f.yn_round(123_456_789, r));
+        assert!(r.within(yn(123_456_789, x), 1.0));
+        for x in [1e-156, 1e-160, 1e-164, 1.1e-154] {
+            let (v, flags) = with_ieee_flags(|| jn(2, core::hint::black_box(x)));
+            let r = Reference::unary(x, |f, r| f.jn_round(2, r));
+            assert!(r.within(v, 1.0), "jn(2, {x:e})");
+            assert_eq!(
+                flags & !(UNDERFLOW | INEXACT),
+                0,
+                "jn(2, {x:e}): flags {flags:#x}"
+            );
+        }
+    }
+
+    /// `jn` at small arguments with few significant bits, where the leading
+    /// term `(x/2)^n / n!` is often representable and the result lies just
+    /// inside it: below one ulp in every rounding mode (a directed mode must
+    /// round to the right side), including subnormal results.
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn jn_small_arguments_below_one_ulp_all_modes() {
+        use crate::mpfr::Reference;
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box;
+
+        let exponents = [
+            -1000, -600, -520, -300, -200, -100, -60, -54, -53, -40, -30, -29, -28, -20, -12, -5,
+        ];
+        for n in [2i32, -2, 3, -3, 4, 5, 7, 10, 25] {
+            for e in exponents {
+                for k in 1..=64u32 {
+                    for sign in [1.0, -1.0] {
+                        let x = sign * f64::from(k) * pow2(e);
+                        let reference = Reference::unary(x, |f, r| f.jn_round(n, r));
+                        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                            let got = with_rounding_mode(mode, || jn(black_box(n), black_box(x)));
+                            assert!(
+                                reference.within(got, 1.0),
+                                "jn({n}, {x:e}) mode {mode:#x}: {got:e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The triple-double fallback raises only INEXACT (its divisions used to
+    /// be widened into vector divisions whose unused lane raised INVALID and
+    /// DIVBYZERO).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn accurate_tier_raises_only_inexact() {
+        use crate::math::test_fenv::{INEXACT, with_ieee_flags};
+        use core::hint::black_box;
+
+        const HW: bool = cfg!(all(
+            not(feature = "soft-fma"),
+            any(target_arch = "aarch64", target_feature = "fma")
+        ));
+        // An argument whose fast evaluation fails the rounding test.
+        let x = f64::from_bits(0x4039_6526_2000_0000);
+        let (_, flags) = with_ieee_flags(|| y1(black_box(x)));
+        assert_eq!(flags, INEXACT);
+        for x in [0.3, 1.7, 9.4, 16.5, 25.396, 37.9, 38.5, 77.7, 1e3, 1e17] {
+            for f in [j0_td::<HW>, j1_td::<HW>, y0_td::<HW>, y1_td::<HW>] {
+                let (_, flags) = with_ieee_flags(|| f(black_box(x)));
+                assert_eq!(flags, INEXACT, "x = {x}");
+            }
+        }
+    }
+
+    /// The fast kernels' error bounds (`Approx::err`), which Ziv's test
+    /// relies on, hold against MPFR in every rounding mode: the measured
+    /// error never exceeds the bound, on uniform samples of every regime
+    /// (small-argument `Y`, the tables, and the Hankel expansion).
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn fast_kernel_error_bounds_hold_all_modes() {
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box;
+        use rug::Float;
+
+        const HW: bool = cfg!(all(
+            not(feature = "soft-fma"),
+            any(target_arch = "aarch64", target_feature = "fma")
+        ));
+        type Exact = fn(&Float) -> Float;
+        type Kernel = (&'static str, fn(f64) -> Approx, Exact, f64);
+        let kernels: [Kernel; 4] = [
+            ("j0", j0_approx::<HW>, |x| x.clone().j0(), pow2(-27)),
+            ("j1", j1_approx::<HW>, |x| x.clone().j1(), pow2(-27)),
+            ("y0", y0_approx::<HW>, |x| x.clone().y0(), pow2(-60)),
+            ("y1", y1_approx::<HW>, |x| x.clone().y1(), pow2(-50)),
+        ];
+        let ranges = [
+            (0.0, 0.25),
+            (0.25, 2.0),
+            (2.0, 38.0),
+            (38.0, 48.0),
+            (48.0, 1e3),
+            (1e3, 1e5),
+        ];
+        let samples: usize = std::env::var("FASTMATHS_BESSEL_BOUND_SAMPLES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut worst = (0.0f64, std::string::String::new());
+        for (name, kernel, exact, min_x) in kernels {
+            for (lo, hi) in ranges {
+                let mut range_worst = 0.0f64;
+                for _ in 0..samples {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    let u = (st >> 11) as f64 / (1u64 << 53) as f64;
+                    // Log-uniform down to the kernel's lower limit in the first range.
+                    let x = if lo == 0.0 {
+                        hi * (min_x / hi).powf(u)
+                    } else {
+                        lo + (hi - lo) * u
+                    };
+                    let reference = exact(&Float::with_val(240, x));
+                    for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                        let a = with_rounding_mode(mode, || kernel(black_box(x)));
+                        let got = Float::with_val(240, a.hi) + a.lo;
+                        let ratio = Float::with_val(64, (got - &reference).abs() / a.err).to_f64();
+                        range_worst = range_worst.max(ratio);
+                        if ratio > worst.0 {
+                            worst = (ratio, std::format!("{name}({x:e}) mode {mode:#x}"));
+                        }
+                    }
+                }
+                std::println!("{name} [{lo}, {hi}): error / bound <= {range_worst:.3}");
+            }
+        }
+        assert!(
+            worst.0 <= 1.0,
+            "error exceeds its bound by a factor {:.3} at {}",
+            worst.0,
+            worst.1
+        );
+    }
+
+    /// j0, j1, y0, y1 are correctly rounded in all four rounding modes (Ziv's
+    /// test with an accurate fallback), on log-uniform random inputs and
+    /// densely around their first zeros.
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn j01_y01_correctly_rounded_all_modes() {
+        use crate::mpfr::Reference;
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box;
+        use rug::Float;
+        use rug::float::Round;
+
+        type Mp = fn(&mut Float, Round) -> core::cmp::Ordering;
+        type Case = (&'static str, fn(f64) -> f64, Mp, bool);
+        let funcs: [Case; 4] = [
+            ("j0", j0, Float::j0_round, true),
+            ("j1", j1, Float::j1_round, true),
+            ("y0", y0, Float::y0_round, false),
+            ("y1", y1, Float::y1_round, false),
+        ];
+        let modes = [
+            (FE_TONEAREST, Round::Nearest),
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ];
+        let mut xs = std::vec::Vec::new();
+        let mut st = 0x0bad_5eed_1234_5678u64;
+        for _ in 0..3000 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let u = (st >> 11) as f64 / (1u64 << 53) as f64;
+            xs.push(f64::from_bits(
+                ((1023.0 + (u - 0.5) * 2000.0) as u64) << 52 | (st & ((1 << 52) - 1)),
+            ));
+        }
+        // Around zeros of J0, J1, Y0, Y1 (and the table/asymptotic seams).
+        for z in [
+            0.8935769662791675,
+            2.197141326031017,
+            2.404825557695773,
+            3.831705970207512,
+            3.957678419314858,
+            5.520078110286311,
+            37.99,
+            38.0,
+            38.01,
+            43.21,
+            57.33,
+        ] {
+            let mut v = f64::from_bits(f64::to_bits(z) - 200);
+            for _ in 0..400 {
+                xs.push(v);
+                v = v.next_up();
+            }
+        }
+        let mut bad = std::vec::Vec::new();
+        for (name, f, mp, even) in funcs {
+            for &x in &xs {
+                for &sx in &[x, -x][..if even { 2 } else { 1 }] {
+                    let r = Reference::unary(sx, mp);
+                    for (mode, round) in modes {
+                        let got = with_rounding_mode(mode, || f(black_box(sx)));
+                        let want = r.rounded(round);
+                        if got.to_bits() != want.to_bits() {
+                            bad.push(std::format!(
+                                "{name}({sx:e}) mode {mode:#x}: {got:e}, correctly rounded {want:e}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        bad.truncate(30);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// jn / yn across orders up to 1000, x from 1e-300 to 1e4 (log-spaced and
+    /// straddling the turning point x = n), both signs of n and x, in all four
+    /// rounding modes: < 1 ULP against MPFR, and never INVALID or DIVBYZERO.
+    #[cfg(all(
+        feature = "mpfr",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn jn_yn_orders_and_turning_points_against_mpfr() {
+        use crate::math::test_fenv::{DIVBYZERO, INVALID, with_ieee_flags};
+        use crate::mpfr::Reference;
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box;
+        use rug::float::Round;
+
+        // Within 1 ULP, or (for overflow and underflow) the MPFR result
+        // rounded in the same mode, bit for bit.
+        let ok = |r: &Reference, got: f64, round: Round| {
+            let want = r.rounded(round);
+            if !r.rounded(Round::Nearest).is_finite() || want == 0.0 {
+                got.to_bits() == want.to_bits()
+            } else {
+                r.within(got, 1.0)
+            }
+        };
+        let modes = [
+            (FE_TONEAREST, Round::Nearest),
+            (FE_DOWNWARD, Round::Down),
+            (FE_UPWARD, Round::Up),
+            (FE_TOWARDZERO, Round::Zero),
+        ];
+        let mut bad = std::vec::Vec::new();
+        for n in [2i32, 3, 5, 10, 31, 64, 65, 100, 300, 1000] {
+            let nf = f64::from(n);
+            let mut xs = std::vec![
+                1e-300, 1e-150, 1e-40, 1e-10, 1e-3, 0.3, 0.999, 1.0, 2.5, 7.0
+            ];
+            for f in [0.5, 0.9, 0.99, 0.999, 1.0, 1.001, 1.01, 1.1, 2.0, 4.0] {
+                xs.push(nf * f);
+            }
+            xs.push(1e4);
+            for &x in &xs {
+                for (sn, sx) in [(1, 1.0), (-1, 1.0), (1, -1.0)] {
+                    let (nn, xx) = (n * sn, x * sx);
+                    let rj = Reference::unary(xx, |f, r| f.jn_round(nn, r));
+                    let ry = (xx > 0.0).then(|| Reference::unary(xx, |f, r| f.yn_round(nn, r)));
+                    for &(mode, round) in &modes {
+                        let (gj, fj) = with_rounding_mode(mode, || {
+                            with_ieee_flags(|| jn(black_box(nn), black_box(xx)))
+                        });
+                        if !ok(&rj, gj, round) || fj & (INVALID | DIVBYZERO) != 0 {
+                            bad.push(std::format!(
+                                "jn({nn}, {xx:e}) mode {mode:#x}: {gj:e}, {:.3} ULP, flags {fj:#x}",
+                                rj.error(gj)
+                            ));
+                        }
+                        if let Some(ry) = &ry {
+                            let (gy, fy) = with_rounding_mode(mode, || {
+                                with_ieee_flags(|| yn(black_box(nn), black_box(xx)))
+                            });
+                            if !ok(ry, gy, round) || fy & (INVALID | DIVBYZERO) != 0 {
+                                bad.push(std::format!(
+                                    "yn({nn}, {xx:e}) mode {mode:#x}: {gy:e}, {:.3} ULP, flags {fy:#x}",
+                                    ry.error(gy)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bad.truncate(30);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[cfg(feature = "mpfr")]

@@ -4,6 +4,7 @@
 //! Subnormals are normalized on the bits (`subnormal_times_2p54_bits`), so no
 //! floating-point operation can raise a spurious exception.
 
+use super::utils::quiet_nan;
 use super::{overflow, subnormal_times_2p54_bits, underflow};
 
 /// (m, e) with x = m 2^e and 0.5 <= |m| < 1 (m = x for 0, inf and NaN).
@@ -22,8 +23,8 @@ pub fn frexp(x: f64) -> (f64, i32) {
         return (f64::from_bits(mant), exp);
     }
     if e == 0x7ff {
-        // x + x quiets a NaN (inf is returned as is).
-        return (x + x, 0);
+        // Quiets a NaN (inf is returned as is).
+        return (if x.is_nan() { quiet_nan(x) } else { x }, 0);
     }
     let exp = e - 1022;
     let mant = (ux & 0x800f_ffff_ffff_ffffu64) | (0x3feu64 << 52);
@@ -42,7 +43,7 @@ pub fn scalbn(x: f64, n: i32) -> f64 {
     const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);
 
     if n == 0 {
-        return if x.is_nan() { x + x } else { x };
+        return if x.is_nan() { quiet_nan(x) } else { x };
     }
 
     let mut ix = x.to_bits();
@@ -55,7 +56,7 @@ pub fn scalbn(x: f64, n: i32) -> f64 {
         k = ((ix >> 52) & 0x7ff) as i32 - 54;
     }
     if k == 0x7ff {
-        return x + x;
+        return if x.is_nan() { quiet_nan(x) } else { x };
     }
 
     let k = i64::from(k) + i64::from(n);
@@ -115,5 +116,37 @@ mod tests {
                 assert_eq!(actual, 0.0);
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod inlined_flag_tests {
+    use super::{frexp, scalbn};
+    use crate::math::modf;
+    use crate::math::test_fenv::with_ieee_flags;
+    use core::hint::black_box as bb;
+
+    /// `frexp`, `scalbn(x, 0)` and `modf` raise nothing for a large finite
+    /// argument, also when inlined with a constant second argument (the NaN
+    /// path's `x + x` must not run speculatively: it would overflow).
+    #[test]
+    fn exact_scaling_functions_raise_no_flags_when_inlined() {
+        for bits in [
+            0x7fe0_0000_0000_0123u64,
+            0x7fef_ffff_ffff_ffff,
+            0x4340_0000_0000_0001,
+        ] {
+            let x = f64::from_bits(bits);
+            let (_, flags) = with_ieee_flags(|| frexp(bb(x)).0);
+            assert_eq!(flags, 0, "frexp({bits:#x})");
+            let (_, flags) = with_ieee_flags(|| scalbn(bb(x), 0));
+            assert_eq!(flags, 0, "scalbn({bits:#x}, 0)");
+            let (_, flags) = with_ieee_flags(|| modf(bb(x)).0);
+            assert_eq!(flags, 0, "modf({bits:#x})");
+            let (_, flags) = with_ieee_flags(|| modf(bb(-x)).1);
+            assert_eq!(flags, 0, "modf(-{bits:#x})");
+        }
+        let (_, flags) = with_ieee_flags(|| modf(bb(2.5f64)).0);
+        assert_eq!(flags, 0);
     }
 }

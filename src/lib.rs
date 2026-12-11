@@ -16,9 +16,9 @@
 //! `binary128` (`f128` feature) live under `fastmaths::f80` and `fastmaths::f128`.
 //!
 //! The MPFR tests target error below 1 ULP in all four rounding modes across
-//! all routines (including `sin`, `cos`, `tan`, and `sincos`). The exact
-//! operations and correctly rounded functions (including `sqrt`, `cbrt`, and
-//! `fma`) are checked bit for bit.
+//! all routines. The exact operations and correctly rounded functions
+//! (including `sqrt`, `cbrt`, `fma`, and `sin`, `cos`, `tan`, `sincos` in the
+//! directed rounding modes) are checked bit for bit.
 //!
 //! Features: `soft-fma` forces the software (non-FMA) code paths; `f80` enables
 //! 80-bit x87 extended precision (`F80` / `LongDouble`); `f128` enables IEEE 754

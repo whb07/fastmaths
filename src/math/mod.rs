@@ -41,6 +41,7 @@ mod atan2;
 mod atanh;
 mod atanh_data;
 mod bessel;
+mod bessel_data;
 mod cbrt;
 mod classify;
 mod copysign;
@@ -93,6 +94,7 @@ mod tan;
 mod tanh;
 mod trig;
 mod trig_data;
+mod triple_double;
 mod utils;
 
 pub use acos::acos;

@@ -69,6 +69,12 @@ impl Rounding {
     pub(crate) fn rounds_away(self, negative: bool) -> bool {
         self == if negative { Self::Down } else { Self::Up }
     }
+
+    /// Whether this mode rounds a value of the given sign toward zero.
+    #[inline(always)]
+    pub(crate) fn rounds_inward(self, negative: bool) -> bool {
+        self == Self::TowardZero || self.rounds_away(!negative)
+    }
 }
 
 pub(crate) const HAS_ROUNDING_MODE: bool = cfg!(any(

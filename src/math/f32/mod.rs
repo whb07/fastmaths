@@ -2,12 +2,30 @@
 //!
 //! Mirrors the crate's `f64` API (`fastmaths::f32::exp`, `fastmaths::f32::ln`,
 //! `fastmaths::f32::sin`, `fastmaths::f32::lgamma_r`, `fastmaths::f32::j0`, …)
-//! with `< 1.0 ULP` accuracy (bit-exact for exact and correctly-rounded
-//! routines), full IEEE 754 directed-rounding support, and glibc exception-flag
+//! with full IEEE 754 directed-rounding support and glibc exception-flag
 //! parity across Linux, macOS, and `wasm32`.
+//!
+//! Accuracy: every unary function (`exp`, `exp2`, `exp10`, `expm1`, `ln`,
+//! `log2`, `log10`, `log1p`, `sin`, `cos`, `tan`, `sincos`, `asin`, `acos`,
+//! `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `erf`, `erfc`,
+//! `lgamma`, `lgamma_r`, `tgamma`, `j0`, `j1`, `y0`, `y1`, `cbrt`, `sqrt`) is
+//! correctly rounded in all four rounding modes, as are `hypot` and `fma`,
+//! and the exact operations are bit-exact. `pow`, `atan2`, `jn`, and `yn`
+//! are below 1 ULP (correctly rounded except, rarely, when the binary64
+//! result is within two ulps of an `f32` rounding boundary).
+
+/// Sign bit of an `f32`.
+const SIGN_BIT: u32 = 0x8000_0000;
+/// Exponent field of an `f32` (the bit pattern of `+inf`).
+const EXP_MASK: u32 = 0x7f80_0000;
+/// Fraction field of an `f32`.
+const MANT_MASK: u32 = 0x007f_ffff;
 
 mod classify;
 mod elem;
+mod hard_cases;
+mod kernel_data;
+mod kernels;
 mod remainder;
 mod rounding;
 mod scaling;
@@ -15,6 +33,8 @@ mod special;
 mod sqrt_fma;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cr;
 mod utils;
 
 pub use classify::{

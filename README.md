@@ -38,10 +38,27 @@ bits)`, `sincos(x) -> (sin, cos)`, `lgamma_r(x) -> (ln|Gamma(x)|, signgam)`.
 
 The accuracy tests measure error against MPFR in units of the spacing at the
 mathematical result, including subnormal spacing. The target is strictly below
-1 ULP for finite results in all four rounding modes across all routines
-(including `sin`, `cos`, `tan`, and `sincos`).
+1 ULP for finite results in all four rounding modes across all routines.
 
-`sqrt`, `cbrt`, and `fma` target correct rounding. Tests for these functions
+`sqrt`, `cbrt`, and `fma` target correct rounding; so do `sin`, `cos`, `tan`,
+and `sincos` in the directed rounding modes (a double-double evaluation with
+Ziv's rounding test and a triple-double fallback; in round-to-nearest they
+stay within about 0.501 ULP). The Bessel functions `j0`, `j1`, `y0`, `y1`
+evaluate in double-double with an error bound and Ziv's test (falling back to
+extended-precision series), so they are correctly rounded except in rare hard
+cases, with full relative accuracy next to their zeros; `jn` and `yn` carry
+the error bounds through their recurrences.
+
+The `f32` functions are correctly rounded in all four rounding modes except
+`atan2`, `jn`, and `yn` (below 1 ULP; `pow` is correctly rounded outside a
+few subnormal and extreme-exponent cases): each is evaluated in `f64`, by a
+fast kernel with a known error bound where there is one, and when that
+result falls within the bound of an `f32` rounding boundary, the answer
+comes from the `f64` routine and an MPFR-generated table of the hard cases
+(checked over all 2^32 inputs in every mode, with and without hardware FMA,
+by `tests/exhaustive_f32.rs`). Like glibc, `sin`,
+`cos`, `tan` and `sincos` of tiny arguments return `x` (or 1) without raising
+INEXACT in round-to-nearest, in both precisions. Tests for these functions
 and the exact operations compare result bits, including the sign of zero.
 Range tests also check overflow, underflow, and exception flags.
 
@@ -50,6 +67,19 @@ Intentional API/edge differences from glibc: `fmax`/`fmin` order `+0.0 > -0.0`
 (unlike x86_64 `maxsd`/`minsd`), `isinf` returns `bool`, `lrint`/`lround`
 always return `i64`, and `lgamma` returns only the magnitude while `lgamma_r`
 returns `(ln|Gamma(x)|, signgam)` instead of mutating a global `signgam`.
+
+## C `errno`
+
+fastmaths is `no_std` and never touches C's `errno`. It raises the IEEE
+exception flags and honors the rounding mode itself (on x86_64 and aarch64,
+Linux and macOS), so a C-ABI `libm` built on it needs no rounding-mode or flag
+wrappers, only an `errno` post-check where `math_errhandling & MATH_ERRNO`
+requires one:
+
+- `EDOM`: a non-NaN argument gave a NaN result (`FE_INVALID` was raised).
+- `ERANGE`: finite arguments gave an infinite result (pole, `FE_DIVBYZERO`;
+  or overflow, `FE_OVERFLOW`), or a zero or subnormal result with
+  `FE_UNDERFLOW` raised.
 
 ## Usage
 
@@ -104,13 +134,18 @@ Benchmark against the system glibc (both called through function pointers,
 glibc loaded with dlopen):
 
 ```bash
-RUSTFLAGS="-C target-cpu=native" taskset -c 2 cargo bench --bench vs_glibc
+taskset -c 2 cargo bench --bench vs_glibc
 ```
 
 The harness alternates implementation order and reports median throughput
 and latency, with the interquartile range of paired fastmaths/glibc ratios.
-Set `FASTMATHS_BENCH_RANGES=1` to include huge trig arguments, gamma
-reflection, subnormal norms, and an `atan2` workload in each rounding mode.
+It covers the `f64` functions, `lgamma_r`, the Bessel functions, the `f32`
+family and, with `--features f128` on AArch64 Linux, `fastmaths::f128`
+against glibc's binary128 `long double` functions. Set
+`FASTMATHS_BENCH_RANGES=1` to include huge trig arguments,
+gamma reflection, the asymptotic Bessel range, subnormal norms, `sin`/`cos`/
+`tan` in a directed rounding mode, and an `atan2` workload in each rounding
+mode.
 
 Results depend on the machine and toolchain; run them locally. The
 per-function Criterion benches (`cargo bench --bench bench_exp`, ...) take

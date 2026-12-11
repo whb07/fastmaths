@@ -48,6 +48,12 @@ const DERIVED_ULP_TOL: f64 = 1.0;
 const DERIVED_ULP_TOL: f64 = 2.0;
 const PROPTEST_ULP_TOL: f64 = 1.0;
 const COMPOSED_ULP_TOL: f64 = 4.0;
+// glibc's cosh is up to ~2.1 ULP off (e.g. 1.9 ULP at 710.4758600739369,
+// next to overflow), so without MPFR its result can be 3 steps away.
+#[cfg(feature = "mpfr")]
+const COSH_ULP_TOL: f64 = 1.0;
+#[cfg(not(feature = "mpfr"))]
+const COSH_ULP_TOL: f64 = 3.0;
 #[cfg(feature = "mpfr")]
 const TANH_ULP_TOL: f64 = 1.0;
 #[cfg(not(feature = "mpfr"))]
@@ -65,6 +71,23 @@ const TAN_ULP_TOL: f64 = 1.0;
 const ROUNDTRIP_EXP_MIN_ABS: f64 = 0.5;
 const EXP_OVERFLOW: f64 = 709.782_712_893_384;
 const SINH_OVERFLOW: f64 = 710.475_860_073_943_9;
+
+/// Functions correctly rounded in the directed rounding modes, whose
+/// directed-mode results the tests compare bit for bit.
+#[cfg(all(
+    feature = "mpfr",
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const CR_DIRECTED: &[&str] = &[
+    "sqrt",
+    "cbrt",
+    "sin",
+    "cos",
+    "tan",
+    "sincos.sin",
+    "sincos.cos",
+];
 
 #[cfg(all(
     feature = "mpfr",
@@ -87,18 +110,6 @@ const TRIG_FNS: [Named; 5] = [
     ("sincos.sin", |x| fastmaths::sincos(x).0),
     ("sincos.cos", |x| fastmaths::sincos(x).1),
 ];
-
-#[cfg(all(
-    feature = "mpfr",
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-/// Directed-mode error bound for the function. All functions strictly round
-/// in the active IEEE 754 rounding mode (so distance from the exact real value
-/// is strictly below 1.0 ULP in all four modes).
-fn directed_bound(_name: &str) -> f64 {
-    1.0
-}
 
 fn ulp_size(x: f64) -> f64 {
     if x == 0.0 {

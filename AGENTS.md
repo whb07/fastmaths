@@ -38,7 +38,7 @@ Plain `cargo` builds are generic x86-64 (FMA detected at run time), which is wha
 - no FMA: `cargo test --release --features mpfr,soft-fma`
 - wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=." cargo test --target wasm32-wasip1`
 
-CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glibc using `RUSTFLAGS="-C target-cpu=native" taskset -c 2 cargo bench --bench vs_glibc` (throughput and latency per call, through function pointers; inlined calls in a benchmark loop distort results, and glibc must be loaded with dlopen because the Rust toolchain bundles its own `cbrt`, which a plain `extern "C"` declaration links instead).
+CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glibc using `taskset -c 2 cargo bench --bench vs_glibc`, the generic build that downstream crates get (add `RUSTFLAGS="-C target-cpu=x86-64-v3"` or `native` only to measure a build that assumes FMA; throughput and latency per call, through function pointers; inlined calls in a benchmark loop distort results, and glibc must be loaded with dlopen because the Rust toolchain bundles its own `cbrt`, which a plain `extern "C"` declaration links instead).
 
 ## Benchmarking & glibc Inspection Tools
 
@@ -61,6 +61,7 @@ CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glib
 - Name tests descriptively (e.g., `exp_matches_std_for_small_inputs`).
 - When adding numeric tests, include edge cases: `±0.0`, subnormals, `NaN`, `±∞`, and large-magnitude arguments.
 - Exact and correctly rounded functions are compared bit for bit; never weaken an existing assertion.
+- **`f32` kernels:** a change to `src/math/f32/kernels.rs`, its data, or a band must pass the exhaustive 2^32 check for the functions it touches, with and without `soft-fma` (each kernel has an FMA form and a plain form): `FASTMATHS_F32_FUNCS=sin,cos cargo test --release --features mpfr --test exhaustive_f32 -- --ignored --nocapture --exact exhaustive::exhaustive_f32_all_modes` (about half a minute per function).
 - **MPFR Validation:** Accuracy tests using the `mpfr` feature must be run in a loop of at least 50 iterations locally to ensure thorough validation across the input distribution. CI's loop (2 iterations) is only a smoke run.
 
 ## MPFR Proptest Loop Verification

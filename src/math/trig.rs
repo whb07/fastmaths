@@ -11,14 +11,18 @@
 //!   deep cancellation).
 //! - On the reduced `(k, r, dr)`, a single 32-byte cache-line lookup into
 //!   `SINCOS64` plus short degree-7/6 minimax polynomials evaluate `sin(x)`
-//!   and `cos(x)` in double-double form for ~0.501 ULP accuracy in all four
-//!   IEEE-754 rounding modes.
+//!   and `cos(x)` for ~0.501 ULP accuracy in round-to-nearest.
+//! - In the directed rounding modes, `eval_sincos64_dd` evaluates them in
+//!   double-double (about 2^-84 absolute); Ziv's rounding test accepts the
+//!   result, or a triple-double evaluation (`triple_double.rs`) decides it, so
+//!   the results are correctly rounded there.
 
 use super::trig_data::{
     COS_C4, COS_C6, HALF_STEP, INV_STEP, SIN_C3, SIN_C5, SIN_C7, SINCOS64, STEP_F_HI, STEP_F_LO,
     STEP_HI, STEP_LO, STEP_MID, TWO_OVER_PI_U64,
 };
-use super::utils::{round_tiny, rounds_to_nearest};
+use super::triple_double::sincos_td_any;
+use super::utils::{mode_is_nearest, round_if_determined, round_tiny, rounds_to_nearest};
 use super::{mla, mul_err};
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
@@ -72,11 +76,12 @@ fn scale_ph_fraction<const HW: bool>(
     (k, r, dr)
 }
 
-/// 5-limb (320-bit) Payne-Hanek fallback for inputs with >= 56 bits of
-/// cancellation near a multiple of `pi / 64`.
-#[cold]
-#[inline(never)]
-fn reduce_ph_deep<const HW: bool>(m: u64, idx: usize, sh: u32, neg_x: bool) -> (usize, f64, f64) {
+/// The 320-bit Payne-Hanek product for the significand `m` against the
+/// `2 / pi` window at `(idx, sh)`: `(k_mod128, neg_f, u_hi, u_lo)` with the
+/// 256-bit fraction `|f| = (u_hi, u_lo)` (after rounding `k` to nearest) and
+/// its sign `neg_f`. Integer arithmetic only.
+#[inline(always)]
+fn ph_frac_320(m: u64, idx: usize, sh: u32) -> (usize, bool, u128, u128) {
     let (w0, w1, w2, w3, w4) = if sh == 0 {
         (
             TWO_OVER_PI_U64[idx],
@@ -126,6 +131,16 @@ fn reduce_ph_deep<const HW: bool>(m: u64, idx: usize, sh: u32, neg_x: bool) -> (
     } else {
         (f_hi, f_lo)
     };
+
+    (k, neg_f, u_hi, u_lo)
+}
+
+/// 5-limb (320-bit) Payne-Hanek fallback for inputs with >= 40 bits of
+/// cancellation near a multiple of `pi / 64`.
+#[cold]
+#[inline(never)]
+fn reduce_ph_deep<const HW: bool>(m: u64, idx: usize, sh: u32, neg_x: bool) -> (usize, f64, f64) {
+    let (k, neg_f, u_hi, u_lo) = ph_frac_320(m, idx, sh);
 
     let (un, lz) = if u_hi != 0 {
         let z = u_hi.leading_zeros();
@@ -192,7 +207,11 @@ pub(super) fn reduce_ph_u64<const HW: bool>(x: f64) -> (usize, f64, f64) {
     let u = sf.unsigned_abs();
     let lz = u.leading_zeros();
 
-    if lz >= 56 {
+    // The 128-bit fraction is good to 2^-128 absolute: with `lz` leading
+    // zeros the reduced argument keeps 128 - lz bits, which next to a zero
+    // of the function is all the result has. 88 bits cover the 2^-75
+    // relative error the double-double callers assume.
+    if lz >= 40 {
         return reduce_ph_deep::<HW>(m, idx, sh, neg_x);
     }
 
@@ -314,55 +333,7 @@ pub(super) fn reduce_ph_frac_td(x: f64) -> (usize, (f64, f64, f64)) {
     let idx = bit_pos >> 6;
     let sh = (bit_pos & 63) as u32;
 
-    let (w0, w1, w2, w3, w4) = if sh == 0 {
-        (
-            TWO_OVER_PI_U64[idx],
-            TWO_OVER_PI_U64[idx + 1],
-            TWO_OVER_PI_U64[idx + 2],
-            TWO_OVER_PI_U64[idx + 3],
-            TWO_OVER_PI_U64[idx + 4],
-        )
-    } else {
-        let rsh = 64 - sh;
-        (
-            (TWO_OVER_PI_U64[idx] << sh) | (TWO_OVER_PI_U64[idx + 1] >> rsh),
-            (TWO_OVER_PI_U64[idx + 1] << sh) | (TWO_OVER_PI_U64[idx + 2] >> rsh),
-            (TWO_OVER_PI_U64[idx + 2] << sh) | (TWO_OVER_PI_U64[idx + 3] >> rsh),
-            (TWO_OVER_PI_U64[idx + 3] << sh) | (TWO_OVER_PI_U64[idx + 4] >> rsh),
-            (TWO_OVER_PI_U64[idx + 4] << sh) | (TWO_OVER_PI_U64[idx + 5] >> rsh),
-        )
-    };
-
-    let m128 = m as u128;
-    let p4 = m128 * (w4 as u128);
-    let p3 = m128 * (w3 as u128) + (p4 >> 64);
-    let p2 = m128 * (w2 as u128) + (p3 >> 64);
-    let p1 = m128 * (w1 as u128) + (p2 >> 64);
-    let p0 = m128 * (w0 as u128) + (p1 >> 64);
-
-    let p0_lo = p0 as u64;
-    let p1_lo = p1 as u64;
-    let p2_lo = p2 as u64;
-    let p3_lo = p3 as u64;
-    let p4_lo = p4 as u64;
-
-    let q_floor = (p0_lo >> 57) as usize;
-    let mask57 = (1u64 << 57) - 1;
-    let f_hi =
-        (((p0_lo & mask57) as u128) << 71) | ((p1_lo as u128) << 7) | ((p2_lo >> 57) as u128);
-    let f_lo =
-        (((p2_lo & mask57) as u128) << 71) | ((p3_lo as u128) << 7) | ((p4_lo >> 57) as u128);
-
-    let round_up = (f_hi >> 127) as usize;
-    let mut k = (q_floor + round_up) & 127;
-    let neg_f = round_up != 0;
-    let (u_hi, u_lo) = if neg_f {
-        let (lo, borrow) = 0u128.overflowing_sub(f_lo);
-        let hi = 0u128.wrapping_sub(f_hi).wrapping_sub(borrow as u128);
-        (hi, lo)
-    } else {
-        (f_hi, f_lo)
-    };
+    let (mut k, neg_f, u_hi, u_lo) = ph_frac_320(m, idx, sh);
 
     // Normalize (u_hi, u_lo) to have MSB at bit 127 of `n_hi`, tracking total leading zeros `lz`.
     let (n_hi, n_lo, lz) = if u_hi != 0 {
@@ -406,9 +377,15 @@ pub(super) fn reduce_ph_frac_td(x: f64) -> (usize, (f64, f64, f64)) {
     }
 }
 
-/// Evaluate `((sin_hi, sin_lo), (cos_hi, cos_lo))` in full ~105-bit double-double
-/// form for `k * pi/64 + r + dr` with `|r| <= pi / 128`, with half-turn sign applied
-/// to both components so final `hi + lo` honors all four IEEE 754 rounding modes.
+/// Evaluate `((sin_hi, sin_lo), (cos_hi, cos_lo))` as double-doubles for
+/// `k * pi/64 + r + dr` with `|r| <= pi / 128`, the half-turn sign from `k & 64`
+/// applied, accurate to about 2^-84 absolute (2^-100 relative to `sin` when
+/// `k & 63 = 0`, to `cos` when it is 32), so that the final `hi + lo` rounds
+/// correctly in the active mode except in rare hard cases.
+///
+/// Only the leading terms need double-double arithmetic: `r + dr`, `-r^2/2`
+/// (exact with `mul_err`), `-r^3/6`, and the products with the table values
+/// `S_k`, `C_k`; the remaining Taylor terms are below 2^-20 relative.
 #[inline(always)]
 pub(super) fn eval_sincos64_dd<const HW: bool>(
     k: usize,
@@ -419,65 +396,110 @@ pub(super) fn eval_sincos64_dd<const HW: bool>(
     let sign = ((k & 64) as u64) << 57;
     let [s_hi, s_lo, c_hi, c_lo] = SINCOS64.0[idx];
 
-    let dd_add = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
-        let (s, e) = super::two_sum(a.0, b.0);
-        super::two_sum(s, e + (a.1 + b.1))
-    };
-    let dd_mul = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
-        let p = a.0 * b.0;
-        let pe = mul_err::<HW>(a.0, b.0, p);
-        super::two_sum(p, pe + mla::<HW>(a.0, b.1, a.1 * b.0))
-    };
-
-    const S3: (f64, f64) = (
-        f64::from_bits(0xbfc5_5555_5555_5555),
-        f64::from_bits(0xbc65_5555_5555_5555),
-    );
-    const S5: (f64, f64) = (
-        f64::from_bits(0x3f81_1111_1111_1111),
-        f64::from_bits(0x3c01_1111_1111_1111),
-    );
-    const C4: (f64, f64) = (
-        f64::from_bits(0x3fa5_5555_5555_5555),
-        f64::from_bits(0x3c45_5555_5555_5555),
-    );
-    const C6: (f64, f64) = (
-        f64::from_bits(0xbf56_c16c_16c1_6c17),
-        f64::from_bits(0x3bef_49f4_9f49_f49f),
-    );
+    // -1/6 in double-double; the other coefficients are the Taylor ones.
+    const S3_HI: f64 = f64::from_bits(0xbfc5_5555_5555_5555);
+    const S3_LO: f64 = f64::from_bits(0xbc65_5555_5555_5555);
+    const S5: f64 = 1.0 / 120.0;
     const S7: f64 = -1.0 / 5040.0;
     const S9: f64 = 1.0 / 362_880.0;
+    const S11: f64 = -1.0 / 39_916_800.0;
+    const C4_HI: f64 = f64::from_bits(0x3fa5_5555_5555_5555);
+    const C4_LO: f64 = f64::from_bits(0x3c45_5555_5555_5555);
+    const C6: f64 = -1.0 / 720.0;
     const C8: f64 = 1.0 / 40_320.0;
     const C10: f64 = -1.0 / 3_628_800.0;
 
-    let r_dd = (r, dr);
-    let r2 = dd_mul(r_dd, r_dd);
-    let r3 = dd_mul(r_dd, r2);
-    let r4 = dd_mul(r2, r2);
+    // r^2 = r2h + r2l to about 2^-104 relative (dr = O(2^-53 r)).
+    let r2h = r * r;
+    let r2l = mla::<HW>(2.0 * r, dr, mul_err::<HW>(r, r, r2h));
 
-    let ps = dd_add(S5, dd_mul(r2, (mla::<HW>(r2.0, S9, S7), 0.0)));
-    let ps = dd_add(S3, dd_mul(r2, ps));
-    let sin_r = dd_add(r_dd, dd_mul(r3, ps));
+    // sin(r + dr) = r + dr + r^3 (-1/6) + r^5 (S5 + r^2 (...)), |r^5 S5| < 2^-33.
+    // (r + dr)^3 = u + ul: r * r2l carries 2 r^2 dr, the second mla the third.
+    let u = r * r2h;
+    let ul = mla::<HW>(r, r2l, mla::<HW>(dr, r2h, mul_err::<HW>(r, r2h, u)));
+    let t_hi = u * S3_HI;
+    let t_lo = mla::<HW>(
+        u,
+        S3_LO,
+        mla::<HW>(ul, S3_HI, mul_err::<HW>(u, S3_HI, t_hi)),
+    );
+    let qs = mla::<HW>(r2h, mla::<HW>(r2h, mla::<HW>(r2h, S11, S9), S7), S5);
+    let mut e = 0.0;
+    // |t_hi| < |r| / 1500, so the fast two-sum is exact; the r^5 term
+    // (up to 2^-33) and dr (up to 2^-55) go to the low part, which is then
+    // renormalized: callers rely on |lo| <= ulp(hi).
+    let sin_h = super::fasttwosum(r, t_hi, &mut e);
+    let mut sin_l = 0.0;
+    let sin_h = super::fasttwosum(sin_h, e + (dr + mla::<HW>(u * r2h, qs, t_lo)), &mut sin_l);
 
-    let pc = dd_add(C6, dd_mul(r2, (mla::<HW>(r2.0, C10, C8), 0.0)));
-    let pc = dd_add(C4, dd_mul(r2, pc));
-    let cos_m1 = dd_add((-0.5 * r2.0, -0.5 * r2.1), dd_mul(r4, pc));
-    let cos_r = if cos_m1.0.abs() < f64::from_bits(0x3c90_0000_0000_0000) {
-        (1.0, cos_m1.0)
-    } else {
-        dd_add((1.0, 0.0), cos_m1)
-    };
+    // cos(r + dr) - 1 = -r^2/2 + r^4 (C4 + r^2 (...)). |r^4 C4| < 2^-25, so
+    // the product r^4 * qc is carried in double-double as well.
+    // r^4 / 24 in double-double (1/24 = C4_HI + C4_LO); the higher terms
+    // r^6 (C6 + ...) are below 2^-41.
+    let qc = mla::<HW>(r2h, mla::<HW>(r2h, C10, C8), C6);
+    let r4h = r2h * r2h;
+    let r4l = mla::<HW>(2.0 * r2h, r2l, mul_err::<HW>(r2h, r2h, r4h));
+    let ph = r4h * C4_HI;
+    let pl = mla::<HW>(
+        r4h * r2h,
+        qc,
+        mla::<HW>(
+            r4h,
+            C4_LO,
+            mla::<HW>(r4l, C4_HI, mul_err::<HW>(r4h, C4_HI, ph)),
+        ),
+    );
+    let mut e2 = 0.0;
+    let cm_h = super::fasttwosum(-0.5 * r2h, ph, &mut e2);
+    let mut cm_l = 0.0;
+    let cm_h = super::fasttwosum(cm_h, mla::<HW>(-0.5, r2l, e2 + pl), &mut cm_l);
 
     let (sin_t, cos_t) = if idx == 0 {
-        (sin_r, cos_r)
+        let mut e3 = 0.0;
+        let ch = super::fasttwosum(1.0, cm_h, &mut e3);
+        ((sin_h, sin_l), (ch, e3 + cm_l))
     } else if idx == 32 {
-        (cos_r, (-sin_r.0, -sin_r.1))
+        let mut e3 = 0.0;
+        let sh = super::fasttwosum(1.0, cm_h, &mut e3);
+        ((sh, e3 + cm_l), (-sin_h, -sin_l))
     } else {
-        let s_k = (s_hi, s_lo);
-        let c_k = (c_hi, c_lo);
+        // sin = S_k + S_k cm + C_k sin_r, cos = C_k + C_k cm - S_k sin_r.
+        let sc = s_hi * cm_h;
+        let sc_l = mla::<HW>(
+            s_hi,
+            cm_l,
+            mla::<HW>(s_lo, cm_h, mul_err::<HW>(s_hi, cm_h, sc)),
+        );
+        let cs = c_hi * sin_h;
+        let cs_l = mla::<HW>(
+            c_hi,
+            sin_l,
+            mla::<HW>(c_lo, sin_h, mul_err::<HW>(c_hi, sin_h, cs)),
+        );
+        let cc = c_hi * cm_h;
+        let cc_l = mla::<HW>(
+            c_hi,
+            cm_l,
+            mla::<HW>(c_lo, cm_h, mul_err::<HW>(c_hi, cm_h, cc)),
+        );
+        let ss = s_hi * sin_h;
+        let ss_l = mla::<HW>(
+            s_hi,
+            sin_l,
+            mla::<HW>(s_lo, sin_h, mul_err::<HW>(s_hi, sin_h, ss)),
+        );
+        let sum3 = |a: f64, al: f64, b: f64, bl: f64, c: f64, cl: f64| {
+            // |a| > |b| + |c| is not guaranteed for the smaller table entries,
+            // so use two-sums throughout.
+            let (s1, e1) = super::two_sum(a, b);
+            let (s2, e2) = super::two_sum(s1, c);
+            let mut lo = 0.0;
+            let hi = super::fasttwosum(s2, (e1 + e2) + (al + bl + cl), &mut lo);
+            (hi, lo)
+        };
         (
-            dd_add(dd_mul(s_k, cos_r), dd_mul(c_k, sin_r)),
-            dd_add(dd_mul(c_k, cos_r), dd_mul((-s_hi, -s_lo), sin_r)),
+            sum3(s_hi, s_lo, sc, sc_l, cs, cs_l),
+            sum3(c_hi, c_lo, cc, cc_l, -ss, -ss_l),
         )
     };
 
@@ -497,21 +519,84 @@ pub(super) fn sincos_dd_any<const HW: bool>(x: f64) -> ((f64, f64), (f64, f64)) 
         // |x| < 2^-10 < pi / 128: no range reduction needed.
         eval_sincos64_dd::<HW>(0, x, 0.0)
     } else {
-        let (k, r, dr) = reduce_ph_u64::<HW>(x);
+        let (k, r, dr) = reduce_any::<HW>(x, ax);
         eval_sincos64_dd::<HW>(k, r, dr)
     }
 }
 
 /// Reduce `x` (finite, non-negative, `x >= 2^-10`) modulo `pi / 64`, add `k_shift`
-/// steps of `pi / 64`, and return `((sin_hi, sin_lo), (cos_hi, cos_lo))` in full
-/// ~105-bit double-double form across the entire finite `f64` range.
+/// steps of `pi / 64`, and return `((sin_hi, sin_lo), (cos_hi, cos_lo))` as
+/// double-doubles (about 2^-84 absolute) across the entire finite `f64` range.
 #[inline(always)]
 pub(super) fn reduce_and_sincos_shifted_dd<const HW: bool>(
     x: f64,
     k_shift: usize,
 ) -> ((f64, f64), (f64, f64)) {
-    let (k, r, dr) = reduce_ph_u64::<HW>(x);
+    let (k, r, dr) = reduce_any::<HW>(x, x.to_bits() & !SIGN_BIT);
     eval_sincos64_dd::<HW>(k.wrapping_add(k_shift) & 127, r, dr)
+}
+
+/// `(k_mod128, r, dr)` for finite `|x| >= 2^-10` in any rounding mode: the
+/// Cody-Waite reduction below 65536 (which itself falls back to Payne-Hanek
+/// next to a multiple of `pi / 64`), Payne-Hanek above.
+#[inline(always)]
+fn reduce_any<const HW: bool>(x: f64, ax: u64) -> (usize, f64, f64) {
+    if ax < FAST_LIMIT {
+        reduce_fast::<HW, true>(x)
+    } else {
+        reduce_ph_u64::<HW>(x)
+    }
+}
+
+/// Relative error bound of `eval_sincos64_dd` (2^-84 absolute on values of
+/// magnitude at least `sin(pi / 128)`, and about 2^-100 relative next to the
+/// zeros of sin and cos), with margin for directed-mode arithmetic.
+const DD_REL_ERR: f64 = f64::from_bits(0x3b40_0000_0000_0000); // 2^-75
+
+/// `v.0 + v.1` rounded in the active mode when Ziv's test with relative error
+/// `rel` settles it, otherwise `slow()` (a triple-double evaluation): the
+/// directed-mode results are then correctly rounded.
+#[inline(always)]
+pub(super) fn round_dd_or(v: (f64, f64), rel: f64, slow: impl FnOnce() -> f64) -> f64 {
+    match round_if_determined(v.0, v.1, v.0.abs() * rel) {
+        Some(r) => r,
+        None => slow(),
+    }
+}
+
+/// `f(x)` for an odd `f` with `f(x) = x (1 + O(x^2))` and tiny `x` (the
+/// correction below a quarter ULP), its sign that of `delta`: like glibc, `x`
+/// itself in round-to-nearest without INEXACT (UNDERFLOW for subnormal `x`),
+/// and `round_tiny` in the directed modes. The mode is read from the control
+/// register, which raises no flags.
+#[inline(always)]
+pub(super) fn tiny_odd_result(x: f64, delta: f64) -> f64 {
+    if x == 0.0 {
+        return x;
+    }
+    if !mode_is_nearest() {
+        return round_tiny(x, delta);
+    }
+    if x.to_bits() & !SIGN_BIT < f64::MIN_POSITIVE.to_bits() {
+        super::utils::raise_underflow();
+    }
+    x
+}
+
+/// Triple-double `sin(x)` rounded in the active mode.
+#[cold]
+#[inline(never)]
+fn sin_td<const HW: bool>(x: f64) -> f64 {
+    let (s, _) = sincos_td_any::<HW>(x);
+    s.0 + (s.1 + s.2)
+}
+
+/// Triple-double `cos(x)` rounded in the active mode.
+#[cold]
+#[inline(never)]
+fn cos_td<const HW: bool>(x: f64) -> f64 {
+    let (_, c) = sincos_td_any::<HW>(x);
+    c.0 + (c.1 + c.2)
 }
 
 /// Defines a `#[cold] #[inline(never)]` `{soft, fma, hw}` wrapper triplet and
@@ -569,38 +654,39 @@ fn sin_large_body<const HW: bool>(x: f64, ax: u64) -> f64 {
     if ax >= EXP_MASK {
         return super::domain_nan(x);
     }
-    let (k, r, dr) = reduce_ph_u64::<HW>(x);
-    if rounds_to_nearest() {
-        eval_sin64::<HW>(k, r, dr)
-    } else {
-        let (s, _) = eval_sincos64_dd::<HW>(k, r, dr);
-        s.0 + s.1
+    if !rounds_to_nearest() {
+        return sin_directed_body::<HW>(x);
     }
+    let (k, r, dr) = reduce_ph_u64::<HW>(x);
+    eval_sin64::<HW>(k, r, dr)
 }
 
 #[inline(always)]
 fn sin_directed_body<const HW: bool>(x: f64) -> f64 {
     let (s, _) = sincos_dd_any::<HW>(x);
-    s.0 + s.1
+    round_dd_or(s, DD_REL_ERR, || sin_td::<HW>(x))
 }
 
-cold_trig_dispatch!(sin_large, sin_large_soft, sin_large_fma, sin_large_hw, sin_large_body(x: f64, ax: u64) -> f64);
-cold_trig_dispatch!(sin_directed, sin_directed_soft, sin_directed_fma, sin_directed_hw, sin_directed_body(x: f64) -> f64);
+cold_trig_dispatch!(
+    sin_large,
+    sin_large_soft,
+    sin_large_fma,
+    sin_large_hw,
+    sin_large_body(x: f64, ax: u64) -> f64
+);
+cold_trig_dispatch!(
+    sin_directed,
+    sin_directed_soft,
+    sin_directed_fma,
+    sin_directed_hw,
+    sin_directed_body(x: f64) -> f64
+);
 
 #[inline(always)]
 fn sin_impl<const HW: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax < 0x3e50_0000_0000_0000 {
-        if ax == 0 {
-            return x;
-        }
-        if !rounds_to_nearest() {
-            return round_tiny(x, -x);
-        }
-        if ax < f64::MIN_POSITIVE.to_bits() {
-            super::utils::raise_underflow();
-        }
-        return x;
+        return tiny_odd_result(x, -x);
     }
     if ax >= FAST_LIMIT {
         return sin_large::<HW>(x, ax);
@@ -631,23 +717,33 @@ fn cos_large_body<const HW: bool>(x: f64, ax: u64) -> f64 {
     if ax >= EXP_MASK {
         return super::domain_nan(x);
     }
-    let (k, r, dr) = reduce_ph_u64::<HW>(x);
-    if rounds_to_nearest() {
-        eval_sin64::<HW>(k.wrapping_add(32), r, dr)
-    } else {
-        let (_, c) = eval_sincos64_dd::<HW>(k, r, dr);
-        c.0 + c.1
+    if !rounds_to_nearest() {
+        return cos_directed_body::<HW>(x);
     }
+    let (k, r, dr) = reduce_ph_u64::<HW>(x);
+    eval_sin64::<HW>(k.wrapping_add(32), r, dr)
 }
 
 #[inline(always)]
 fn cos_directed_body<const HW: bool>(x: f64) -> f64 {
     let (_, c) = sincos_dd_any::<HW>(x);
-    c.0 + c.1
+    round_dd_or(c, DD_REL_ERR, || cos_td::<HW>(x))
 }
 
-cold_trig_dispatch!(cos_large, cos_large_soft, cos_large_fma, cos_large_hw, cos_large_body(x: f64, ax: u64) -> f64);
-cold_trig_dispatch!(cos_directed, cos_directed_soft, cos_directed_fma, cos_directed_hw, cos_directed_body(x: f64) -> f64);
+cold_trig_dispatch!(
+    cos_large,
+    cos_large_soft,
+    cos_large_fma,
+    cos_large_hw,
+    cos_large_body(x: f64, ax: u64) -> f64
+);
+cold_trig_dispatch!(
+    cos_directed,
+    cos_directed_soft,
+    cos_directed_fma,
+    cos_directed_hw,
+    cos_directed_body(x: f64) -> f64
+);
 
 #[inline(always)]
 fn cos_impl<const HW: bool>(x: f64) -> f64 {
@@ -656,7 +752,7 @@ fn cos_impl<const HW: bool>(x: f64) -> f64 {
         if ax == 0 {
             return 1.0;
         }
-        if !rounds_to_nearest() {
+        if !mode_is_nearest() {
             return round_tiny(1.0, -1.0);
         }
         return 1.0;
@@ -691,13 +787,11 @@ fn sincos_large_body<const HW: bool>(x: f64, ax: u64) -> (f64, f64) {
         let nan = super::domain_nan(x);
         return (nan, nan);
     }
-    let (k, r, dr) = reduce_ph_u64::<HW>(x);
-    if rounds_to_nearest() {
-        eval_sincos64::<HW>(k, r, dr)
-    } else {
-        let (s, c) = eval_sincos64_dd::<HW>(k, r, dr);
-        (s.0 + s.1, c.0 + c.1)
+    if !rounds_to_nearest() {
+        return sincos_directed_body::<HW>(x);
     }
+    let (k, r, dr) = reduce_ph_u64::<HW>(x);
+    eval_sincos64::<HW>(k, r, dr)
 }
 
 #[inline(always)]
@@ -709,16 +803,31 @@ fn sincos_directed_body<const HW: bool>(x: f64) -> (f64, f64) {
             round_tiny(1.0, -1.0)
         } else {
             let (_, c_dd) = eval_sincos64_dd::<HW>(0, x, 0.0);
-            c_dd.0 + c_dd.1
+            round_dd_or(c_dd, DD_REL_ERR, || cos_td::<HW>(x))
         };
         return (s, c);
     }
     let (s, c) = sincos_dd_any::<HW>(x);
-    (s.0 + s.1, c.0 + c.1)
+    (
+        round_dd_or(s, DD_REL_ERR, || sin_td::<HW>(x)),
+        round_dd_or(c, DD_REL_ERR, || cos_td::<HW>(x)),
+    )
 }
 
-cold_trig_dispatch!(sincos_large, sincos_large_soft, sincos_large_fma, sincos_large_hw, sincos_large_body(x: f64, ax: u64) -> (f64, f64));
-cold_trig_dispatch!(sincos_directed, sincos_directed_soft, sincos_directed_fma, sincos_directed_hw, sincos_directed_body(x: f64) -> (f64, f64));
+cold_trig_dispatch!(
+    sincos_large,
+    sincos_large_soft,
+    sincos_large_fma,
+    sincos_large_hw,
+    sincos_large_body(x: f64, ax: u64) -> (f64, f64)
+);
+cold_trig_dispatch!(
+    sincos_directed,
+    sincos_directed_soft,
+    sincos_directed_fma,
+    sincos_directed_hw,
+    sincos_directed_body(x: f64) -> (f64, f64)
+);
 
 #[inline(always)]
 fn sincos_impl<const HW: bool>(x: f64) -> (f64, f64) {
@@ -727,7 +836,7 @@ fn sincos_impl<const HW: bool>(x: f64) -> (f64, f64) {
         if ax == 0 {
             return (x, 1.0);
         }
-        if !rounds_to_nearest() {
+        if !mode_is_nearest() {
             return sincos_directed::<HW>(x);
         }
         if ax < f64::MIN_POSITIVE.to_bits() {

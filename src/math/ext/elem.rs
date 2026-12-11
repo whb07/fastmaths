@@ -3,7 +3,8 @@
 //! inverse trigonometry, hyperbolic functions, and `pow`.
 
 use super::ExtFloat;
-use super::data::{LN2, LN10, PI, TWO_OVER_PI, TWO_OVER_PI_EXT};
+use super::data::{INV_LN2, INV_LN10, LN2, LN10, PI, TWO_OVER_PI, TWO_OVER_PI_EXT};
+use super::tables::{ATAN_TABLE, LN_TABLE, SINCOS_TABLE};
 use core::cmp::Ordering;
 
 // ---- Exponentials ----
@@ -19,7 +20,7 @@ fn expm1_small(r: ExtFloat) -> ExtFloat {
     let mut sum = u;
     let mut k = 2u64;
     while k <= 32 {
-        term = term.mul(u).div_u64(k);
+        term = term.mul(u).div_small(k);
         sum = sum.add(term);
         if term.is_zero() || sum.exp - term.exp > 195 {
             break;
@@ -39,8 +40,7 @@ pub(crate) fn exp(x: ExtFloat) -> ExtFloat {
         return ExtFloat::ONE;
     }
     // k = round(x / ln2), r = x - k * ln2 with |r| <= ln(2)/2 < 0.35.
-    let q = x.div(LN2);
-    let (k, _) = q.round_nearest_i64();
+    let (k, _) = x.mul(INV_LN2).round_nearest_i64();
     let r = x.sub(LN2.mul(ExtFloat::from_i64(k)));
     let e_r = ExtFloat::ONE.add(expm1_small(r));
     e_r.ldexp(k as i32)
@@ -95,7 +95,7 @@ pub(crate) fn ln(x: ExtFloat) -> ExtFloat {
             return log1p(xm1);
         }
     }
-    // Normalize m in [sqrt(0.5), sqrt(2)] so |m - 1| is small.
+    // Normalize m in [sqrt(0.5), sqrt(2)].
     let mut e = x.exp;
     let mut m = ExtFloat {
         sign: false,
@@ -108,26 +108,26 @@ pub(crate) fn ln(x: ExtFloat) -> ExtFloat {
         m.exp = -1;
         e += 1;
     }
-    // Take 3 square roots so m_3 in [0.957, 1.045], |t| <= 0.0217.
-    for _ in 0..3 {
-        m = m.sqrt();
-    }
-    let t = m.sub(ExtFloat::ONE).div(m.add(ExtFloat::ONE));
+    // m = c (1 + d) with c = k / 128 the nearest such value:
+    // ln(m) = ln(c) + 2 atanh(t), t = (m - c) / (m + c), |t| < 2^-8.4
+    // (m - c is exact). Twelve terms reach 2^-200.
+    let k = (((m.hi >> (119 - m.exp)) + 1) >> 1) as u64;
+    let c = ExtFloat::from_u64(k).ldexp(-7);
+    let t = m.sub(c).div(m.add(c));
     let t2 = t.mul(t);
     let mut pow = t;
     let mut sum = t;
-    let mut k = 3u64;
-    while k <= 51 {
+    let mut j = 3u64;
+    while j <= 31 {
         pow = pow.mul(t2);
-        let term = pow.div_u64(k);
+        let term = pow.div_small(j);
         sum = sum.add(term);
         if term.is_zero() || sum.exp - term.exp > 195 {
             break;
         }
-        k += 2;
+        j += 2;
     }
-    // ln(m) = 8 * 2 * sum = 16 * sum
-    let ln_m = sum.ldexp(4);
+    let ln_m = LN_TABLE[(k - 90) as usize].add(sum.ldexp(1));
     if e == 0 {
         ln_m
     } else {
@@ -141,12 +141,12 @@ pub(crate) fn log2(x: ExtFloat) -> ExtFloat {
     if x.hi == (1u128 << 127) && x.lo == 0 {
         return ExtFloat::from_i64(x.exp as i64);
     }
-    ln(x).div(LN2)
+    ln(x).mul(INV_LN2)
 }
 
 /// `log10(x)` for positive `x`.
 pub(crate) fn log10(x: ExtFloat) -> ExtFloat {
-    ln(x).div(LN10)
+    ln(x).mul(INV_LN10)
 }
 
 /// `ln(1 + x)` for `x > -1`, accurate near zero.
@@ -163,7 +163,7 @@ pub(crate) fn log1p(x: ExtFloat) -> ExtFloat {
         let mut k = 3u64;
         while k <= 85 {
             pow = pow.mul(t2);
-            let term = pow.div_u64(k);
+            let term = pow.div_small(k);
             sum = sum.add(term);
             if term.is_zero() || sum.exp - term.exp > 195 {
                 break;
@@ -332,39 +332,44 @@ pub(crate) fn reduce_pio2(x: ExtFloat) -> (u8, ExtFloat) {
     (q, f_ext.mul(PI.ldexp(-1)))
 }
 
-/// Evaluate `(sin(r), cos(r))` for `|r| <= pi / 4` to ~190 bits.
+/// Evaluate `(sin(r), cos(r))` for `|r| <= pi / 4` to ~190 bits:
+/// `|r| = c + d` with `c = k / 64` from a table and `|d| <= 1/128` (exact),
+/// whose series need ten terms each.
 fn sincos_reduced(r: ExtFloat) -> (ExtFloat, ExtFloat) {
     if r.is_zero() {
         return (ExtFloat::ZERO, ExtFloat::ONE);
     }
-    // Halve 3 times so |u| <= pi/32 < 0.0982; 16 terms reach < 2^-210.
-    let u = r.ldexp(-3);
-    let neg_u2 = u.mul(u).neg();
-    let mut s_term = u;
-    let mut s_sum = u;
-    let mut c_term = neg_u2.ldexp(-1); // -u^2 / 2
+    let a = r.abs();
+    let k = ((a.to_f64_approx() * 64.0 + 0.5) as u64).min(51);
+    let d = a.sub(ExtFloat::from_u64(k).ldexp(-6));
+    let neg_d2 = d.mul(d).neg();
+    let mut s_term = d;
+    let mut s_sum = d;
+    let mut c_term = neg_d2.ldexp(-1); // -d^2 / 2
     let mut c_m1 = c_term;
-    let mut k = 1u64;
-    while k <= 18 {
-        let k2 = 2 * k;
-        s_term = s_term.mul(neg_u2).div_u64(k2 * (k2 + 1));
+    let mut j = 1u64;
+    while j <= 18 && !d.is_zero() {
+        let j2 = 2 * j;
+        s_term = s_term.mul(neg_d2).div_small(j2).div_small(j2 + 1);
         s_sum = s_sum.add(s_term);
-        c_term = c_term.mul(neg_u2).div_u64((k2 + 1) * (k2 + 2));
+        c_term = c_term.mul(neg_d2).div_small(j2 + 1).div_small(j2 + 2);
         c_m1 = c_m1.add(c_term);
         if s_term.is_zero() || s_sum.exp - s_term.exp > 195 {
             break;
         }
-        k += 1;
+        j += 1;
     }
-    let mut s = s_sum;
-    let mut c = ExtFloat::ONE.add(c_m1);
-    // Double-angle 3 times: sin(2a) = 2*s*c, cos(2a) = 1 - 2*s^2.
-    for _ in 0..3 {
-        let s2 = s.mul(c).ldexp(1);
-        let c2 = ExtFloat::ONE.sub(s.mul(s).ldexp(1));
-        s = s2;
-        c = c2;
-    }
+    let (mut s, c) = if k == 0 {
+        (s_sum, ExtFloat::ONE.add(c_m1))
+    } else {
+        // sin(c + d) = S + (S (cos d - 1) + C sin d), likewise the cosine.
+        let [sk, ck] = SINCOS_TABLE[k as usize];
+        (
+            sk.add(sk.mul(c_m1).add(ck.mul(s_sum))),
+            ck.add(ck.mul(c_m1).sub(sk.mul(s_sum))),
+        )
+    };
+    s.sign = r.sign;
     (s, c)
 }
 
@@ -396,27 +401,39 @@ pub(crate) fn atan(x: ExtFloat) -> ExtFloat {
     let sign = x.sign;
     let ax = x.abs();
     let recip_reduced = ax.cmp_abs(ExtFloat::ONE) == Ordering::Greater;
-    let mut t = if recip_reduced { ax.recip() } else { ax };
-    // Apply half-angle formula 4 times: atan(t) = 2 * atan(t / (1 + sqrt(1 + t^2))).
-    // After 4 steps, |t| <= tan(pi / 64) < 0.0491 -> 24 terms reach < 2^-210!
-    for _ in 0..4 {
-        let denom = ExtFloat::ONE.add(ExtFloat::ONE.add(t.mul(t)).sqrt());
-        t = t.div(denom);
+    // atan(a) = atan(c) + atan((a - c) / (1 + a c)) with c = k / 64 next to
+    // a (or to 1 / a, as pi/2 - atan(1 / a), with the same single division:
+    // (1 / a - c) / (1 + c / a) = (1 - c a) / (a + c)). The reduced
+    // argument is below 2^-6.9: fourteen terms reach 2^-200.
+    let af = ax.to_f64_approx();
+    let k = if recip_reduced {
+        (64.0 / af + 0.5) as u64
+    } else {
+        (64.0 * af + 0.5) as u64
     }
+    .min(64);
+    let c = ExtFloat::from_u64(k).ldexp(-6);
+    let t = if k == 0 {
+        if recip_reduced { ax.recip() } else { ax }
+    } else if recip_reduced {
+        ExtFloat::ONE.sub(c.mul(ax)).div(ax.add(c))
+    } else {
+        ax.sub(c).div(ExtFloat::ONE.add(ax.mul(c)))
+    };
     let neg_t2 = t.mul(t).neg();
     let mut pow = t;
     let mut sum = t;
-    let mut k = 3u64;
-    while k <= 55 {
+    let mut j = 3u64;
+    while j <= 35 {
         pow = pow.mul(neg_t2);
-        let term = pow.div_u64(k);
+        let term = pow.div_small(j);
         sum = sum.add(term);
         if term.is_zero() || sum.exp - term.exp > 195 {
             break;
         }
-        k += 2;
+        j += 2;
     }
-    let mut res = sum.ldexp(4);
+    let mut res = ATAN_TABLE[k as usize].add(sum);
     if recip_reduced {
         res = PI.ldexp(-1).sub(res);
     }
@@ -488,8 +505,10 @@ pub(crate) fn tanh(x: ExtFloat) -> ExtFloat {
     }
     let sign = x.sign;
     let ax = x.abs();
-    // For |x| > 100: 1 - tanh(|x|) < 2 * e^-200 < 2^-287 -> 1 - 2^-287 (captured cleanly).
-    if ax.exp >= 7 {
+    // For |x| > 67: 1 - tanh(|x|) < 2 e^-134 < 2^-192, below what the
+    // quotient can hold: just inside 1, so that a directed mode rounds to
+    // the right side.
+    if ax.to_f64_approx() > 67.0 {
         let mut r = ExtFloat::ONE.sub(ExtFloat::ONE.ldexp(-190));
         r.sign = sign;
         return r;

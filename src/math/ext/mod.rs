@@ -6,10 +6,68 @@
 
 pub(crate) mod data;
 pub(crate) mod elem;
+pub(crate) mod libm;
+pub(crate) mod mp;
 pub(crate) mod special;
+mod tables;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod test_support;
 
 use super::arch::Rounding;
 use core::cmp::Ordering;
+
+/// `1/3` rounded to 192 bits.
+const ONE_THIRD: ExtFloat = ExtFloat {
+    sign: false,
+    exp: -2,
+    hi: 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa,
+    lo: 0xaaaa_aaaa_aaaa_aaab,
+};
+
+/// `1 / k` truncated to 192 bits, for `2 <= k < 2^32`.
+const fn reciprocal(k: u64) -> ExtFloat {
+    // The binary fraction of 1 / k in eight 32-bit digits.
+    let (mut rem, mut hi, mut lo) = (1u64, 0u128, 0u128);
+    let mut i = 0;
+    while i < 8 {
+        let cur = rem << 32;
+        let q = cur / k;
+        rem = cur - q * k;
+        if i < 4 {
+            hi = (hi << 32) | q as u128;
+        } else {
+            lo = (lo << 32) | q as u128;
+        }
+        i += 1;
+    }
+    let lz = hi.leading_zeros();
+    let (hi, lo) = if lz == 0 {
+        (hi, lo)
+    } else {
+        ((hi << lz) | (lo >> (128 - lz)), lo << lz)
+    };
+    ExtFloat {
+        sign: false,
+        exp: -(lz as i32) - 1,
+        hi,
+        lo: (lo >> 64) as u64,
+    }
+}
+
+/// `1 / k` for `k < 256` (entry 0 is unused).
+static RECIPROCALS: [ExtFloat; 256] = {
+    let mut table = [ExtFloat::ONE; 256];
+    let mut k = 2;
+    while k < 256 {
+        table[k] = reciprocal(k as u64);
+        k += 1;
+    }
+    table
+};
 
 /// Normalized 192-bit binary floating-point value:
 /// `(-1)^sign * ((hi * 2^64 + lo) / 2^191) * 2^exp`, with MSB at bit 191 (`hi >> 127 == 1`)
@@ -116,53 +174,6 @@ impl ExtFloat {
         }
     }
 
-    #[inline(always)]
-    pub fn from_f64(x: f64) -> Self {
-        let bits = x.to_bits();
-        let sign = (bits >> 63) != 0;
-        let exp = ((bits >> 52) & 0x7ff) as i32;
-        let frac = bits & ((1u64 << 52) - 1);
-        if exp == 0 {
-            if frac == 0 {
-                return Self {
-                    sign,
-                    exp: 0,
-                    hi: 0,
-                    lo: 0,
-                };
-            }
-            let lz = frac.leading_zeros();
-            let shift = lz - 11; // bit 52 at position 11 from MSB
-            let m = frac << shift;
-            return Self {
-                sign,
-                exp: -1022 - (shift as i32),
-                hi: (m as u128) << 75,
-                lo: 0,
-            };
-        }
-        let m = frac | (1u64 << 52);
-        Self {
-            sign,
-            exp: exp - 1023,
-            hi: (m as u128) << 75,
-            lo: 0,
-        }
-    }
-
-    /// Approximate `f64` value with exponent clamped to `[0, 1]` (returns `(mantissa_in_1_2, exp)`).
-    #[inline(always)]
-    pub fn approx_mantissa_f64(self) -> f64 {
-        if self.is_zero() {
-            return 0.0;
-        }
-        let top53 = (self.hi >> 75) as u64;
-        let bits = (if self.sign { 1u64 << 63 } else { 0 })
-            | (1023u64 << 52)
-            | (top53 & ((1u64 << 52) - 1));
-        f64::from_bits(bits)
-    }
-
     /// Approximate signed `f64` (saturating safely if exponent exceeds `f64` range).
     #[inline(always)]
     pub fn to_f64_approx(self) -> f64 {
@@ -201,6 +212,7 @@ impl ExtFloat {
             .then_with(|| self.lo.cmp(&other.lo))
     }
 
+    #[cfg_attr(not(feature = "f80"), allow(dead_code))]
     #[inline(always)]
     pub fn cmp_val(self, other: Self) -> Ordering {
         if self.is_zero() && other.is_zero() {
@@ -270,37 +282,29 @@ impl ExtFloat {
         Self { sign, exp, hi, lo }
     }
 
-    /// Exact-sticky 192-bit addition for IEEE 754 `Add`/`Sub`/`FMA` on `F80`/`F128`:
-    /// even when `|a.exp - b.exp| >= 195`, preserves a sticky bit in bit 0 of `lo`
-    /// so final rounding to 64 or 113 bits is 100% bit-exact and flag-exact in all 4 modes.
+    /// `self` plus a term of sign `negative` 2^-180 below its leading bit:
+    /// far below the last bit of any target format, it only sets the sticky
+    /// bit, so the rounded result moves one step in that direction where the
+    /// mode rounds that way (for `f(x) = x (1 +- tiny)` at tiny `x`).
+    #[inline]
+    pub(crate) fn nudge(self, negative: bool) -> Self {
+        self.add_exact_sticky(ExtFloat {
+            sign: negative,
+            exp: self.exp - 180,
+            hi: 1u128 << 127,
+            lo: 0,
+        })
+    }
+
+    /// Addition with a single final rounding in mind: the result's top 191 bits are
+    /// exact and bit 0 of `lo` is a sticky ("jam") bit that is set whenever any
+    /// nonzero bits were discarded, so a later [`round_ext_to_ieee`] to 64 or 113
+    /// bits is correctly rounded in every rounding mode (no 192-bit double rounding).
+    ///
+    /// Both operands must have their own bit 0 clear (true for every value that
+    /// carries at most 191 significant bits, e.g. any `F80`/`F128` or exact product).
     pub fn add_exact_sticky(self, rhs: Self) -> Self {
-        if self.is_zero() {
-            return rhs;
-        }
-        if rhs.is_zero() {
-            return self;
-        }
-        let (a, b) = if self.cmp_abs(rhs) != Ordering::Less {
-            (self, rhs)
-        } else {
-            (rhs, self)
-        };
-        let diff = (a.exp - b.exp) as u32;
-        if diff >= 195 {
-            if a.sign == b.sign {
-                return Self {
-                    sign: a.sign,
-                    exp: a.exp,
-                    hi: a.hi,
-                    lo: a.lo | 1,
-                };
-            }
-            // Subtract tiny epsilon from |a|: subtract 1 from the 192-bit significand.
-            let (lo, borrow) = a.lo.overflowing_sub(1);
-            let hi = a.hi.wrapping_sub(borrow as u128);
-            return Self::normalize_round(a.sign, a.exp, hi, lo, false, true);
-        }
-        self.add(rhs)
+        Wide::from_ext(self).add(Wide::from_ext(rhs)).0.to_ext_jam()
     }
 
     /// 192-bit addition `self + rhs`.
@@ -402,23 +406,32 @@ impl ExtFloat {
         self.mul(Self::from_u64(k))
     }
 
-    /// 192-bit reciprocal `1 / self` via `f64`-seeded Newton-Raphson (53 -> 105 -> 192 bits).
+    /// 192-bit reciprocal `1 / self`: a 125-bit integer reciprocal of the top
+    /// 128 bits ([`recip_u128`]) and one Newton-Raphson step. Uses no
+    /// floating-point hardware, so it never raises IEEE exception flags.
     pub fn recip(self) -> Self {
         debug_assert!(!self.is_zero());
-        let m_f64 = self.approx_mantissa_f64();
-        let mut r = Self::from_f64(1.0 / m_f64);
-        // Normalize self into [1, 2) for the iteration, then adjust exp at the end.
         let x = Self {
-            sign: self.sign,
+            sign: false,
             exp: 0,
             hi: self.hi,
             lo: self.lo,
         };
-        // 3 Newton steps lift 53 -> 105 -> 192 bits cleanly.
-        for _ in 0..3 {
-            let err = Self::TWO.sub(x.mul(r));
-            r = r.mul(err);
-        }
+        // ~2^255 / hi in (2^127, 2^128]: 1 / x scaled by 2^128 (saturated
+        // for x = 1, which the Newton step absorbs).
+        let seed = recip_u128(self.hi);
+        let mut r = if seed >> 127 != 0 {
+            Self {
+                sign: false,
+                exp: -1,
+                hi: seed,
+                lo: 0,
+            }
+        } else {
+            Self::ONE
+        };
+        r = r.mul(Self::TWO.sub(x.mul(r)));
+        r.sign = self.sign;
         r.ldexp(-self.exp)
     }
 
@@ -434,9 +447,61 @@ impl ExtFloat {
         q.add(rem.mul(inv))
     }
 
-    #[inline]
+    /// Division by a small integer: exact long division of the 192-bit significand
+    /// in 32-bit digits using native `u64` division (round-to-nearest at 192 bits).
     pub fn div_u64(self, k: u64) -> Self {
-        self.div(Self::from_u64(k))
+        debug_assert!(k != 0);
+        if self.is_zero() {
+            return Self::ZERO;
+        }
+        if k >> 32 != 0 {
+            return self.div(Self::from_u64(k));
+        }
+        let digits = [
+            (self.hi >> 96) as u32,
+            (self.hi >> 64) as u32,
+            (self.hi >> 32) as u32,
+            self.hi as u32,
+            (self.lo >> 32) as u32,
+            self.lo as u32,
+            0,
+            0,
+        ];
+        let mut rem = 0u64;
+        let mut qh = 0u128;
+        let mut ql = 0u128;
+        for (i, &d) in digits.iter().enumerate() {
+            let cur = (rem << 32) | d as u64;
+            let q = cur / k;
+            rem = cur - q * k;
+            if i < 4 {
+                qh = (qh << 32) | q as u128;
+            } else {
+                ql = (ql << 32) | q as u128;
+            }
+        }
+        // Quotient (qh, ql) = floor(sig * 2^64 / k) >= 2^223, so lz <= 32.
+        let lz = qh.leading_zeros();
+        let (hi, low) = if lz == 0 {
+            (qh, ql)
+        } else {
+            ((qh << lz) | (ql >> (128 - lz)), ql << lz)
+        };
+        let lo = (low >> 64) as u64;
+        let guard = (low >> 63) & 1 != 0;
+        let sticky = (low & ((1u128 << 63) - 1)) != 0 || rem != 0;
+        Self::normalize_round(self.sign, self.exp - lz as i32, hi, lo, guard, sticky)
+    }
+
+    /// Division by a small integer as a product with its tabulated
+    /// reciprocal (within an ulp of the quotient; about ten times faster
+    /// than [`Self::div_u64`]), for the terms of the series.
+    #[inline]
+    pub fn div_small(self, k: u64) -> Self {
+        match RECIPROCALS.get(k as usize) {
+            Some(&inv) if k != 0 => self.mul(inv),
+            _ => self.div_u64(k),
+        }
     }
 
     /// 192-bit square root for non-negative `self`.
@@ -453,8 +518,10 @@ impl ExtFloat {
             hi: self.hi,
             lo: self.lo,
         };
-        let x_f64 = x.approx_mantissa_f64() * if odd { 2.0 } else { 1.0 };
-        let mut r = Self::from_f64(1.0 / super::sqrt(x_f64));
+        // Integer seed (no FP flags): s = isqrt(x * 2^62) ~= sqrt(x) * 2^31, x in [1, 4).
+        let x64 = (self.hi >> (65 - u32::from(odd))) as u64;
+        let s = x64.isqrt().max(1);
+        let mut r = Self::from_u64(((1u64 << 63) / s).min(u32::MAX as u64)).ldexp(-32);
         let three = Self::from_u64(3);
         for _ in 0..3 {
             let r2 = r.mul(r);
@@ -462,8 +529,9 @@ impl ExtFloat {
             r = r.mul(corr).ldexp(-1);
         }
         let y = x.mul(r);
-        // Final Heron refinement: 0.5 * (y + x / y)
-        let y = y.add(x.div(y)).ldexp(-1);
+        // Final refinement y + (x - y^2) / (2 y), the division as a product
+        // with r ~ 1 / y (the correction is far below the last bits of y).
+        let y = y.add(x.sub(y.mul(y)).mul(r).ldexp(-1));
         y.ldexp(out_exp)
     }
 
@@ -482,18 +550,19 @@ impl ExtFloat {
             hi: self.hi,
             lo: self.lo,
         };
-        let scale = match rem {
-            0 => 1.0,
-            1 => 2.0,
-            _ => 4.0,
-        };
-        let x_f64 = x.approx_mantissa_f64() * scale;
-        let mut y = Self::from_f64(super::cbrt(x_f64));
-        let three = Self::from_u64(3);
-        for _ in 0..3 {
+        // Integer seed (no FP flags): bitwise cube root of x * 2^60, x in [1, 8).
+        let n = (self.hi >> (67 - rem as u32)) as u64;
+        let mut c = 0u64;
+        for b in (0..21).rev() {
+            let t = c | (1u64 << b);
+            if t * t * t <= n {
+                c = t;
+            }
+        }
+        let mut y = Self::from_u64(c).ldexp(-20);
+        for _ in 0..4 {
             let y2 = y.mul(y);
-            let num = y.ldexp(1).add(x.div(y2));
-            y = num.div(three);
+            y = y.ldexp(1).add(x.div(y2)).mul(ONE_THIRD);
         }
         let mut out = y.ldexp(q);
         out.sign = sign;
@@ -683,16 +752,17 @@ pub(crate) fn round_ext_to_ieee(
 
     let top_bit = 1u128 << (prec - 1);
     if subnormal_shift > 0 {
-        let tiny_after = sig < top_bit;
-        let tiny_before = true;
-        let underflow = inexact
-            && if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-                tiny_after
-            } else {
-                tiny_before
-            };
-        if !tiny_after {
-            // Rounded up from max subnormal to min normal!
+        let rounded_to_normal = sig >= top_bit;
+        // x86 detects tininess after rounding (to `prec` bits with an unbounded
+        // exponent range); other targets (AArch64, soft-fp) before rounding.
+        let tiny = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            !(exp == min_exp - 1 && rounds_up_to_power_of_two(v, prec, mode))
+        } else {
+            true
+        };
+        let underflow = inexact && tiny;
+        if rounded_to_normal {
+            // Rounded up from the largest subnormal to the smallest normal.
             return (top_bit, 1, false, underflow, inexact);
         }
         return (sig, 0, false, underflow, inexact);
@@ -708,4 +778,444 @@ pub(crate) fn round_ext_to_ieee(
     }
     let biased = out_exp + (max_exp); // bias == max_exp == 16383
     (sig, biased, false, false, inexact)
+}
+
+/// Whether rounding `v` (with `v.exp` unchanged) to `prec` bits in `mode` carries
+/// into the next power of two, i.e. the rounded magnitude is `2^(v.exp + 1)`.
+fn rounds_up_to_power_of_two(v: ExtFloat, prec: u32, mode: Rounding) -> bool {
+    let (sh_hi, sh_lo, guard, sticky) = shr_192(v.hi, v.lo, 192 - prec);
+    let sig = ((sh_hi as u64) as u128) << 64 | (sh_lo as u128);
+    if sig != (1u128 << prec) - 1 || !(guard || sticky) {
+        return false;
+    }
+    match mode {
+        Rounding::Nearest => guard,
+        Rounding::Down => v.sign,
+        Rounding::Up => !v.sign,
+        Rounding::TowardZero => false,
+    }
+}
+
+// ---- Exact integer kernels for correctly rounded F80 / F128 arithmetic ----
+
+/// Exact `128 x 128 -> 256`-bit unsigned product `(hi, lo)`.
+#[inline]
+pub(crate) fn mul_128x128(a: u128, b: u128) -> (u128, u128) {
+    let a0 = a as u64 as u128;
+    let a1 = a >> 64;
+    let b0 = b as u64 as u128;
+    let b1 = b >> 64;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
+    let lo = (p00 as u64 as u128) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// 256-bit significand with a sticky ("jam") bit, used to add exact values and
+/// round only once. Value is `(hi * 2^128 + lo) / 2^255 * 2^exp`; nonzero values
+/// are normalized (bit 127 of `hi` set).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wide {
+    pub sign: bool,
+    pub exp: i32,
+    pub hi: u128,
+    pub lo: u128,
+}
+
+impl Wide {
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Exact widening of a (normalized or zero) `ExtFloat`.
+    #[inline]
+    pub fn from_ext(e: ExtFloat) -> Self {
+        Self {
+            sign: e.sign,
+            exp: e.exp,
+            hi: e.hi,
+            lo: (e.lo as u128) << 64,
+        }
+    }
+
+    /// Exact product of two normalized significands (bit 127 set) whose values are
+    /// `a / 2^127 * 2^ea` and `b / 2^127 * 2^eb`.
+    #[inline]
+    pub fn product(sign: bool, ea: i32, a: u128, eb: i32, b: u128) -> Self {
+        let (h, l) = mul_128x128(a, b);
+        if h >> 127 != 0 {
+            Self {
+                sign,
+                exp: ea + eb + 1,
+                hi: h,
+                lo: l,
+            }
+        } else {
+            Self {
+                sign,
+                exp: ea + eb,
+                hi: (h << 1) | (l >> 127),
+                lo: l << 1,
+            }
+        }
+    }
+
+    /// Narrow to an `ExtFloat`, jamming every discarded bit into bit 0 of `lo`.
+    #[inline]
+    pub fn to_ext_jam(self) -> ExtFloat {
+        if self.is_zero() {
+            return ExtFloat::ZERO;
+        }
+        ExtFloat {
+            sign: self.sign,
+            exp: self.exp,
+            hi: self.hi,
+            lo: ((self.lo >> 64) as u64) | u64::from(self.lo as u64 != 0),
+        }
+    }
+
+    fn cmp_abs(self, other: Self) -> Ordering {
+        match (self.is_zero(), other.is_zero()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => self
+                .exp
+                .cmp(&other.exp)
+                .then_with(|| self.hi.cmp(&other.hi))
+                .then_with(|| self.lo.cmp(&other.lo)),
+        }
+    }
+
+    /// `self + rhs` keeping the top 255 bits exact plus a jam bit; also returns
+    /// whether any nonzero bits were discarded. Requires bit 0 of the
+    /// larger-magnitude operand to be clear (true for at most 255-bit values).
+    /// An exactly zero sum is returned as `+0` (callers choose its sign).
+    pub fn add(self, rhs: Self) -> (Self, bool) {
+        if self.is_zero() {
+            return (rhs, false);
+        }
+        if rhs.is_zero() {
+            return (self, false);
+        }
+        let (a, b) = if self.cmp_abs(rhs) != Ordering::Less {
+            (self, rhs)
+        } else {
+            (rhs, self)
+        };
+        let d = (a.exp as i64 - b.exp as i64).min(1024) as u32;
+        let (bh, bl, lost) = shr256_jam(b.hi, b.lo, d);
+        if a.sign == b.sign {
+            let (l, c0) = a.lo.overflowing_add(bl);
+            let (h1, c1) = a.hi.overflowing_add(bh);
+            let (h, c2) = h1.overflowing_add(c0 as u128);
+            if c1 || c2 {
+                let dropped = l & 1;
+                let out = Self {
+                    sign: a.sign,
+                    exp: a.exp + 1,
+                    hi: (h >> 1) | (1u128 << 127),
+                    lo: (l >> 1) | (h << 127) | dropped,
+                };
+                return (out, lost || dropped != 0);
+            }
+            return (
+                Self {
+                    sign: a.sign,
+                    exp: a.exp,
+                    hi: h,
+                    lo: l,
+                },
+                lost,
+            );
+        }
+        let (l, br) = a.lo.overflowing_sub(bl);
+        let h = a.hi.wrapping_sub(bh).wrapping_sub(br as u128);
+        if h == 0 && l == 0 {
+            return (
+                Self {
+                    sign: false,
+                    exp: 0,
+                    hi: 0,
+                    lo: 0,
+                },
+                lost,
+            );
+        }
+        let lz = if h != 0 {
+            h.leading_zeros()
+        } else {
+            128 + l.leading_zeros()
+        };
+        let (hi, lo) = shl256(h, l, lz);
+        (
+            Self {
+                sign: a.sign,
+                exp: a.exp - lz as i32,
+                hi,
+                lo,
+            },
+            lost,
+        )
+    }
+}
+
+/// Right shift of a 256-bit integer with every shifted-out bit ORed into bit 0.
+/// Returns `(hi, lo, lost)`.
+#[inline]
+fn shr256_jam(hi: u128, lo: u128, n: u32) -> (u128, u128, bool) {
+    if n == 0 {
+        return (hi, lo, false);
+    }
+    if n >= 256 {
+        let lost = (hi | lo) != 0;
+        return (0, u128::from(lost), lost);
+    }
+    let (h, l, lost) = if n < 128 {
+        (
+            hi >> n,
+            (lo >> n) | (hi << (128 - n)),
+            (lo << (128 - n)) != 0,
+        )
+    } else if n == 128 {
+        (0, hi, lo != 0)
+    } else {
+        let s = n - 128;
+        (0, hi >> s, (hi << (128 - s)) != 0 || lo != 0)
+    };
+    (h, l | u128::from(lost), lost)
+}
+
+#[inline]
+fn shl256(hi: u128, lo: u128, n: u32) -> (u128, u128) {
+    match n {
+        0 => (hi, lo),
+        1..=127 => ((hi << n) | (lo >> (128 - n)), lo << n),
+        128 => (lo, 0),
+        129..=255 => (lo << (n - 128), 0),
+        _ => (0, 0),
+    }
+}
+
+/// `~2^255 / d` for `d` in `[2^127, 2^128)`, within a few units (integer Newton).
+fn recip_u128(d: u128) -> u128 {
+    let d32 = (d >> 96) as u64;
+    let mut v = (((1u64 << 63) / d32).min(u32::MAX as u64) as u128) << 96;
+    for _ in 0..3 {
+        let (ph, pl) = mul_128x128(d, v);
+        let half = 1u128 << 127;
+        if ph >= half {
+            // e = P - 2^255 >= 0: v -= v * e / 2^255.
+            let (h, l) = mul_128x128(v, ph - half);
+            v = v.saturating_sub((h << 1) | (l >> 127));
+        } else {
+            // e = 2^255 - P > 0 (top 128 bits; the rest only shifts v by < 2 units).
+            let eh = half - ph - u128::from(pl != 0);
+            let (h, l) = mul_128x128(v, eh);
+            v = v.saturating_add((h << 1) | (l >> 127));
+        }
+    }
+    v
+}
+
+/// Quotient of normalized significands `a, b` (bit 127 set): returns `(q, adj, inexact)`
+/// with `a / b = (q + f) / 2^127 * 2^adj`, `q` normalized, `0 <= f < 1`, and
+/// `inexact = (f != 0)`. Exact: the remainder is checked with full 256-bit products.
+pub(crate) fn div_sig(a: u128, b: u128) -> (u128, i32, bool) {
+    debug_assert!(a >> 127 == 1 && b >> 127 == 1);
+    let v = recip_u128(b);
+    let (ph, pl) = mul_128x128(a, v);
+    // Numerator N = a * 2^127 (a >= b) or a * 2^128 (a < b); q ~ N / b.
+    let (adj, nh, nl, mut q) = if a >= b {
+        (0, a >> 1, a << 127, ph)
+    } else {
+        (-1, a, 0u128, (ph << 1) | (pl >> 127))
+    };
+    // Signed 256-bit remainder r = N - q*b, then fix q by a few units.
+    let (qh, ql) = mul_128x128(q, b);
+    let (mut rl, br) = nl.overflowing_sub(ql);
+    let mut rh = nh.wrapping_sub(qh).wrapping_sub(br as u128);
+    while (rh as i128) < 0 {
+        q -= 1;
+        let (l, c) = rl.overflowing_add(b);
+        rl = l;
+        rh = rh.wrapping_add(c as u128);
+    }
+    while rh != 0 || rl >= b {
+        q += 1;
+        let (l, br) = rl.overflowing_sub(b);
+        rl = l;
+        rh = rh.wrapping_sub(br as u128);
+    }
+    (q, adj, rl != 0)
+}
+
+/// `floor(sqrt(M))` for `M = mh * 2^128 + ml` in `[2^254, 2^256)`; returns
+/// `(s, exact)` with `s` in `[2^127, 2^128)` and `exact = (s^2 == M)`.
+pub(crate) fn isqrt256(mh: u128, ml: u128) -> (u128, bool) {
+    debug_assert!(mh >> 126 != 0);
+    // y ~= 1/sqrt(x) with x = mh / 2^126 in [1, 4); Y = y * 2^128 (clamped).
+    let s0 = ((mh >> 64) as u64).isqrt().max(1);
+    let mut y = (((1u64 << 63) / s0).min(u32::MAX as u64) as u128) << 96;
+    let quarter = 1u128 << 126;
+    for _ in 0..3 {
+        let (y2, _) = mul_128x128(y, y);
+        let (th, _) = mul_128x128(mh, y2);
+        // x*y^2 ~= th / 2^126; correction y * (1 - x y^2) / 2.
+        if th >= quarter {
+            let (h, l) = mul_128x128(y, th - quarter);
+            y = y.saturating_sub((h << 1) | (l >> 127));
+        } else {
+            let (h, l) = mul_128x128(y, quarter - th);
+            y = y.saturating_add((h << 1) | (l >> 127));
+        }
+    }
+    // sqrt(M) = x * y * 2^127 = mh * Y / 2^127.
+    let (h, l) = mul_128x128(mh, y);
+    let mut s = ((h << 1) | (l >> 127)).max(1u128 << 127);
+    // Exact correction against s^2 <= M < (s + 1)^2.
+    let le = |s: u128| -> bool {
+        let (sh, sl) = mul_128x128(s, s);
+        sh < mh || (sh == mh && sl <= ml)
+    };
+    while !le(s) {
+        s -= 1;
+    }
+    while s != u128::MAX && le(s + 1) {
+        s += 1;
+    }
+    let (sh, sl) = mul_128x128(s, s);
+    (s, sh == mh && sl == ml)
+}
+
+/// Square root of a nonnegative `Wide` value (`lost` = bits already discarded
+/// into its jam bit): top 127 bits exact plus a jam bit, ready for one rounding.
+pub(crate) fn sqrt_wide(w: Wide, lost: bool) -> ExtFloat {
+    if w.is_zero() {
+        return ExtFloat::ZERO;
+    }
+    let (mh, ml, dropped) = if w.exp & 1 == 0 {
+        (w.hi >> 1, (w.lo >> 1) | (w.hi << 127), w.lo & 1 != 0)
+    } else {
+        (w.hi, w.lo, false)
+    };
+    let (s, exact) = isqrt256(mh, ml);
+    ExtFloat {
+        sign: false,
+        exp: w.exp >> 1,
+        hi: s,
+        lo: u64::from(!exact || lost || dropped),
+    }
+}
+
+/// Exact square root kernel for a finite positive `F80`/`F128` value.
+#[inline]
+pub(crate) fn sqrt_exact(x: ExtFloat) -> ExtFloat {
+    sqrt_wide(Wide::from_ext(x), false)
+}
+
+/// Exact `fma` kernel: `a * b + c` with a single jam bit (`a`, `b`, `c` exact
+/// values of at most 128 significant bits). Returns `None` for an exact zero sum.
+pub(crate) fn fma_exact(a: ExtFloat, b: ExtFloat, c: ExtFloat) -> Option<ExtFloat> {
+    let p = if a.is_zero() || b.is_zero() {
+        Wide::from_ext(ExtFloat::ZERO)
+    } else {
+        Wide::product(a.sign ^ b.sign, a.exp, a.hi, b.exp, b.hi)
+    };
+    let (s, _) = p.add(Wide::from_ext(c));
+    if s.is_zero() {
+        None
+    } else {
+        Some(s.to_ext_jam())
+    }
+}
+
+/// Exact `hypot` kernel: `sqrt(a^2 + b^2)` (both nonzero, finite).
+pub(crate) fn hypot_exact(a: ExtFloat, b: ExtFloat) -> ExtFloat {
+    let pa = Wide::product(false, a.exp, a.hi, a.exp, a.hi);
+    let pb = Wide::product(false, b.exp, b.hi, b.exp, b.hi);
+    let (s, lost) = pa.add(pb);
+    sqrt_wide(s, lost)
+}
+
+/// Odd part and binary exponent of a nonzero value with `lo == 0`:
+/// `|x| = odd * 2^k`.
+#[inline]
+pub(crate) fn odd_part(x: ExtFloat) -> (u128, i64) {
+    debug_assert!(x.lo == 0 && !x.is_zero());
+    let tz = x.hi.trailing_zeros();
+    (x.hi >> tz, x.exp as i64 - 127 + tz as i64)
+}
+
+/// `(odd * 2^k)^n` (`n != 0`) formed exactly when possible: for `n > 0` the exact
+/// power (if it fits in 191 bits); for `n < 0` the exact quotient `1 / odd^|n|`
+/// with a jam bit (if `odd^|n|` fits in 128 bits). Ready for a single rounding.
+pub(crate) fn exact_int_power(sign: bool, odd: u128, k: i64, n: i64) -> Option<ExtFloat> {
+    let bits = 128 - odd.leading_zeros() as u64;
+    let m = n.unsigned_abs();
+    let limit = if n > 0 { 191 } else { 128 };
+    if n == 0 || bits.saturating_mul(m) > limit {
+        return None;
+    }
+    let base = ExtFloat::from_u128_scaled(false, odd, 127);
+    let mut p = ExtFloat::ONE;
+    let mut b = base;
+    let mut e = m;
+    while e != 0 {
+        if e & 1 != 0 {
+            p = p.mul(b);
+        }
+        e >>= 1;
+        if e != 0 {
+            b = b.mul(b);
+        }
+    }
+    let scale = k.saturating_mul(n).clamp(-1_000_000, 1_000_000) as i32;
+    if n > 0 {
+        let mut r = p.ldexp(scale);
+        r.sign = sign;
+        return Some(r);
+    }
+    let (q, adj, inexact) = div_sig(1u128 << 127, p.hi);
+    Some(ExtFloat {
+        sign,
+        exp: adj - p.exp + scale,
+        hi: q,
+        lo: u64::from(inexact),
+    })
+}
+
+/// If the round-to-nearest `prec`-bit value of the cube-root approximation `r`
+/// cubes exactly to `x`, returns it (so exact cube roots are returned without
+/// raising `INEXACT` in any rounding mode).
+pub(crate) fn exact_cbrt_candidate(x: ExtFloat, r: ExtFloat, prec: u32) -> Option<ExtFloat> {
+    let (sh_hi, sh_lo, guard, sticky) = shr_192(r.hi, r.lo, 192 - prec);
+    let mut sig = ((sh_hi as u64) as u128) << 64 | (sh_lo as u128);
+    let mut exp = r.exp;
+    if guard && (sticky || sig & 1 != 0) {
+        sig += 1;
+        if sig >> prec != 0 {
+            sig >>= 1;
+            exp += 1;
+        }
+    }
+    let tz = sig.trailing_zeros();
+    let odd = sig >> tz;
+    if 128 - odd.leading_zeros() > 38 {
+        return None;
+    }
+    let ck = exp as i64 - (prec as i64 - 1) + tz as i64;
+    let (xo, xk) = odd_part(x.abs());
+    if odd * odd * odd == xo && 3 * ck == xk {
+        let mut c = ExtFloat::from_u128_scaled(false, odd, 127).ldexp(ck as i32);
+        c.sign = x.sign;
+        Some(c)
+    } else {
+        None
+    }
 }

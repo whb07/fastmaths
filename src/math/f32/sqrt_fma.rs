@@ -1,10 +1,10 @@
 //! Correctly rounded `f32` `sqrt`, `fma`, `cbrt`, and `hypot`.
 
 use super::super::arch::{HAS_ROUNDING_MODE, Rounding, rounding_mode};
-use super::utils::{domain_nan, keep, narrow, opaque, overflow};
-
-const SIGN_BIT: u32 = 0x8000_0000;
-const EXP_MASK: u32 = 0x7f80_0000;
+use super::kernels;
+use super::utils::{domain_nan, fma_dispatch, keep, maybe_near_boundary, narrow, opaque, overflow};
+use super::utils::{quiet, quiet2};
+use super::{EXP_MASK, SIGN_BIT};
 
 // ---- sqrt ----
 
@@ -73,6 +73,8 @@ pub fn sqrt(x: f32) -> f32 {
 }
 
 /// Pure-integer correctly rounded `f32` square root for targets without hardware `sqrtss`/`fsqrt`.
+/// Honors the active rounding mode (where readable), raises `INVALID` for
+/// `x < 0`, `INEXACT` only for inexact roots, and nothing for exact squares.
 #[cfg_attr(
     any(
         target_arch = "x86_64",
@@ -82,14 +84,16 @@ pub fn sqrt(x: f32) -> f32 {
     ),
     allow(dead_code)
 )]
-fn sqrt_portable(x: f32) -> f32 {
+pub(super) fn sqrt_portable(x: f32) -> f32 {
     let ux = x.to_bits();
     if ux.wrapping_sub(1) >= EXP_MASK - 1 {
+        // +-0, +inf, NaN (quieted), or negative.
         if x == 0.0 || x == f32::INFINITY || x.is_nan() {
-            return x + x;
+            return quiet(x);
         }
         return domain_nan(x);
     }
+    // x = m 2^e with an integer m in [2^23, 2^24).
     let mut e = (ux >> 23) as i32;
     let mut m = ux & 0x007f_ffff;
     if e == 0 {
@@ -99,52 +103,44 @@ fn sqrt_portable(x: f32) -> f32 {
     } else {
         m |= 1 << 23;
     }
-    let mut e = e - 150; // x = m * 2^e
-    if e & 1 != 0 {
+    let mut e = e - 150;
+    // Make e odd so that n = m 2^23 in [2^46, 2^48) and e - 23 is even:
+    // sqrt(x) = sqrt(n) 2^((e - 23) / 2) with sqrt(n) in [2^23, 2^24).
+    if e & 1 == 0 {
         m <<= 1;
         e -= 1;
     }
-    // n = m * 2^24 in [2^47, 2^49) -> floor(sqrt(n)) is a 25-bit integer (24 bits + 1 round bit).
-    let n = (m as u64) << 24;
-    let mut r = 1u64 << 24;
-    for _ in 0..8 {
-        let next = (r + n / r) >> 1;
-        if next >= r {
-            break;
-        }
-        r = next;
-    }
-    while (r + 1) * (r + 1) <= n {
-        r += 1;
-    }
-    while r * r > n {
-        r -= 1;
-    }
-    let rem = n - r * r;
-    let mut q = r >> 1; // 24-bit significand
-    let odd_half = (r & 1) != 0;
-    let inexact = odd_half || rem != 0;
-    if inexact {
-        let round_up = if HAS_ROUNDING_MODE {
-            match rounding_mode() {
-                Rounding::Nearest => odd_half && (rem != 0 || (q & 1) != 0),
-                Rounding::Up => true,
-                Rounding::Down | Rounding::TowardZero => false,
-            }
+    let n = u64::from(m) << 23;
+    // Digit-by-digit integer square root: r = floor(sqrt(n)), rem = n - r^2.
+    let mut rem = n;
+    let mut r = 0u64;
+    let mut bit = 1u64 << 46;
+    while bit != 0 {
+        if rem >= r + bit {
+            rem -= r + bit;
+            r = (r >> 1) + bit;
         } else {
-            odd_half && (rem != 0 || (q & 1) != 0)
-        };
-        if round_up {
-            q += 1;
+            r >>= 1;
         }
-        super::utils::raise_inexact();
+        bit >>= 2;
     }
-    let exp_out = ((e + 24) >> 1) + 127;
-    if q >= (1u64 << 24) {
-        f32::from_bits((((exp_out + 1) as u32) << 23) | ((q as u32 >> 1) & 0x007f_ffff))
-    } else {
-        f32::from_bits(((exp_out as u32) << 23) | ((q as u32) & 0x007f_ffff))
+    if rem != 0 {
+        // sqrt(n) lies strictly between r and r + 1, never on r + 1/2
+        // ((r + 1/2)^2 is not an integer): round up iff rem > r.
+        let up = match rounding_mode() {
+            Rounding::Nearest => rem > r,
+            Rounding::Up => true,
+            Rounding::Down | Rounding::TowardZero => false,
+        };
+        r += u64::from(up);
+        if HAS_ROUNDING_MODE {
+            super::utils::raise_inexact();
+        }
     }
+    // r in [2^23, 2^24] includes the implicit bit; a carry to 2^24 bumps
+    // the exponent field. Square roots of f32 values are always normal.
+    let q = (e - 23) / 2;
+    f32::from_bits((((q + 23 + 126) as u32) << 23) + r as u32)
 }
 
 // ---- fma ----
@@ -188,12 +184,9 @@ unsafe fn fma_x86_f32(mut a: f32, b: f32, c: f32) -> f32 {
 
 /// Software correctly rounded `f32` FMA using exact `f64` product + round-to-odd.
 #[inline(never)]
-fn fma_soft_f32(a: f32, b: f32, c: f32) -> f32 {
+pub(super) fn fma_soft_f32(a: f32, b: f32, c: f32) -> f32 {
     if !a.is_finite() || !b.is_finite() || !c.is_finite() {
-        if a.is_finite() && b.is_finite() && c.is_infinite() {
-            return c;
-        }
-        return keep(opaque(a) * b + c);
+        return fma_soft_nonfinite(a, b, c);
     }
     // 24-bit * 24-bit = 48-bit product is 100% exact in f64 (53-bit significand).
     let p = (a as f64) * (b as f64);
@@ -233,6 +226,22 @@ fn fma_soft_f32(a: f32, b: f32, c: f32) -> f32 {
     narrow(adj)
 }
 
+/// `a * b + c` with a non-finite operand, raising only the flags a fused
+/// operation raises: `INVALID` for `0 * inf`, `inf - inf`, or a signaling
+/// NaN. The product of finite operands is never rounded (no spurious
+/// OVERFLOW/UNDERFLOW/INEXACT when `c` is NaN or infinite).
+#[cold]
+#[inline(never)]
+fn fma_soft_nonfinite(a: f32, b: f32, c: f32) -> f32 {
+    if a.is_finite() && b.is_finite() {
+        // c is NaN or infinite: the exact product is finite.
+        return keep(opaque(c) + c);
+    }
+    // a or b is NaN or infinite: the product is exact (NaN, +-inf, or the
+    // invalid 0 * inf), so the f32 operations round nothing.
+    keep(opaque(a) * b + c)
+}
+
 /// Fused multiply-add `a * b + c`, correctly rounded in all four IEEE 754 rounding modes.
 #[inline]
 pub fn fma(a: f32, b: f32, c: f32) -> f32 {
@@ -259,18 +268,17 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
 pub fn hypot(x: f32, y: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     let ay = y.to_bits() & !SIGN_BIT;
-    // IEEE 754: hypot(±inf, NaN) = +inf (even if the other operand is sNaN? Wait:
-    // glibc quiets sNaN? Actually fastmaths::hypot checks inf before qNaN and raises INVALID for sNaN).
+    // hypot(+-inf, qNaN) = +inf; a signaling NaN gives a quiet NaN with INVALID.
     if ax >= EXP_MASK || ay >= EXP_MASK {
         let x_snan = ax > EXP_MASK && (ax & (1 << 22)) == 0;
         let y_snan = ay > EXP_MASK && (ay & (1 << 22)) == 0;
         if x_snan || y_snan {
-            return x + y;
+            return quiet2(x, y);
         }
         if ax == EXP_MASK || ay == EXP_MASK {
             return f32::INFINITY;
         }
-        return x + y;
+        return quiet2(x, y);
     }
     if ax == 0 {
         return f32::from_bits(ay);
@@ -283,21 +291,35 @@ pub fn hypot(x: f32, y: f32) -> f32 {
     // a^2 and b^2 are 100% exact in f64 (48 <= 53 bits, exp in [-298, 255]).
     let a2 = a * a;
     let b2 = b * b;
+    let r = super::super::sqrt(a2 + b2);
+    // r is within one binary64 ulp of the exact root (the sum is rounded
+    // once, the square root once): only an r near an f32 boundary needs the
+    // exact residual to round to odd.
+    if maybe_near_boundary(r, super::utils::F64_BAND) {
+        return hypot_near_boundary(r, a2, b2);
+    }
+    r as f32
+}
+
+/// [`hypot`] for a root near an `f32` rounding boundary: round `r` to odd
+/// with the exact residual `(a^2 + b^2) - r^2 = (sum - r^2) + err`.
+#[cold]
+#[inline(never)]
+fn hypot_near_boundary(mut r: f64, a2: f64, b2: f64) -> f32 {
+    if !super::utils::near_boundary(r, super::utils::F64_BAND) {
+        return r as f32;
+    }
+    // The rounded sum and its exact error (fast two-sum, larger term first).
     let (hi, lo) = if a2 >= b2 { (a2, b2) } else { (b2, a2) };
-    let sum = super::super::utils::opaque(hi) + lo;
+    let sum = hi + lo;
     let err = lo - (sum - hi);
-    let mut r = super::super::sqrt(sum);
-    // Exact residual of r^2 against (sum + err):
-    // In f64, r^2 = sum - rem_sqrt, so true (a^2 + b^2) - r^2 = err + (sum - r^2).
-    // For any r near an f32 rounding boundary (low 29 bits near 0 or 0x1000_0000),
-    // compute exact residual and round-to-odd!
     let r_bits = r.to_bits();
-    if (r_bits & 0x0fff_ffff) == 0 || (r_bits & 1) == 0 {
+    if (r_bits & 1) == 0 {
         // Compute (sum - r^2) + err accurately using f64 fma.
         let r2_hi = r * r;
         let r2_lo = super::super::fma(r, r, -r2_hi);
         let diff = (sum - r2_hi) - r2_lo + err;
-        if diff != 0.0 && (r_bits & 1) == 0 {
+        if diff != 0.0 {
             r = f64::from_bits(if diff > 0.0 { r_bits + 1 } else { r_bits - 1 });
         }
     }
@@ -306,14 +328,38 @@ pub fn hypot(x: f32, y: f32) -> f32 {
 
 // ---- cbrt ----
 
-/// Cube root `x^(1/3)`, correctly rounded in all four IEEE 754 rounding modes.
-#[inline]
-pub fn cbrt(x: f32) -> f32 {
+fma_dispatch! {
+    /// Cube root `x^(1/3)`, correctly rounded in all four IEEE 754 rounding modes.
+    pub fn cbrt(x: f32) -> f32 = cbrt_impl;
+}
+
+#[inline(always)]
+fn cbrt_impl<const HW: bool>(x: f32) -> f32 {
     let u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax == 0 || ax >= EXP_MASK {
-        return if ax > EXP_MASK { x + x } else { x };
+        return if ax > EXP_MASK { quiet(x) } else { x };
     }
+    // Exact cubes must not raise INEXACT, so they (and a few look-alikes)
+    // leave before the kernel's inexact arithmetic.
+    let parts = kernels::cbrt_split(ax);
+    if kernels::maybe_cube(parts) {
+        return cbrt_slow(x);
+    }
+    let r = kernels::cbrt::<HW>(parts);
+    let r = f64::from_bits(r.to_bits() | (u64::from(u & SIGN_BIT) << 32));
+    if maybe_near_boundary(r, kernels::CBRT_BAND) {
+        return cbrt_slow(x);
+    }
+    r as f32
+}
+
+/// [`cbrt`] through the correctly rounded binary64 cube root.
+#[cold]
+#[inline(never)]
+fn cbrt_slow(x: f32) -> f32 {
+    let u = x.to_bits();
+    let ax = u & !SIGN_BIT;
     let neg = (u >> 31) != 0;
     let xd = f32::from_bits(ax) as f64;
     // fastmaths::cbrt(xd) is correctly rounded to 53 bits (error <= 0.5 ulp(f64) = 2^-53).

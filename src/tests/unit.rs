@@ -879,14 +879,14 @@ fn worst_case_inputs() {
                 for &(mode, round) in &MPFR_MODES[1..] {
                     use core::hint::black_box;
                     let got = with_rounding_mode(mode, || eval(name, black_box(x), black_box(y)));
-                    if name == "cbrt" {
+                    if CR_DIRECTED.contains(&name) {
                         assert_bits_eq(
                             got,
                             mp.rounded(round),
-                            &format!("cbrt({x:e}) mode {mode:#x}"),
+                            &format!("{name}({x:e}) mode {mode:#x}"),
                         );
                     }
-                    let bound = directed_bound(name);
+                    let bound = 1.0;
                     if !mp.within(got, bound) {
                         let err = mp.error(got);
                         bad.push(format!(

@@ -238,7 +238,7 @@ fn logarithms_round_close_to_directed_boundaries() {
 #[test]
 fn trig_directed_rounding_regressions() {
     use core::hint::black_box;
-    let inputs: [u64; 14] = [
+    let inputs: [u64; 17] = [
         19.0f64.to_bits(),
         83.0f64.to_bits(),
         5.0f64.to_bits(),
@@ -253,6 +253,11 @@ fn trig_directed_rounding_regressions() {
         0x417b_951f_1572_eba5,
         0x416b_951f_1572_eba5,
         0x7506_ac5b_262c_a1ff,
+        // Its doublings: 53 to 55 bits of cancellation, below the old
+        // threshold of the 320-bit reduction.
+        0x7516_ac5b_262c_a1ff,
+        0x7526_ac5b_262c_a1ff,
+        0x7536_ac5b_262c_a1ff,
     ];
     let modes = [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
     let mut bad = Vec::new();
@@ -463,35 +468,35 @@ fn directed_rounding_all_functions_against_mpfr() {
             fastmaths::sin,
             mpfr_sin,
             (1e-10, 1.7e308, true, true),
-            directed_bound("sin"),
+            1.0,
         ),
         (
             "cos",
             fastmaths::cos,
             mpfr_cos,
             (1e-10, 1.7e308, true, true),
-            directed_bound("cos"),
+            1.0,
         ),
         (
             "tan",
             fastmaths::tan,
             mpfr_tan,
             (1e-10, 1.7e308, true, true),
-            directed_bound("tan"),
+            1.0,
         ),
         (
             "sincos.sin",
             |x| fastmaths::sincos(x).0,
             mpfr_sin,
             (1e-10, 1.7e308, true, true),
-            directed_bound("sin"),
+            1.0,
         ),
         (
             "sincos.cos",
             |x| fastmaths::sincos(x).1,
             mpfr_cos,
             (1e-10, 1.7e308, true, true),
-            directed_bound("cos"),
+            1.0,
         ),
         (
             "asin",
@@ -651,7 +656,7 @@ fn directed_rounding_all_functions_against_mpfr() {
                 let directed = want.rounded(round);
                 if !directed.is_finite()
                     || !want.rounded(Round::Nearest).is_finite()
-                    || matches!(name, "sqrt" | "cbrt")
+                    || CR_DIRECTED.contains(&name)
                 {
                     assert_bits_eq(got, directed, &format!("{name}({x:e}), mode {mode:#x}"));
                     continue;
@@ -2476,6 +2481,37 @@ fn constant_folded_directed_rounding_asin_and_erf() {
     }
 }
 
+/// glibc returns `sin(x) = tan(x) = x` and `cos(x) = 1` for tiny normal `x`
+/// in round-to-nearest without raising any flag; so must we (the rounding
+/// mode is read without arithmetic that would raise INEXACT).
+#[test]
+fn trig_tiny_normal_raises_no_flags_to_nearest() {
+    use crate::math::test_fenv::with_ieee_flags;
+    use core::hint::black_box;
+
+    for x in [
+        1e-300,
+        -1e-300,
+        1e-20,
+        -1e-20,
+        f64::MIN_POSITIVE,
+        1e-9,
+        -1e-9,
+    ] {
+        let (s, fs) = with_ieee_flags(|| fastmaths::sin(black_box(x)));
+        let (t, ft) = with_ieee_flags(|| fastmaths::tan(black_box(x)));
+        let ((ss, sc), fsc) = with_ieee_flags(|| fastmaths::sincos(black_box(x)));
+        assert_eq!((s.to_bits(), fs), (x.to_bits(), 0), "sin({x:e})");
+        assert_eq!((t.to_bits(), ft), (x.to_bits(), 0), "tan({x:e})");
+        assert_eq!((ss.to_bits(), fsc), (x.to_bits(), 0), "sincos({x:e}).0");
+        assert_eq!(sc, 1.0, "sincos({x:e}).1");
+        if x.abs() < 1e-8 {
+            let (c, fc) = with_ieee_flags(|| fastmaths::cos(black_box(x)));
+            assert_eq!((c, fc), (1.0, 0), "cos({x:e})");
+        }
+    }
+}
+
 #[test]
 fn trig_subnormal_raises_underflow_and_inexact() {
     use crate::math::test_fenv::with_ieee_flags;
@@ -2615,7 +2651,6 @@ fn directed_rounding_and_flags_bessel_and_lgamma_r() {
         DIVBYZERO, INEXACT, INVALID, OVERFLOW, UNDERFLOW, with_ieee_flags,
     };
     use core::hint::black_box;
-    use rug::float::Round;
 
     let xs = [
         1e-30,
@@ -2632,60 +2667,43 @@ fn directed_rounding_and_flags_bessel_and_lgamma_r() {
         1e8,
         f64::MAX,
     ];
-    for (mode, round) in [
-        (FE_TONEAREST, Round::Nearest),
-        (FE_DOWNWARD, Round::Down),
-        (FE_UPWARD, Round::Up),
-        (FE_TOWARDZERO, Round::Zero),
-    ] {
-        for &x in &xs {
-            for sx in [x, -x] {
-                let got_j0 = with_rounding_mode(mode, || fastmaths::j0(black_box(sx)));
-                let exp_j0 = Reference::unary(sx, Float::j0_round).rounded(round);
-                assert_eq!(
-                    got_j0.to_bits(),
-                    exp_j0.to_bits(),
-                    "j0({sx:e}) mode {mode:#x}"
-                );
-                let got_j1 = with_rounding_mode(mode, || fastmaths::j1(black_box(sx)));
-                let exp_j1 = Reference::unary(sx, Float::j1_round).rounded(round);
-                assert_eq!(
-                    got_j1.to_bits(),
-                    exp_j1.to_bits(),
-                    "j1({sx:e}) mode {mode:#x}"
-                );
+    type Case = (&'static str, fn(f64) -> f64, fn(f64) -> Reference, bool);
+    let funcs: [Case; 4] = [
+        ("j0", fastmaths::j0, mpfr_j0, true),
+        ("j1", fastmaths::j1, mpfr_j1, true),
+        ("y0", fastmaths::y0, mpfr_y0, false),
+        ("y1", fastmaths::y1, mpfr_y1, false),
+    ];
+    for &(mode, round) in &MPFR_MODES {
+        for (name, f, mp, both_signs) in funcs {
+            for &x in &xs {
+                for &sx in &[x, -x][..if both_signs { 2 } else { 1 }] {
+                    let got = with_rounding_mode(mode, || f(black_box(sx)));
+                    let want = mp(sx).rounded(round);
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{name}({sx:e}) mode {mode:#x}"
+                    );
+                }
             }
-            let got_y0 = with_rounding_mode(mode, || fastmaths::y0(black_box(x)));
-            let exp_y0 = Reference::unary(x, Float::y0_round).rounded(round);
-            assert_eq!(
-                got_y0.to_bits(),
-                exp_y0.to_bits(),
-                "y0({x:e}) mode {mode:#x}: got {got_y0:e}, exp {exp_y0:e}"
-            );
-            let got_y1 = with_rounding_mode(mode, || fastmaths::y1(black_box(x)));
-            let exp_y1 = Reference::unary(x, Float::y1_round).rounded(round);
-            assert_eq!(
-                got_y1.to_bits(),
-                exp_y1.to_bits(),
-                "y1({x:e}) mode {mode:#x}"
-            );
         }
         for n in [-5, -1, 0, 1, 2, 7] {
             for &x in &[0.3, 1.5, 5.5, 12.0] {
                 for sx in [x, -x] {
-                    let got_jn = with_rounding_mode(mode, || fastmaths::jn(n, black_box(sx)));
-                    let exp_jn = Reference::unary(sx, |f, r| f.jn_round(n, r)).rounded(round);
+                    let got = with_rounding_mode(mode, || fastmaths::jn(n, black_box(sx)));
+                    let want = mpfr_jn(n, sx).rounded(round);
                     assert_eq!(
-                        got_jn.to_bits(),
-                        exp_jn.to_bits(),
+                        got.to_bits(),
+                        want.to_bits(),
                         "jn({n}, {sx:e}) mode {mode:#x}"
                     );
                 }
-                let got_yn = with_rounding_mode(mode, || fastmaths::yn(n, black_box(x)));
-                let exp_yn = Reference::unary(x, |f, r| f.yn_round(n, r)).rounded(round);
+                let got = with_rounding_mode(mode, || fastmaths::yn(n, black_box(x)));
+                let want = mpfr_yn(n, x).rounded(round);
                 assert_eq!(
-                    got_yn.to_bits(),
-                    exp_yn.to_bits(),
+                    got.to_bits(),
+                    want.to_bits(),
                     "yn({n}, {x:e}) mode {mode:#x}"
                 );
             }
@@ -2727,6 +2745,42 @@ fn directed_rounding_and_flags_bessel_and_lgamma_r() {
     assert_eq!(fy1_ovf, OVERFLOW | INEXACT, "y1(min_subnormal)");
     let (_, fjn_unf) = with_ieee_flags(|| fastmaths::jn(1000, black_box(1.0)));
     assert_eq!(fjn_unf, UNDERFLOW | INEXACT, "jn(1000, 1.0)");
+    // Subnormal and tiny arguments: only the underflow (or overflow for yn)
+    // flags, never INVALID or a spurious OVERFLOW/UNDERFLOW.
+    for x in [1e-310, -1e-310, f64::from_bits(1), 4.043174611952195e-174] {
+        for n in [-7, -4, 2, 3, 65] {
+            let (_, f) = with_ieee_flags(|| fastmaths::jn(black_box(n), black_box(x)));
+            assert_eq!(f, UNDERFLOW | INEXACT, "jn({n}, {x:e})");
+            if x > 0.0 {
+                let (_, f) = with_ieee_flags(|| fastmaths::yn(black_box(n), black_box(x)));
+                assert_eq!(f, OVERFLOW | INEXACT, "yn({n}, {x:e})");
+            }
+        }
+    }
+    // Normal results from every kernel raise INEXACT only.
+    for x in [
+        1e-20,
+        0.5,
+        2.0,
+        2.5,
+        5.5,
+        37.99,
+        38.0,
+        100.0,
+        1e155,
+        1e300,
+        f64::MAX,
+    ] {
+        for (name, f) in [
+            ("j0", fastmaths::j0 as fn(f64) -> f64),
+            ("j1", fastmaths::j1),
+            ("y0", fastmaths::y0),
+            ("y1", fastmaths::y1),
+        ] {
+            let (_, fl) = with_ieee_flags(|| f(black_box(x)));
+            assert_eq!(fl, INEXACT, "{name}({x:e})");
+        }
+    }
     let (_, fj0_0) = with_ieee_flags(|| fastmaths::j0(black_box(0.0)));
     assert_eq!(fj0_0, 0, "j0(0.0)");
     let (_, fj1_0) = with_ieee_flags(|| fastmaths::j1(black_box(-0.0)));

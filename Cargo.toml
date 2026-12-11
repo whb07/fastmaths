@@ -271,6 +271,10 @@ name = "bench_tgamma"
 harness = false
 
 [[bench]]
+name = "bench_bessel"
+harness = false
+
+[[bench]]
 name = "vs_glibc"
 harness = false
 

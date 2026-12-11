@@ -18,7 +18,7 @@ pub fn modf(x: f64) -> (f64, f64) {
     if e >= 1023 + 52 {
         if (ux & !SIGN_MASK) > 0x7ff0_0000_0000_0000u64 {
             // NaN, quieted, in both parts.
-            let q = x + x;
+            let q = super::utils::quiet_nan(x);
             return (q, q);
         }
         return (f64::from_bits(ux & SIGN_MASK), x);
@@ -32,6 +32,8 @@ pub fn modf(x: f64) -> (f64, f64) {
     }
     let int_bits = ux & !mask;
     let int = f64::from_bits(int_bits);
-    let frac = x - int;
+    // Exact; the volatile read keeps the subtraction on this path (run
+    // speculatively on other inputs it could raise INEXACT).
+    let frac = super::utils::opaque(x) - int;
     (frac, int)
 }
