@@ -148,7 +148,7 @@ fn fp_flags_within_glibc() {
         }
     };
     type Unary = (&'static str, &'static [u8], fn(f64) -> f64, bool);
-    let unary: [Unary; 34] = [
+    let unary: [Unary; 38] = [
         ("exp", b"exp", fastmaths::exp, false),
         ("exp2", b"exp2", fastmaths::exp2, false),
         ("exp10", b"exp10", fastmaths::exp10, false),
@@ -175,6 +175,10 @@ fn fp_flags_within_glibc() {
         ("erfc", b"erfc", fastmaths::erfc, false),
         ("tgamma", b"tgamma", fastmaths::tgamma, false),
         ("lgamma", b"lgamma", fastmaths::lgamma, false),
+        ("j0", b"j0", fastmaths::j0, false),
+        ("j1", b"j1", fastmaths::j1, false),
+        ("y0", b"y0", fastmaths::y0, false),
+        ("y1", b"y1", fastmaths::y1, false),
         ("logb", b"logb", fastmaths::logb, true),
         ("floor", b"floor", fastmaths::floor, true),
         ("ceil", b"ceil", fastmaths::ceil, true),

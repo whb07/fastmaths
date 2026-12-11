@@ -1211,11 +1211,46 @@ fn ieee754_lgamma<const HW: bool>(x: f64) -> f64 {
     }
     ub
 }
+/// Sign of `Gamma(x)` (`+1` or `-1`), matching glibc's `lgamma_r` `signgam`
+/// convention without raising floating-point exceptions.
+#[inline(always)]
+fn lgamma_sign(x: f64) -> i32 {
+    let bits = x.to_bits();
+    if (bits >> 63) == 0 {
+        return 1;
+    }
+    let ax = bits & !(1u64 << 63);
+    if ax == 0 {
+        // -0.0: Gamma(-0.0) = -inf, so glibc sets signgam = -1.
+        return -1;
+    }
+    if ax >= (1075u64 << 52) {
+        // |x| >= 2^52: negative integer (pole), -inf, or NaN.
+        return 1;
+    }
+    let fx = floor(x);
+    if x == fx {
+        return 1;
+    }
+    // Negative non-integer: Gamma(x) < 0 on (-2k - 1, -2k), i.e. odd floor(x).
+    if ((fx as i64) & 1) != 0 { -1 } else { 1 }
+}
+
+/// Natural logarithm of `|Gamma(x)|` together with the sign of `Gamma(x)`
+/// (`+1` or `-1`).
+///
+/// At non-positive integers (`0, -1, -2, ...`), returns `+∞` and raises
+/// `DIVBYZERO`. The sign matches glibc's `lgamma_r` (`-1` for `-0.0` and
+/// negative non-integers with odd `floor(x)`, `+1` elsewhere).
+#[inline]
+pub fn lgamma_r(x: f64) -> (f64, i32) {
+    (lgamma(x), lgamma_sign(x))
+}
+
 /// Natural logarithm of `|Gamma(x)|`.
 ///
 /// At non-positive integers (`0, -1, -2, ...`), returns `+∞` and raises
-/// `DIVBYZERO`. Unlike C's `lgamma_r`, this function does not return or set
-/// `signgam`.
+/// `DIVBYZERO`. Use [`lgamma_r`] if the sign of `Gamma(x)` is also needed.
 #[inline]
 pub fn lgamma(x: f64) -> f64 {
     dispatch_fma!(lgamma_impl, lgamma_fma, x)
@@ -1384,5 +1419,81 @@ mod tiny_input_tests {
             tgamma(x).is_finite() && tgamma(x) > 1.6e308,
             "tgamma({x:e})"
         );
+    }
+
+    #[test]
+    fn lgamma_r_special_cases_and_signs() {
+        use super::{lgamma, lgamma_r};
+
+        let (v, s) = lgamma_r(0.0);
+        assert_eq!(v, f64::INFINITY);
+        assert_eq!(s, 1);
+
+        let (v, s) = lgamma_r(-0.0);
+        assert_eq!(v, f64::INFINITY);
+        assert_eq!(s, -1);
+
+        for x in [-1.0, -2.0, -3.0, -4503599627370496.0, -1e100] {
+            let (v, s) = lgamma_r(x);
+            assert_eq!(v, f64::INFINITY, "lgamma_r({x})");
+            assert_eq!(s, 1, "lgamma_r({x}) sign");
+        }
+
+        for x in [f64::INFINITY, f64::NEG_INFINITY] {
+            let (v, s) = lgamma_r(x);
+            assert_eq!(v, f64::INFINITY, "lgamma_r({x})");
+            assert_eq!(s, 1, "lgamma_r({x}) sign");
+        }
+
+        let (v, s) = lgamma_r(f64::NAN);
+        assert!(v.is_nan());
+        assert_eq!(s, 1);
+
+        for (x, want_sign) in [
+            (0.5, 1),
+            (1.0, 1),
+            (2.0, 1),
+            (10.5, 1),
+            (-1e-300, -1),
+            (-0.5, -1),
+            (-0.999999999999, -1),
+            (-1.000000000001, 1),
+            (-1.5, 1),
+            (-2.5, -1),
+            (-3.5, 1),
+            (-4503599627370495.5, 1),
+            (-4503599627370494.5, -1),
+        ] {
+            let (v, s) = lgamma_r(x);
+            assert_eq!(v.to_bits(), lgamma(x).to_bits(), "lgamma_r({x}) val");
+            assert_eq!(s, want_sign, "lgamma_r({x}) sign");
+        }
+    }
+
+    #[cfg(feature = "mpfr")]
+    #[test]
+    fn lgamma_r_matches_mpfr_sign_and_value() {
+        use super::lgamma_r;
+        use core::cmp::Ordering;
+        use rug::Float;
+
+        let samples = [
+            -100.25, -50.75, -10.5, -3.1, -2.9, -2.5, -1.9, -1.5, -1.1, -0.9, -0.5, -0.1, -1e-20,
+            1e-20, 0.1, 0.5, 1.0, 1.5, 2.0, 2.5, 10.5, 100.25, 1e10,
+        ];
+        for x in samples {
+            let (mp, sign) = Float::with_val(256, x).ln_abs_gamma();
+            let want_sign = match sign {
+                Ordering::Less => -1,
+                _ => 1,
+            };
+            let (got, got_sign) = lgamma_r(x);
+            assert_eq!(got_sign, want_sign, "lgamma_r({x}) sign");
+            assert_eq!(
+                got.to_bits(),
+                mp.to_f64().to_bits(),
+                "lgamma_r({x}) value vs MPFR"
+            );
+        }
     }
 }

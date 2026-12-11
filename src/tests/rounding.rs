@@ -2584,3 +2584,132 @@ fn directed_rounding_fdim_and_remquo() {
         }
     }
 }
+
+#[cfg(feature = "mpfr")]
+#[test]
+fn directed_rounding_and_flags_bessel_and_lgamma_r() {
+    use crate::math::test_fenv::{
+        DIVBYZERO, INEXACT, INVALID, OVERFLOW, UNDERFLOW, with_ieee_flags,
+    };
+    use core::hint::black_box;
+    use rug::float::Round;
+
+    let xs = [
+        1e-30,
+        1e-10,
+        0.5,
+        0.8935769662791675,
+        1.5,
+        2.197141326031017,
+        2.404825557695773,
+        5.5,
+        25.0,
+        42.0,
+        100.5,
+        1e8,
+        f64::MAX,
+    ];
+    for (mode, round) in [
+        (FE_TONEAREST, Round::Nearest),
+        (FE_DOWNWARD, Round::Down),
+        (FE_UPWARD, Round::Up),
+        (FE_TOWARDZERO, Round::Zero),
+    ] {
+        for &x in &xs {
+            for sx in [x, -x] {
+                let got_j0 = with_rounding_mode(mode, || fastmaths::j0(black_box(sx)));
+                let exp_j0 = Reference::unary(sx, Float::j0_round).rounded(round);
+                assert_eq!(
+                    got_j0.to_bits(),
+                    exp_j0.to_bits(),
+                    "j0({sx:e}) mode {mode:#x}"
+                );
+                let got_j1 = with_rounding_mode(mode, || fastmaths::j1(black_box(sx)));
+                let exp_j1 = Reference::unary(sx, Float::j1_round).rounded(round);
+                assert_eq!(
+                    got_j1.to_bits(),
+                    exp_j1.to_bits(),
+                    "j1({sx:e}) mode {mode:#x}"
+                );
+            }
+            let got_y0 = with_rounding_mode(mode, || fastmaths::y0(black_box(x)));
+            let exp_y0 = Reference::unary(x, Float::y0_round).rounded(round);
+            assert_eq!(
+                got_y0.to_bits(),
+                exp_y0.to_bits(),
+                "y0({x:e}) mode {mode:#x}: got {got_y0:e}, exp {exp_y0:e}"
+            );
+            let got_y1 = with_rounding_mode(mode, || fastmaths::y1(black_box(x)));
+            let exp_y1 = Reference::unary(x, Float::y1_round).rounded(round);
+            assert_eq!(
+                got_y1.to_bits(),
+                exp_y1.to_bits(),
+                "y1({x:e}) mode {mode:#x}"
+            );
+        }
+        for n in [-5, -1, 0, 1, 2, 7] {
+            for &x in &[0.3, 1.5, 5.5, 12.0] {
+                for sx in [x, -x] {
+                    let got_jn = with_rounding_mode(mode, || fastmaths::jn(n, black_box(sx)));
+                    let exp_jn = Reference::unary(sx, |f, r| f.jn_round(n, r)).rounded(round);
+                    assert_eq!(
+                        got_jn.to_bits(),
+                        exp_jn.to_bits(),
+                        "jn({n}, {sx:e}) mode {mode:#x}"
+                    );
+                }
+                let got_yn = with_rounding_mode(mode, || fastmaths::yn(n, black_box(x)));
+                let exp_yn = Reference::unary(x, |f, r| f.yn_round(n, r)).rounded(round);
+                assert_eq!(
+                    got_yn.to_bits(),
+                    exp_yn.to_bits(),
+                    "yn({n}, {x:e}) mode {mode:#x}"
+                );
+            }
+        }
+        // lgamma_r directed rounding + signgam
+        for &x in &[-5.5, -2.5, -1.5, -0.5, 0.5, 1.5, 3.5, 12.25] {
+            let (got_v, got_s) = with_rounding_mode(mode, || fastmaths::lgamma_r(black_box(x)));
+            let mut f = Float::with_val(MPFR_PREC, x);
+            let (sign_ord, dir) = f.ln_abs_gamma_round(round);
+            let exp_v = Reference::new(f, dir).rounded(round);
+            let exp_s = if sign_ord == core::cmp::Ordering::Less {
+                -1
+            } else {
+                1
+            };
+            assert_eq!(got_s, exp_s, "lgamma_r({x:e}) sign mode {mode:#x}");
+            assert_eq!(
+                got_v.to_bits(),
+                exp_v.to_bits(),
+                "lgamma_r({x:e}) value mode {mode:#x}"
+            );
+        }
+    }
+
+    // IEEE 754 exception flags for Bessel and lgamma_r
+    let (_, fy0_0) = with_ieee_flags(|| fastmaths::y0(black_box(0.0)));
+    assert_eq!(fy0_0, DIVBYZERO, "y0(0.0)");
+    let (_, fy1_0) = with_ieee_flags(|| fastmaths::y1(black_box(0.0)));
+    assert_eq!(fy1_0, DIVBYZERO, "y1(0.0)");
+    let (_, fyn_0) = with_ieee_flags(|| fastmaths::yn(-3, black_box(0.0)));
+    assert_eq!(fyn_0, DIVBYZERO, "yn(-3, 0.0)");
+    let (_, fy0_neg) = with_ieee_flags(|| fastmaths::y0(black_box(-1.0)));
+    assert_eq!(fy0_neg, INVALID, "y0(-1.0)");
+    let (_, fy1_neg) = with_ieee_flags(|| fastmaths::y1(black_box(-1.0)));
+    assert_eq!(fy1_neg, INVALID, "y1(-1.0)");
+    let (_, fyn_neg) = with_ieee_flags(|| fastmaths::yn(2, black_box(-1.0)));
+    assert_eq!(fyn_neg, INVALID, "yn(2, -1.0)");
+    let (_, fy1_ovf) = with_ieee_flags(|| fastmaths::y1(black_box(f64::from_bits(1))));
+    assert_eq!(fy1_ovf, OVERFLOW | INEXACT, "y1(min_subnormal)");
+    let (_, fjn_unf) = with_ieee_flags(|| fastmaths::jn(1000, black_box(1.0)));
+    assert_eq!(fjn_unf, UNDERFLOW | INEXACT, "jn(1000, 1.0)");
+    let (_, fj0_0) = with_ieee_flags(|| fastmaths::j0(black_box(0.0)));
+    assert_eq!(fj0_0, 0, "j0(0.0)");
+    let (_, fj1_0) = with_ieee_flags(|| fastmaths::j1(black_box(-0.0)));
+    assert_eq!(fj1_0, 0, "j1(-0.0)");
+    let ((lv, ls), flg_neg0) = with_ieee_flags(|| fastmaths::lgamma_r(black_box(-0.0)));
+    assert_eq!(lv, f64::INFINITY);
+    assert_eq!(ls, -1);
+    assert_eq!(flg_neg0, DIVBYZERO, "lgamma_r(-0.0)");
+}

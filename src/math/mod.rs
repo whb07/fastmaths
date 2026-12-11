@@ -40,6 +40,7 @@ mod atan;
 mod atan2;
 mod atanh;
 mod atanh_data;
+mod bessel;
 mod cbrt;
 mod classify;
 mod copysign;
@@ -94,6 +95,7 @@ pub use asinh::asinh;
 pub use atan::atan;
 pub use atan2::atan2;
 pub use atanh::atanh;
+pub use bessel::{j0, j1, jn, y0, y1, yn};
 pub use cbrt::cbrt;
 pub use classify::{
     FP_INFINITE, FP_NAN, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, fpclassify, isfinite, isinf, isnan,
@@ -112,7 +114,7 @@ pub use fma::fma;
 pub use fmax::fmax;
 pub use fmin::fmin;
 pub use fmod::fmod;
-pub use gamma::{lgamma, tgamma};
+pub use gamma::{lgamma, lgamma_r, tgamma};
 pub use hypot::hypot;
 pub use ilogb::{FP_ILOGB0, FP_ILOGBNAN, ilogb};
 pub use log::ln;

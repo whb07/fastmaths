@@ -1624,6 +1624,11 @@ proptest! {
     fn ptest_lgamma(x in gamma_inputs()) {
         prop_assume!(!(x <= 0.0 && x == x.trunc()));
         let actual = fastmaths::lgamma(x);
+        let (actual_r, actual_sign) = fastmaths::lgamma_r(x);
+        assert_eq!(actual.to_bits(), actual_r.to_bits(), "lgamma_r({x}) val");
+        let (_, mp_sign) = Float::with_val(MPFR_PREC, x).ln_abs_gamma();
+        let want_sign = if mp_sign == core::cmp::Ordering::Less { -1 } else { 1 };
+        assert_eq!(actual_sign, want_sign, "lgamma_r({x}) sign");
         let expected = lgamma_reference(x);
         assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("lgamma({x})"));
     }
@@ -1854,5 +1859,62 @@ proptest! {
                 "nextafter({x},{y}) expected {expected}, got {actual}"
             );
         }
+    }
+}
+
+#[cfg(feature = "mpfr")]
+fn ptest_bessel_inputs(allow_negative: bool) -> BoxedStrategy<f64> {
+    let pos = prop_oneof![
+        4 => range_with_edges(1e-6, 60.0),
+        2 => range_with_edges(0.0, 2.0),
+        2 => normal_pos_f64_with_exp(-100, 100),
+        1 => normal_pos_f64_with_exp(-1022, 1023),
+        1 => subnormal_pos_f64(),
+    ];
+    if allow_negative {
+        (pos, any::<bool>())
+            .prop_map(|(x, neg)| if neg { -x } else { x })
+            .boxed()
+    } else {
+        pos.boxed()
+    }
+}
+
+#[cfg(feature = "mpfr")]
+proptest! {
+    #[test]
+    fn ptest_j0(x in ptest_bessel_inputs(true)) {
+        let actual = fastmaths::j0(x);
+        assert_ulp_eq(actual, mpfr_j0(x), PROPTEST_ULP_TOL, &format!("j0({x:e})"));
+    }
+
+    #[test]
+    fn ptest_j1(x in ptest_bessel_inputs(true)) {
+        let actual = fastmaths::j1(x);
+        assert_ulp_eq(actual, mpfr_j1(x), PROPTEST_ULP_TOL, &format!("j1({x:e})"));
+    }
+
+    #[test]
+    fn ptest_y0(x in ptest_bessel_inputs(false)) {
+        let actual = fastmaths::y0(x);
+        assert_ulp_eq(actual, mpfr_y0(x), PROPTEST_ULP_TOL, &format!("y0({x:e})"));
+    }
+
+    #[test]
+    fn ptest_y1(x in ptest_bessel_inputs(false)) {
+        let actual = fastmaths::y1(x);
+        assert_ulp_eq(actual, mpfr_y1(x), PROPTEST_ULP_TOL, &format!("y1({x:e})"));
+    }
+
+    #[test]
+    fn ptest_jn(n in -40i32..=40i32, x in range_with_edges(-80.0, 80.0)) {
+        let actual = fastmaths::jn(n, x);
+        assert_ulp_eq(actual, mpfr_jn(n, x), PROPTEST_ULP_TOL, &format!("jn({n}, {x:e})"));
+    }
+
+    #[test]
+    fn ptest_yn(n in -40i32..=40i32, x in range_with_edges(1e-4, 80.0)) {
+        let actual = fastmaths::yn(n, x);
+        assert_ulp_eq(actual, mpfr_yn(n, x), PROPTEST_ULP_TOL, &format!("yn({n}, {x:e})"));
     }
 }

@@ -8,7 +8,7 @@ pub const PREC: u32 = 256;
 pub struct Reference(Float);
 
 impl Reference {
-    pub fn unary(x: f64, op: fn(&mut Float, Round) -> Ordering) -> Self {
+    pub fn unary(x: f64, op: impl FnOnce(&mut Float, Round) -> Ordering) -> Self {
         let mut value = Float::with_val(PREC, x);
         let direction = op(&mut value, Round::Nearest);
         Self::new(value, direction)

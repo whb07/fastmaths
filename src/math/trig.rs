@@ -336,6 +336,190 @@ fn eval_sincos64<const HW: bool, const DIR: bool>(k: usize, r: f64, dr: f64) -> 
     (s, c)
 }
 
+/// 5-limb (320-bit) Payne-Hanek reduction returning `(k_mod128, (f0, f1, f2))`
+/// such that `x = (k + f0 + f1 + f2) * (pi / 64)` (mod `2*pi`) with `|f| <= 0.5`
+/// to ~159 bits of precision, for cold triple-double Bessel root cancellation.
+#[cold]
+#[inline(never)]
+pub(super) fn reduce_ph_frac_td(x: f64) -> (usize, (f64, f64, f64)) {
+    let bits = x.to_bits();
+    let neg_x = (bits >> 63) != 0;
+    let exp = ((bits >> 52) & 0x7ff) as usize;
+    let m = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    debug_assert!((1013..2047).contains(&exp));
+    let bit_pos = exp - 1013;
+    let idx = bit_pos >> 6;
+    let sh = (bit_pos & 63) as u32;
+
+    let (w0, w1, w2, w3, w4) = if sh == 0 {
+        (
+            TWO_OVER_PI_U64[idx],
+            TWO_OVER_PI_U64[idx + 1],
+            TWO_OVER_PI_U64[idx + 2],
+            TWO_OVER_PI_U64[idx + 3],
+            TWO_OVER_PI_U64[idx + 4],
+        )
+    } else {
+        let rsh = 64 - sh;
+        (
+            (TWO_OVER_PI_U64[idx] << sh) | (TWO_OVER_PI_U64[idx + 1] >> rsh),
+            (TWO_OVER_PI_U64[idx + 1] << sh) | (TWO_OVER_PI_U64[idx + 2] >> rsh),
+            (TWO_OVER_PI_U64[idx + 2] << sh) | (TWO_OVER_PI_U64[idx + 3] >> rsh),
+            (TWO_OVER_PI_U64[idx + 3] << sh) | (TWO_OVER_PI_U64[idx + 4] >> rsh),
+            (TWO_OVER_PI_U64[idx + 4] << sh) | (TWO_OVER_PI_U64[idx + 5] >> rsh),
+        )
+    };
+
+    let m128 = m as u128;
+    let p4 = m128 * (w4 as u128);
+    let p3 = m128 * (w3 as u128) + (p4 >> 64);
+    let p2 = m128 * (w2 as u128) + (p3 >> 64);
+    let p1 = m128 * (w1 as u128) + (p2 >> 64);
+    let p0 = m128 * (w0 as u128) + (p1 >> 64);
+
+    let p0_lo = p0 as u64;
+    let p1_lo = p1 as u64;
+    let p2_lo = p2 as u64;
+    let p3_lo = p3 as u64;
+    let p4_lo = p4 as u64;
+
+    let q_floor = (p0_lo >> 57) as usize;
+    let mask57 = (1u64 << 57) - 1;
+    let f_hi =
+        (((p0_lo & mask57) as u128) << 71) | ((p1_lo as u128) << 7) | ((p2_lo >> 57) as u128);
+    let f_lo =
+        (((p2_lo & mask57) as u128) << 71) | ((p3_lo as u128) << 7) | ((p4_lo >> 57) as u128);
+
+    let round_up = (f_hi >> 127) as usize;
+    let mut k = (q_floor + round_up) & 127;
+    let neg_f = round_up != 0;
+    let (u_hi, u_lo) = if neg_f {
+        let (lo, borrow) = 0u128.overflowing_sub(f_lo);
+        let hi = 0u128.wrapping_sub(f_hi).wrapping_sub(borrow as u128);
+        (hi, lo)
+    } else {
+        (f_hi, f_lo)
+    };
+
+    // Normalize (u_hi, u_lo) to have MSB at bit 127 of `n_hi`, tracking total leading zeros `lz`.
+    let (n_hi, n_lo, lz) = if u_hi != 0 {
+        let z = u_hi.leading_zeros();
+        if z == 0 {
+            (u_hi, u_lo, 0)
+        } else {
+            ((u_hi << z) | (u_lo >> (128 - z)), u_lo << z, z)
+        }
+    } else if u_lo != 0 {
+        let z = u_lo.leading_zeros();
+        (u_lo << z, 0u128, 128 + z)
+    } else {
+        if neg_x {
+            k = k.wrapping_neg() & 127;
+        }
+        return (k, (0.0, 0.0, 0.0));
+    };
+
+    // Extract three non-overlapping 53-bit chunks from the 256-bit normalized fraction:
+    // chunk0: bits [127..75] of n_hi -> scale 2^(-53 - lz)
+    // chunk1: bits [74..22] of n_hi  -> scale 2^(-106 - lz)
+    // chunk2: bits [21..0] of n_hi concatenated with top 31 bits of n_lo -> scale 2^(-159 - lz)
+    let mask53 = (1u64 << 53) - 1;
+    let c0 = (n_hi >> 75) as u64;
+    let c1 = ((n_hi >> 22) as u64) & mask53;
+    let c2 = ((((n_hi as u64) & ((1u64 << 22) - 1)) << 31) | ((n_lo >> 97) as u64)) & mask53;
+
+    let f0 = f64::from_bits(c0 + (((1021 - lz) as u64) << 52));
+    let f1 = (c1 as f64) * f64::from_bits(((1023 - 106 - lz) as u64) << 52);
+    let f2 = (c2 as f64) * f64::from_bits(((1023 - 159 - lz) as u64) << 52);
+
+    let flip = neg_f ^ neg_x;
+    if neg_x {
+        k = k.wrapping_neg() & 127;
+    }
+    if flip {
+        (k, (-f0, -f1, -f2))
+    } else {
+        (k, (f0, f1, f2))
+    }
+}
+
+/// Reduce `x` (finite, non-negative, `x >= 2^-10`) modulo `pi / 64`, add `k_shift`
+/// steps of `pi / 64`, and return `((sin_hi, sin_lo), (cos_hi, cos_lo))` in full
+/// ~105-bit double-double form across the entire finite `f64` range.
+#[inline(always)]
+pub(super) fn reduce_and_sincos_shifted_dd<const HW: bool>(
+    x: f64,
+    k_shift: usize,
+) -> ((f64, f64), (f64, f64)) {
+    let (k, r, dr) = reduce_ph_u64::<HW>(x);
+    let k = k.wrapping_add(k_shift) & 127;
+    let idx = k & 63;
+    let sign = ((k & 64) as u64) << 57;
+    let [s_hi, s_lo, c_hi, c_lo] = SINCOS64.0[idx];
+
+    // Full ~105-bit double-double sin(r + dr) and cos(r + dr) for |r| <= pi/128 < 0.0246.
+    let dd_add = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
+        let (s, e) = super::two_sum(a.0, b.0);
+        super::two_sum(s, e + (a.1 + b.1))
+    };
+    let dd_mul = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
+        let p = a.0 * b.0;
+        let pe = mul_err::<HW>(a.0, b.0, p);
+        super::two_sum(p, pe + mla::<HW>(a.0, b.1, a.1 * b.0))
+    };
+
+    // -1/6, 1/120, 1/24, -1/720 in double-double
+    const S3: (f64, f64) = (
+        f64::from_bits(0xbfc5_5555_5555_5555),
+        f64::from_bits(0xbc65_5555_5555_5555),
+    );
+    const S5: (f64, f64) = (
+        f64::from_bits(0x3f81_1111_1111_1111),
+        f64::from_bits(0x3c01_1111_1111_1111),
+    );
+    const C4: (f64, f64) = (
+        f64::from_bits(0x3fa5_5555_5555_5555),
+        f64::from_bits(0x3c45_5555_5555_5555),
+    );
+    const C6: (f64, f64) = (
+        f64::from_bits(0xbf56_c16c_16c1_6c17),
+        f64::from_bits(0x3bef_49f4_9f49_f49f),
+    );
+    const S7: f64 = -1.0 / 5040.0;
+    const S9: f64 = 1.0 / 362_880.0;
+    const C8: f64 = 1.0 / 40_320.0;
+    const C10: f64 = -1.0 / 3_628_800.0;
+
+    let r_dd = (r, dr);
+    let r2 = dd_mul(r_dd, r_dd);
+    let r3 = dd_mul(r_dd, r2);
+    let r4 = dd_mul(r2, r2);
+
+    // sin(r) = r + r^3 * (S3 + r^2 * (S5 + r^2 * (S7 + r^2 * S9)))
+    let ps = dd_add(S5, dd_mul(r2, (mla::<HW>(r2.0, S9, S7), 0.0)));
+    let ps = dd_add(S3, dd_mul(r2, ps));
+    let sin_r = dd_add(r_dd, dd_mul(r3, ps));
+
+    // cos(r) = 1 - 0.5*r^2 + r^4 * (C4 + r^2 * (C6 + r^2 * (C8 + r^2 * C10)))
+    let pc = dd_add(C6, dd_mul(r2, (mla::<HW>(r2.0, C10, C8), 0.0)));
+    let pc = dd_add(C4, dd_mul(r2, pc));
+    let cos_r = dd_add(
+        dd_add((1.0, 0.0), (-0.5 * r2.0, -0.5 * r2.1)),
+        dd_mul(r4, pc),
+    );
+
+    let s_k = (s_hi, s_lo);
+    let c_k = (c_hi, c_lo);
+    let sin_t = dd_add(dd_mul(s_k, cos_r), dd_mul(c_k, sin_r));
+    let cos_t = dd_add(dd_mul(c_k, cos_r), dd_mul((-s_hi, -s_lo), sin_r));
+
+    let apply_sign = |v: f64| f64::from_bits(v.to_bits() ^ sign);
+    (
+        (apply_sign(sin_t.0), apply_sign(sin_t.1)),
+        (apply_sign(cos_t.0), apply_sign(cos_t.1)),
+    )
+}
+
 /// Defines a `#[cold] #[inline(never)]` `{soft, fma, hw}` wrapper triplet and
 /// an `#[inline(always)]` dispatcher `fn $dispatch<const HW: bool>(...)` that
 /// invokes `$body::<HW>(...)` while keeping `#[target_feature(enable = "fma")]`

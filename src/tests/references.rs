@@ -97,6 +97,20 @@ mpfr_unary_refs! {
     mpfr_erf => Float::erf_round,
     mpfr_erfc => Float::erfc_round,
     mpfr_tgamma => Float::gamma_round,
+    mpfr_j0 => Float::j0_round,
+    mpfr_j1 => Float::j1_round,
+    mpfr_y0 => Float::y0_round,
+    mpfr_y1 => Float::y1_round,
+}
+
+#[cfg(feature = "mpfr")]
+pub(super) fn mpfr_jn(n: i32, x: f64) -> Reference {
+    Reference::unary(x, |f, r| f.jn_round(n, r))
+}
+
+#[cfg(feature = "mpfr")]
+pub(super) fn mpfr_yn(n: i32, x: f64) -> Reference {
+    Reference::unary(x, |f, r| f.yn_round(n, r))
 }
 
 #[cfg(feature = "mpfr")]
