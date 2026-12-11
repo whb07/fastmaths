@@ -6,22 +6,24 @@
 //! from `SINCOS64` using one hardware division plus a double-double quotient
 //! refinement for ~0.501 ULP accuracy in all four IEEE-754 rounding modes.
 
-use super::trig::{add_nearest, cold_trig_dispatch, reduce_fast, reduce_ph_u64};
+use super::trig::{
+    cold_trig_dispatch, eval_sincos64_dd, reduce_fast, reduce_ph_u64, sincos_dd_any,
+};
 use super::trig_data::{SINCOS64, TAN_C3, TAN_C5, TAN_C7, TAN_C9};
-use super::utils::rounds_to_nearest;
-use super::{mla, mul_err, residual};
+use super::utils::{round_tiny, rounds_to_nearest};
+use super::{mla, mul_err, residual, two_sum};
 
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000u64;
 const EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64;
 const FAST_LIMIT: u64 = 0x40f0_0000_0000_0000u64; // 65536.0
-/// For `|x| < 2^-27`, `x^3 / 3 < 0.25 ULP(x)` so `tan(x)` rounds to `x`.
+/// For `|x| < 2^-27`, `x^3 / 3 < 0.25 ULP(x)` so `tan(x)` rounds to `x` in RN
+/// and strictly outward in directed modes.
 const TINY_LIMIT: u64 = 0x3e40_0000_0000_0000u64; // 2^-27
 
 /// Evaluate `tan(k * pi/64 + r + dr) = (S + C * tan(r + dr)) / (C - S * tan(r + dr))`
-/// from `(k_mod128, r, dr)` with `|r| <= pi / 128`. Since `tan(x + pi) = tan(x)`,
-/// only `k & 63` matters.
+/// from `(k_mod128, r, dr)` with `|r| <= pi / 128` in round-to-nearest mode.
 #[inline(always)]
-fn eval_tan64<const HW: bool, const DIR: bool>(k: usize, r: f64, dr: f64) -> f64 {
+fn eval_tan64<const HW: bool>(k: usize, r: f64, dr: f64) -> f64 {
     let [s_hi, s_lo, c_hi, c_lo] = SINCOS64.0[k & 63];
 
     let r2 = r * r;
@@ -53,7 +55,28 @@ fn eval_tan64<const HW: bool, const DIR: bool>(k: usize, r: f64, dr: f64) -> f64
     let q_hi = sh * inv;
     let rem = residual::<HW>(q_hi, ch, sh) + mla::<HW>(-q_hi, cl, sl);
     let q_lo = rem * inv;
-    add_nearest::<DIR>(q_hi, q_lo)
+    q_hi + q_lo
+}
+
+/// Evaluate double-double quotient `s / c` in the active IEEE 754 rounding mode
+/// (~103 bits intermediate accuracy before the final active-mode addition).
+#[inline(always)]
+fn dd_tan_from_sincos<const HW: bool>(s: (f64, f64), c: (f64, f64)) -> f64 {
+    let q1 = s.0 / c.0;
+    // r1 = s - c * q1
+    let p1 = c.0 * q1;
+    let pe1 = mul_err::<HW>(c.0, q1, p1);
+    let (d0, d1) = two_sum(s.0, -p1);
+    let r1_lo = d1 + (s.1 - pe1 - c.1 * q1);
+    let (r1_hi, r1_lo) = two_sum(d0, r1_lo);
+    let q2 = r1_hi / c.0;
+    // r2 = r1 - c * q2
+    let p2 = c.0 * q2;
+    let pe2 = mul_err::<HW>(c.0, q2, p2);
+    let r2 = (r1_hi - p2) + (r1_lo - pe2 - c.1 * q2);
+    let q3 = r2 / c.0;
+    let (hi, lo) = two_sum(q1, q2);
+    hi + (lo + q3)
 }
 
 #[inline(always)]
@@ -63,16 +86,17 @@ fn tan_large_body<const HW: bool>(x: f64, ax: u64) -> f64 {
     }
     let (k, r, dr) = reduce_ph_u64::<HW>(x);
     if rounds_to_nearest() {
-        eval_tan64::<HW, false>(k, r, dr)
+        eval_tan64::<HW>(k, r, dr)
     } else {
-        eval_tan64::<HW, true>(k, r, dr)
+        let (s, c) = eval_sincos64_dd::<HW>(k, r, dr);
+        dd_tan_from_sincos::<HW>(s, c)
     }
 }
 
 #[inline(always)]
 fn tan_directed_body<const HW: bool>(x: f64) -> f64 {
-    let (k, r, dr) = reduce_fast::<HW, true>(x);
-    eval_tan64::<HW, true>(k, r, dr)
+    let (s, c) = sincos_dd_any::<HW>(x);
+    dd_tan_from_sincos::<HW>(s, c)
 }
 
 cold_trig_dispatch!(tan_large, tan_large_soft, tan_large_fma, tan_large_hw, tan_large_body(x: f64, ax: u64) -> f64);
@@ -82,7 +106,13 @@ cold_trig_dispatch!(tan_directed, tan_directed_soft, tan_directed_fma, tan_direc
 fn tan_impl<const HW: bool>(x: f64) -> f64 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax < TINY_LIMIT {
-        if ax != 0 && ax < f64::MIN_POSITIVE.to_bits() {
+        if ax == 0 {
+            return x;
+        }
+        if !rounds_to_nearest() {
+            return round_tiny(x, x);
+        }
+        if ax < f64::MIN_POSITIVE.to_bits() {
             super::utils::raise_underflow();
         }
         return x;
@@ -94,7 +124,7 @@ fn tan_impl<const HW: bool>(x: f64) -> f64 {
         return tan_directed::<HW>(x);
     }
     let (k, r, dr) = reduce_fast::<HW, false>(x);
-    eval_tan64::<HW, false>(k, r, dr)
+    eval_tan64::<HW>(k, r, dr)
 }
 
 #[cfg(any(

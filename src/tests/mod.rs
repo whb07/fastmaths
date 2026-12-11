@@ -93,15 +93,11 @@ const TRIG_FNS: [Named; 5] = [
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-/// Directed-mode error bound for the function. sin/cos/tan/sincos are
-/// accurate to well under 0.6 ULP in every mode (their last bit can vary
-/// with the rounding mode, so they are not rounded in the active mode as
-/// the other functions are).
-fn directed_bound(name: &str) -> f64 {
-    match name {
-        "sin" | "cos" | "tan" | "sincos.sin" | "sincos.cos" => 0.6,
-        _ => 1.0,
-    }
+/// Directed-mode error bound for the function. All functions strictly round
+/// in the active IEEE 754 rounding mode (so distance from the exact real value
+/// is strictly below 1.0 ULP in all four modes).
+fn directed_bound(_name: &str) -> f64 {
+    1.0
 }
 
 fn ulp_size(x: f64) -> f64 {

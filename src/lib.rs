@@ -9,11 +9,10 @@
 //! `(mantissa, exponent)`, `modf(x)` `(fractional, integral)`, `remquo(x,
 //! y)` `(remainder, quotient bits)`, `sincos(x)` `(sin, cos)`.
 //!
-//! The MPFR tests target error below 1 ULP in all four rounding modes.
-//! The directed-mode tests for `sin`, `cos`, `tan`, and both outputs of
-//! `sincos` use a 0.6 ULP bound. Their last bit can depend on the mode.
-//! The exact operations and correctly rounded functions (including
-//! `sqrt`, `cbrt`, and `fma`) are checked bit for bit.
+//! The MPFR tests target error below 1 ULP in all four rounding modes across
+//! all routines (including `sin`, `cos`, `tan`, and `sincos`). The exact
+//! operations and correctly rounded functions (including `sqrt`, `cbrt`, and
+//! `fma`) are checked bit for bit.
 //!
 //! Features: `soft-fma` forces the software (non-FMA) code paths; by
 //! default hardware FMA is used where the target guarantees it or the CPU

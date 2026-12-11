@@ -232,8 +232,9 @@ fn logarithms_round_close_to_directed_boundaries() {
 
 /// Reported trig inputs in the directed rounding modes (huge arguments,
 /// near multiples of pi/2, a panic report): sin, cos, tan and both
-/// halves of sincos within 0.6 ULP of the exact value (MPFR), and at
-/// most one step from the round-to-nearest result.
+/// halves of sincos strictly honor the active IEEE 754 rounding mode
+/// (matching MPFR's directed-rounded value bit-for-bit, and at most one
+/// step from the round-to-nearest result).
 #[test]
 fn trig_directed_rounding_regressions() {
     use core::hint::black_box;
@@ -269,11 +270,19 @@ fn trig_directed_rounding_regressions() {
                         ));
                     }
                     #[cfg(feature = "mpfr")]
-                    if !want.within(got, 0.6) {
-                        let err = want.error(got);
-                        bad.push(format!(
-                            "{name}({x:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP"
-                        ));
+                    {
+                        let round = match mode {
+                            FE_DOWNWARD => rug::float::Round::Down,
+                            FE_UPWARD => rug::float::Round::Up,
+                            _ => rug::float::Round::Zero,
+                        };
+                        let expected = want.rounded(round);
+                        if got.to_bits() != expected.to_bits() {
+                            let err = want.error(got);
+                            bad.push(format!(
+                                "{name}({x:e}) in mode {mode:#x}: got {got:e}, expected {expected:e}, error {err:.4} ULP"
+                            ));
+                        }
                     }
                 }
             }
@@ -432,22 +441,22 @@ fn directed_rounding_all_functions_against_mpfr() {
             fastmaths::sin,
             mpfr_sin,
             (1e-10, 1e6, true, true),
-            0.6,
-        ), // glibc 0.51
+            1.0,
+        ),
         (
             "cos",
             fastmaths::cos,
             mpfr_cos,
             (1e-10, 1e6, true, true),
-            0.6,
-        ), // glibc 0.51
+            1.0,
+        ),
         (
             "tan",
             fastmaths::tan,
             mpfr_tan,
             (1e-10, 1e6, true, true),
-            0.6,
-        ), // glibc 0.54
+            1.0,
+        ),
         // The whole range (huge arguments need the long reduction).
         (
             "sin",
@@ -2506,16 +2515,30 @@ fn trig_subnormal_raises_underflow_and_inexact() {
                 with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::tan(black_box(x))));
             let ((sc_s, sc_c), fsc) =
                 with_rounding_mode(mode, || with_ieee_flags(|| fastmaths::sincos(black_box(x))));
-            assert_eq!(s.to_bits(), x.to_bits(), "sin({x:e}) mode {mode:#x}");
-            assert_eq!(t.to_bits(), x.to_bits(), "tan({x:e}) mode {mode:#x}");
+            let exp_s = match (mode, x > 0.0) {
+                (FE_DOWNWARD, true) | (FE_TOWARDZERO, true) => x.next_down(),
+                (FE_UPWARD, false) | (FE_TOWARDZERO, false) => x.next_up(),
+                _ => x,
+            };
+            let exp_t = match (mode, x > 0.0) {
+                (FE_UPWARD, true) => x.next_up(),
+                (FE_DOWNWARD, false) => x.next_down(),
+                _ => x,
+            };
+            let exp_c = match mode {
+                FE_DOWNWARD | FE_TOWARDZERO => 1.0f64.next_down(),
+                _ => 1.0,
+            };
+            assert_eq!(s.to_bits(), exp_s.to_bits(), "sin({x:e}) mode {mode:#x}");
+            assert_eq!(t.to_bits(), exp_t.to_bits(), "tan({x:e}) mode {mode:#x}");
             assert_eq!(
                 sc_s.to_bits(),
-                x.to_bits(),
+                exp_s.to_bits(),
                 "sincos.0({x:e}) mode {mode:#x}"
             );
             assert_eq!(
                 sc_c.to_bits(),
-                1.0f64.to_bits(),
+                exp_c.to_bits(),
                 "sincos.1({x:e}) mode {mode:#x}"
             );
             assert_eq!(fs, underflow | inexact, "sin({x:e}) flags mode {mode:#x}");
