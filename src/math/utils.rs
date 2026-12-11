@@ -161,7 +161,7 @@ fn nearest_integer_from(x: f64, r: f64) -> f64 {
 
 /// `x`, which the optimizer cannot see through.
 #[inline(always)]
-fn opaque(x: f64) -> f64 {
+pub(super) fn opaque(x: f64) -> f64 {
     // SAFETY: a read of a valid, initialized local.
     unsafe { core::ptr::read_volatile(&x) }
 }

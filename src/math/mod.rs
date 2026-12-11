@@ -54,6 +54,7 @@ mod exp10;
 mod exp2;
 mod exp_precision;
 mod expm1;
+pub mod f32;
 mod fdim;
 mod fixed;
 mod fma;
