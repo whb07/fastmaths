@@ -29,6 +29,28 @@ fn f128_abi_layout_and_exact_identities() {
     assert_eq!(nextafter(F128::MAX, F128::INFINITY), F128::INFINITY);
 }
 
+/// A `hypot` whose root is within a few units of a power of two (its square
+/// root estimate used to wrap around and the correction to step 2^127
+/// times); `j1` and `jn` as signed zeros at infinity, like the `f64`
+/// routines; and a negative non-integer whose floor has 2^63 as its low 64
+/// bits (the parity test used to overflow in a debug build).
+#[test]
+fn f128_review_regressions() {
+    assert_eq!(hypot(F128::MAX, scalbn(F128::MAX, -56)), F128::INFINITY);
+    assert_eq!(j1(F128::NEG_INFINITY).to_bits(), F128::NEG_ZERO.to_bits());
+    assert_eq!(j1(F128::INFINITY).to_bits(), F128::ZERO.to_bits());
+    assert_eq!(
+        jn(3, F128::NEG_INFINITY).to_bits(),
+        F128::NEG_ZERO.to_bits()
+    );
+    assert_eq!(jn(-3, F128::INFINITY).to_bits(), F128::NEG_ZERO.to_bits());
+    assert_eq!(jn(2, F128::NEG_INFINITY).to_bits(), F128::ZERO.to_bits());
+    // -(3 * 2^63 - 1/2): floor(x) = -3 * 2^63 is even, so Gamma(x) > 0.
+    let x = F128::from_bits((1 << 127) | ((16383 + 64) << 112) | (u128::from(u64::MAX) << 47));
+    assert_eq!(tgamma(x).to_bits(), F128::ZERO.to_bits());
+    assert_eq!(lgamma_r(x).1, 1);
+}
+
 #[cfg(feature = "mpfr")]
 mod mpfr_f128 {
     use super::*;
@@ -247,6 +269,28 @@ mod mpfr_f128 {
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    /// `lgamma` and `tgamma` just below zero, where `1 + x` does not fit the
+    /// working precision: the distance to the pole is `|x|` itself.
+    #[test]
+    fn f128_gamma_just_below_zero() {
+        for e in 70..=110u128 {
+            for low in [
+                0u128,
+                1,
+                0x1234_5678_9abc_def0_1234_5678_9abc,
+                (1 << 112) - 1,
+            ] {
+                let x = F128::from_bits((1 << 127) | ((16383 - e) << 112) | low);
+                let mut lg = f128_to_mpfr(x);
+                lg.ln_abs_gamma_round(Round::Nearest);
+                let mut tg = f128_to_mpfr(x);
+                tg.gamma_round(Round::Nearest);
+                assert!(ulp_err_f128(lgamma(x), &lg) < 1.0, "lgamma({x:?})");
+                assert!(ulp_err_f128(tgamma(x), &tg) < 1.0, "tgamma({x:?})");
+            }
+        }
+    }
+
     #[test]
     fn f128_directed_rounding_modes() {
         use crate::test_rounding::{

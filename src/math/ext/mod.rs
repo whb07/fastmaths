@@ -611,14 +611,16 @@ impl ExtFloat {
         (f, self.sub(Self::from_i64(f)))
     }
 
-    /// Truncate `self` to `i64` (caller guarantees `|self| < 2^62`).
+    /// `self` truncated to an integer, as `i64` for `|self| < 2^63`; for
+    /// `2^63 <= |self| < 2^128` the low 64 bits of that integer in two's
+    /// complement (callers that only want its parity).
     pub fn trunc_to_i64(self) -> i64 {
         if self.is_zero() || self.exp < 0 {
             return 0;
         }
         let shift = 127 - (self.exp as u32);
         let mag = (self.hi >> shift) as i64;
-        if self.sign { -mag } else { mag }
+        if self.sign { mag.wrapping_neg() } else { mag }
     }
 }
 
@@ -1077,7 +1079,15 @@ pub(crate) fn isqrt256(mh: u128, ml: u128) -> (u128, bool) {
     }
     // sqrt(M) = x * y * 2^127 = mh * Y / 2^127.
     let (h, l) = mul_128x128(mh, y);
-    let mut s = ((h << 1) | (l >> 127)).max(1u128 << 127);
+    // Saturated: for sqrt(M) within a few units of 2^128 the estimate can
+    // reach 2^128, and wrapped around it would leave the corrections below
+    // 2^127 steps to make.
+    let estimate = if h >> 127 != 0 {
+        u128::MAX
+    } else {
+        (h << 1) | (l >> 127)
+    };
+    let mut s = estimate.max(1u128 << 127);
     // Exact correction against s^2 <= M < (s + 1)^2.
     let le = |s: u128| -> bool {
         let (sh, sl) = mul_128x128(s, s);

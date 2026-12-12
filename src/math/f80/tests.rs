@@ -56,6 +56,29 @@ fn f80_abi_layout_and_x87_noncanonical_encodings() {
     ); // 20! exact!
 }
 
+/// A `hypot` whose root is within a few units of a power of two (its square
+/// root estimate used to wrap around and the correction to step 2^127
+/// times); `j1` and `jn` as signed zeros at infinity, like the `f64`
+/// routines; and a negative non-integer whose floor is -2^63 (the parity
+/// test used to overflow in a debug build).
+#[test]
+fn f80_review_regressions() {
+    let r = hypot(
+        F80::from_bits(0xffff_ffff_ffff_ffff, 0x3fff),
+        F80::from_bits(0xb504_f333_f9de_6484, 0x3fe0),
+    );
+    assert_eq!(r.to_bits(), (0x8000_0000_0000_0000, 0x4000));
+    assert_eq!(j1(F80::NEG_INFINITY).to_bits(), F80::NEG_ZERO.to_bits());
+    assert_eq!(j1(F80::INFINITY).to_bits(), F80::ZERO.to_bits());
+    assert_eq!(jn(3, F80::NEG_INFINITY).to_bits(), F80::NEG_ZERO.to_bits());
+    assert_eq!(jn(-3, F80::INFINITY).to_bits(), F80::NEG_ZERO.to_bits());
+    assert_eq!(jn(2, F80::NEG_INFINITY).to_bits(), F80::ZERO.to_bits());
+    // -(2^63 - 1/2): floor(x) = -2^63 is even, so Gamma(x) > 0.
+    let x = F80::from_bits(0xffff_ffff_ffff_ffff, 0xc03d);
+    assert_eq!(tgamma(x).to_bits(), F80::ZERO.to_bits());
+    assert_eq!(lgamma_r(x).1, 1);
+}
+
 #[cfg(feature = "mpfr")]
 mod mpfr_f80 {
     use super::*;

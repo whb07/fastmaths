@@ -1518,22 +1518,23 @@ fn jn_miller<const HW: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
     let (seed, den) = if use_j0 { (z0, b) } else { (w0, a) };
     let ratio = dd_div::<HW>(dd_mul::<HW>(cn, (seed.hi, seed.lo)), den);
     let (hi, lo) = apply_dd_sign(ratio, sign_out);
-    // The rounded value for a tiny x. The recurrence gives L = (x/2)^n / n!
-    // to 2^-90, and J_n(x) = L (1 - x^2 / (4n + 4) + ...) lies just inside
-    // it, by less than 2^-58. L is often representable (x^2/8, say), and
-    // then only the noise of `hi + lo` would decide a directed rounding:
-    // if `hi + lo` is within that noise of a representable value, round
-    // from just inside that value instead. The result is on the right side
-    // of L then, and below one ulp in any case.
+    // The rounded value for a tiny x, when the noise of `hi + lo` (about
+    // 2^-90) leaves the rounding open. J_n(x) = L (1 - x^2 / (4n + 4) + ...)
+    // with L = (x/2)^n / n! lies just inside L, by less than 2^-58. Where L
+    // is a binary64 value (x^2/8, say) the result rounds from just inside
+    // that value, however small x^2 is. Elsewhere L is at least 2^-53n from
+    // every binary64 value, and the triple-double series settles the side.
     let tiny_result = || {
-        let noise = hi.abs() * (f64::from(m) * POW2_M96);
-        let bits = hi.to_bits();
-        for c in [hi, f64::from_bits(bits + 1), f64::from_bits(bits - 1)] {
-            if ((hi - c) + lo).abs() <= noise {
-                return c - c * POW2_M96;
+        if jn_lead_is_binary64(n_abs, x) {
+            let noise = hi.abs() * (f64::from(m) * POW2_M96);
+            let bits = hi.to_bits();
+            for c in [hi, f64::from_bits(bits + 1), f64::from_bits(bits - 1)] {
+                if ((hi - c) + lo).abs() <= noise {
+                    return c - c * POW2_M96;
+                }
             }
         }
-        hi + lo
+        jn_tiny_td::<HW>(n_abs, x, sign_out, shift)
     };
     // Normal results scale exactly; Ziv's test then applies.
     if shift == 0 || (shift < 900 && hi.abs() >= pow2(shift - 900)) {
@@ -1566,6 +1567,66 @@ fn jn_miller<const HW: bool>(n_abs: u32, x: f64, sign_out: bool) -> f64 {
         return super::underflow(sign_out);
     }
     out
+}
+
+/// Whether `(x/2)^n / n!` is a binary64 value up to its exponent, for a
+/// normal `x > 0` and `n >= 2`: with `x = m 2^e`, `m` odd, the odd part of
+/// `n!` must divide `m^n` and leave at most 53 bits. That takes every odd
+/// prime up to `n` in `m`, and from `n = 10` on `105^n` already exceeds
+/// `2^53` times the odd part of `n!`.
+#[cold]
+#[inline(never)]
+fn jn_lead_is_binary64(n: u32, x: f64) -> bool {
+    if n > 12 {
+        return false;
+    }
+    let sig = (x.to_bits() & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let m = u128::from(sig >> sig.trailing_zeros());
+    let (mut power, mut factorial) = (1u128, 1u128);
+    for k in 1..=u128::from(n) {
+        power = match power.checked_mul(m) {
+            Some(p) => p,
+            None => return false,
+        };
+        factorial *= k;
+    }
+    let odd = factorial >> factorial.trailing_zeros();
+    power % odd == 0 && power / odd < 1 << 53
+}
+
+/// `J_n(x) 2^scale` (negated if `negate`) for `2^-600 < x < 2^-28` and
+/// `n >= 2`, rounded in the active mode from the series
+/// `(x/2)^n / n! (1 - q/(n+1) + q^2/(2 (n+1)(n+2)))`, `q = x^2/4`, in
+/// triple-double (the next term is below 2^-170). The power is formed on
+/// the significand of `x/2`, so nothing underflows.
+#[cold]
+#[inline(never)]
+fn jn_tiny_td<const HW: bool>(n: u32, x: f64, negate: bool, scale: i32) -> f64 {
+    let (sig, e) = frexp(0.5 * x);
+    let mut lead: Td = (1.0, 0.0, 0.0);
+    for k in 1..=n {
+        lead = td_div_f64::<HW>(td_mul_f64::<HW>(lead, sig), f64::from(k));
+    }
+    // Below 2^-150 the correction is far under the triple-double's own
+    // rounding (and x^2 on its way to underflowing).
+    let series = if x > pow2(-150) {
+        let hx = 0.5 * x;
+        let q = hx * hx;
+        let q_td: Td = (-q, -exact_mul_err::<HW>(hx, hx, q), 0.0);
+        let n1 = f64::from(n + 1);
+        let first = td_div_f64::<HW>(q_td, n1);
+        let second = q * q / (2.0 * n1 * (n1 + 1.0));
+        td_add((1.0, 0.0, 0.0), td_add(first, (second, 0.0, 0.0)))
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    let v = td_mul::<HW>(lead, series);
+    let v = if negate { (-v.0, -v.1, -v.2) } else { v };
+    // Exact: the result is of the size of the caller's own `hi`.
+    scalbn(
+        v.0 + (v.1 + v.2),
+        e.saturating_mul(n as i32).saturating_add(scale),
+    )
 }
 
 #[cfg(any(
@@ -1899,6 +1960,28 @@ mod tests {
                             assert!(
                                 reference.within(got, 1.0),
                                 "jn({n}, {x:e}) mode {mode:#x}: {got:e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A few ulps off such arguments the leading term misses a binary64
+        // value by about 2^-100: the result must not be rounded from inside
+        // that value as if the term were exact.
+        for n in [2i32, 3, 5] {
+            for e in [-60, -100, -200, -400] {
+                for lead in [1.0, 1.25, 1.5, 1.75] {
+                    for d in (-40i64..=40).step_by(3) {
+                        let base = lead * pow2(e);
+                        let x = f64::from_bits((base.to_bits() as i64 + d) as u64);
+                        let reference = Reference::unary(x, |f, r| f.jn_round(n, r));
+                        for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                            let got = with_rounding_mode(mode, || jn(black_box(n), black_box(x)));
+                            assert!(
+                                reference.within(got, 1.0),
+                                "jn({n}, {:#018x}) mode {mode:#x}: {got:e}",
+                                x.to_bits()
                             );
                         }
                     }

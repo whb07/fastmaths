@@ -213,8 +213,18 @@ fn lgamma_r_mp<const N: usize>(x: ExtFloat) -> ((Mp<N>, i32), i32) {
     let fl_i = fl.trunc_to_i64();
     let signgam = if (fl_i & 1) != 0 { -1 } else { 1 };
     let one = Mp::<N>::one();
-    let frac = Mp::<N>::from_ext(x.sub(fl)); // exact, in (0, 1)
-    let one_m_frac = one.sub(frac);
+    // frac = x - floor(x) in (0, 1) and 1 - frac, the smaller of which goes
+    // to the sine. Both are exact for x <= -1. For -1 < x < 0, 1 + x can
+    // need more bits than there are (x down to 2^-100 with 113 bits of its
+    // own), but 1 - frac = |x| is exact and is the smaller whenever 1 + x
+    // is not.
+    let (frac, one_m_frac) = if x.exp < 0 {
+        let ax = xm.abs();
+        (one.sub(ax), ax)
+    } else {
+        let frac = Mp::<N>::from_ext(x.sub(fl));
+        (frac, one.sub(frac))
+    };
     let small = if frac.cmp_abs(&one_m_frac) == core::cmp::Ordering::Less {
         frac
     } else {

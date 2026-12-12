@@ -1593,7 +1593,12 @@ pub(crate) fn j1<T: Format>(x: T) -> T {
         return x.quiet_nan();
     }
     if x.is_infinite() {
-        return T::ZERO;
+        // As the binary64 routine (and glibc, which returns 1/x): -0 at -inf.
+        return if x.is_sign_negative() {
+            T::NEG_ZERO
+        } else {
+            T::ZERO
+        };
     }
     if x.is_zero() {
         return x;
@@ -1656,10 +1661,8 @@ pub(crate) fn jn<T: Format>(n: i32, x: T) -> T {
     if n_abs == 1 {
         return j1(if sign_out { -x.abs() } else { x.abs() });
     }
-    if x.is_infinite() {
-        return T::ZERO;
-    }
-    if x.is_zero() {
+    if x.is_infinite() || x.is_zero() {
+        // A (-1)^n-signed zero at both, as the binary64 routine.
         return if sign_out { T::NEG_ZERO } else { T::ZERO };
     }
     T::from_ext_rounded(special::jn(n, x.to_ext(), T::PREC), true)
