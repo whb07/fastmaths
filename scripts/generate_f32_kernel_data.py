@@ -129,6 +129,25 @@ for n in (3, 5, 7):
 
 
 
+def newton_to_monomial(xs, ys):
+    """Monomial coefficients of the polynomial through the points (xs, ys):
+    Newton's divided differences, expanded."""
+    n = len(xs)
+    dd = list(ys)
+    for level in range(1, n):
+        for j in range(n - 1, level - 1, -1):
+            dd[j] = (dd[j] - dd[j - 1]) / (xs[j] - xs[j - level])
+    coeffs = [D(0)] * n
+    for j in range(n - 1, -1, -1):
+        # coeffs <- coeffs * (x - xs[j]) + dd[j]
+        new = [D(0)] * n
+        for k in range(n - 1, -1, -1):
+            new[k] = (coeffs[k - 1] if k else D(0)) - xs[j] * coeffs[k]
+        new[0] += dd[j]
+        coeffs = new
+    return coeffs
+
+
 def chebyshev_fit(f, a, b, degree):
     """Monomial coefficients of the interpolant of f at degree + 1 Chebyshev
     nodes of [a, b] (near-minimax), in Decimal throughout."""
@@ -143,18 +162,7 @@ def chebyshev_fit(f, a, b, degree):
 
     n = degree + 1
     xs = [(a + b) / 2 + (b - a) / 2 * cos(PI * (2 * j + 1) / (2 * n)) for j in range(n)]
-    dd = [f(x) for x in xs]
-    for level in range(1, n):
-        for j in range(n - 1, level - 1, -1):
-            dd[j] = (dd[j] - dd[j - 1]) / (xs[j] - xs[j - level])
-    coeffs = [D(0)] * n
-    for j in range(n - 1, -1, -1):
-        new = [D(0)] * n
-        for k in range(n - 1, -1, -1):
-            new[k] = (coeffs[k - 1] if k else D(0)) - xs[j] * coeffs[k]
-        new[0] += dd[j]
-        coeffs = new
-    return coeffs
+    return newton_to_monomial(xs, [f(x) for x in xs])
 
 
 def power_series(terms):
@@ -243,7 +251,7 @@ print("#[rustfmt::skip]")
 print("pub(super) static ERFCX_TAB: [[u64; 11]; 66] = [")
 for i in range(66):
     c = 2 + D(i) / 8
-    d_prev, d = erfc_scaled(c), None
+    d_prev = erfc_scaled(c)
     d = 2 * c * d_prev - 2 / PI.sqrt()
     row, fact = [d_prev, d], D(1)
     for n in range(1, 10):
@@ -285,34 +293,14 @@ def gamma(x):
     return value
 
 
-def interpolant(f, c, h, degree):
-    """Monomial coefficients (in t = x - c) of the interpolant of f at
-    degree + 1 Chebyshev nodes of [c - h, c + h]."""
-    import math
-
-    ts = [h * D(repr(math.cos(math.pi * (2 * j + 1) / (2 * degree + 2)))) for j in range(degree + 1)]
-    dd = [f(c + t) for t in ts]
-    for level in range(1, degree + 1):
-        for j in range(degree, level - 1, -1):
-            dd[j] = (dd[j] - dd[j - 1]) / (ts[j] - ts[j - level])
-    coeffs = [D(0)] * (degree + 1)
-    for j in range(degree, -1, -1):
-        # coeffs <- coeffs * (t - ts[j]) + dd[j]
-        new = [D(0)] * (degree + 1)
-        for k in range(degree, -1, -1):
-            new[k] = (coeffs[k - 1] if k else D(0)) - ts[j] * coeffs[k]
-        new[0] += dd[j]
-        coeffs = new
-    return coeffs
-
-
 print()
 print("/// `Gamma(c + t) = sum_k GAMMA_TAB[i][k] t^k` for `c = 1 + (2 i + 1)/32`,")
 print("/// `|t| <= 1/32`.")
 print("#[rustfmt::skip]")
 print("pub(super) static GAMMA_TAB: [[u64; 13]; 16] = [")
 for i in range(16):
-    row = interpolant(gamma, 1 + D(2 * i + 1) / 32, D(1) / 32, 12)
+    c = 1 + D(2 * i + 1) / 32
+    row = chebyshev_fit(lambda t, c=c: gamma(c + t), -D(1) / 32, D(1) / 32, 12)
     print("    [" + ", ".join(f"0x{bits(v):016x}" for v in row) + "],")
 print("];")
 

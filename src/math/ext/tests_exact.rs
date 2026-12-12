@@ -34,14 +34,10 @@ fn step(mut x: FX, k: i64) -> FX {
 
 #[cfg(feature = "mpfr")]
 fn to_mpfr(x: FX) -> rug::Float {
-    use crate::math::ext::test_support::mpfr::REF_PREC;
-    let mut f = rug::Float::with_val(REF_PREC, 0);
-    if !x.is_zero() {
-        let e = x.to_ext();
-        f = rug::Float::with_val(REF_PREC, rug::Integer::from(e.hi >> (128 - PREC)));
-        f <<= e.exp - (PREC as i32 - 1);
-    }
-    if x.is_sign_negative() { -f } else { f }
+    crate::math::ext::test_support::mpfr::format_to_mpfr(
+        x,
+        crate::math::ext::test_support::mpfr::REF_PREC,
+    )
 }
 
 fn same(a: FX, b: FX) -> bool {
@@ -227,7 +223,6 @@ mod mpfr_exact {
     use crate::math::ext::test_support::XorShift;
     use crate::math::ext::test_support::mpfr::{REF_PREC, exact_add, round_of, round_to_format};
     use rug::Float;
-    use rug::float::Round;
 
     fn reference(v: &Float, mode: i32) -> FX {
         match round_to_format(v, PREC, -16382, 16383, round_of(mode)) {
@@ -236,8 +231,16 @@ mod mpfr_exact {
         }
     }
 
-    fn check2(name: &str, x: FX, y: FX, op: fn(FX, FX) -> FX, r: fn(&Float, &Float) -> Float) {
-        let exact = r(&to_mpfr(x), &to_mpfr(y));
+    fn check2(
+        name: &str,
+        x: FX,
+        y: FX,
+        fx: &Float,
+        fy: &Float,
+        op: fn(FX, FX) -> FX,
+        r: fn(&Float, &Float) -> Float,
+    ) {
+        let exact = r(fx, fy);
         for mode in MODES {
             let (got, _) = with_flags(mode, || op(x, y));
             let want = if exact.is_zero() {
@@ -258,11 +261,16 @@ mod mpfr_exact {
     }
 
     fn check_all(x: FX, y: FX, z: FX) {
-        check2("add", x, y, |a, b| a + b, exact_add);
+        let fx = to_mpfr(x);
+        let fy = to_mpfr(y);
+        let fz = to_mpfr(z);
+        check2("add", x, y, &fx, &fy, |a, b| a + b, exact_add);
         check2(
             "sub",
             x,
             y,
+            &fx,
+            &fy,
             |a, b| a - b,
             |a, b| exact_add(a, &Float::with_val(b.prec(), -b)),
         );
@@ -270,6 +278,8 @@ mod mpfr_exact {
             "mul",
             x,
             y,
+            &fx,
+            &fy,
             |a, b| a * b,
             |a, b| Float::with_val(REF_PREC, a * b),
         );
@@ -278,30 +288,29 @@ mod mpfr_exact {
                 "div",
                 x,
                 y,
+                &fx,
+                &fy,
                 |a, b| a / b,
                 |a, b| Float::with_val(REF_PREC, a / b),
             );
         }
-        let exact = exact_add(
-            &Float::with_val(REF_PREC, to_mpfr(x) * to_mpfr(y)),
-            &to_mpfr(z),
-        );
+        let exact = exact_add(&Float::with_val(REF_PREC, &fx * &fy), &fz);
         for mode in MODES {
             let (got, _) = with_flags(mode, || fma(x, y, z));
             let want = if exact.is_zero() {
-                // Exact zero sum: sign by IEEE rules.
-                if mode == FE_DOWNWARD {
-                    FX::NEG_ZERO
+                // Exact zero sum: sign by IEEE 754 rules.
+                let pneg = x.is_sign_negative() ^ y.is_sign_negative();
+                let neg = if (x.is_zero() || y.is_zero())
+                    && z.is_zero()
+                    && pneg == z.is_sign_negative()
+                {
+                    pneg
                 } else {
-                    FX::ZERO
-                }
+                    mode == FE_DOWNWARD
+                };
+                if neg { FX::NEG_ZERO } else { FX::ZERO }
             } else {
                 reference(&exact, mode)
-            };
-            let want = if exact.is_zero() && (x.is_zero() || y.is_zero()) && z.is_zero() {
-                got
-            } else {
-                want
             };
             assert!(
                 same(got, want),
@@ -309,7 +318,7 @@ mod mpfr_exact {
             );
         }
         let ax = x.abs();
-        let mut s = to_mpfr(ax);
+        let mut s = fx.abs();
         s.sqrt_mut();
         for mode in MODES {
             let (got, _) = with_flags(mode, || sqrt(ax));
@@ -769,7 +778,6 @@ mod mpfr_exact {
                 );
             }
         }
-        let _ = Round::Nearest;
     }
 }
 
@@ -857,14 +865,76 @@ fn tanh_saturated_rounds_by_direction() {
             assert!(same(r, want), "tanh({v}) mode {mode:#x}: {r:?}");
             assert_eq!(flags, FE_INEXACT);
             let (r, _) = with_flags(mode, || tanh(-x));
-            let want_neg = if mode == FE_TONEAREST {
-                -FX::ONE
-            } else if mode == FE_UPWARD {
-                -below
-            } else {
-                -FX::ONE
-            };
+            let want_neg = if mode == FE_UPWARD { -below } else { -FX::ONE };
             assert!(same(r, want_neg), "tanh(-{v}) mode {mode:#x}: {r:?}");
         }
+    }
+}
+
+/// Review regressions shared by `F80` and `F128`:
+/// - `sub` must not flip the sign of a NaN second operand,
+/// - `fmax`/`fmin`/`hypot` with two NaNs (including sNaN) must honor `nan2` and `INVALID`,
+/// - `pow(2, +-2^-200)` and `tgamma(+-2^-192 / +-2^-200)` must round by direction,
+/// - `atan2` on small quotients around `2^-40` and `2^-70`.
+#[test]
+fn ext_review_regressions() {
+    // 1.0 - (+NaN) must keep +NaN's sign bit.
+    let (r, flags) = with_flags(FE_TONEAREST, || FX::ONE - FX::NAN);
+    assert!(same(r, FX::NAN), "1 - NaN = {r:?}");
+    assert_eq!(flags, 0);
+
+    // Two-NaN / sNaN handling in fmax, fmin, hypot.
+    let snan = signaling_nan();
+    for (name, f) in [
+        ("fmax", fmax as fn(FX, FX) -> FX),
+        ("fmin", fmin),
+        ("hypot", hypot),
+    ] {
+        let (r, flags) = with_flags(FE_TONEAREST, || f(FX::NAN, snan));
+        assert!(r.is_nan(), "{name}(qNaN, sNaN) = {r:?}");
+        assert_eq!(flags, FE_INVALID, "{name}(qNaN, sNaN) flags");
+        let (r, flags) = with_flags(FE_TONEAREST, || f(snan, FX::NAN));
+        assert!(r.is_nan(), "{name}(sNaN, qNaN) = {r:?}");
+        assert_eq!(flags, FE_INVALID, "{name}(sNaN, qNaN) flags");
+        let (r, flags) = with_flags(FE_TONEAREST, || f(FX::NAN, FX::NAN));
+        assert!(r.is_nan(), "{name}(qNaN, qNaN) = {r:?}");
+        assert_eq!(flags, 0, "{name}(qNaN, qNaN) flags");
+    }
+
+    // pow(2, +-2^-200) must round away from 1 in the appropriate directed mode.
+    let tiny = scalbn(FX::ONE, -200);
+    let below = nextafter(FX::ONE, FX::ZERO);
+    let above = nextafter(FX::ONE, FX::TWO);
+    let (r, flags) = with_flags(FE_UPWARD, || pow(FX::TWO, tiny));
+    assert!(same(r, above), "pow(2, 2^-200) UP = {r:?}");
+    assert_eq!(flags, FE_INEXACT);
+    let (r, flags) = with_flags(FE_DOWNWARD, || pow(FX::TWO, tiny));
+    assert!(same(r, FX::ONE), "pow(2, 2^-200) DOWN = {r:?}");
+    assert_eq!(flags, FE_INEXACT);
+    let (r, flags) = with_flags(FE_DOWNWARD, || pow(FX::TWO, -tiny));
+    assert!(same(r, below), "pow(2, -2^-200) DOWN = {r:?}");
+    assert_eq!(flags, FE_INEXACT);
+    let (r, flags) = with_flags(FE_UPWARD, || pow(FX::TWO, -tiny));
+    assert!(same(r, FX::ONE), "pow(2, -2^-200) UP = {r:?}");
+    assert_eq!(flags, FE_INEXACT);
+
+    // tgamma(+-2^-k) = +-2^k - gamma (strictly less than +-2^k for both signs).
+    for k in [192, 200] {
+        let xp = scalbn(FX::ONE, -k);
+        let inv_p = scalbn(FX::ONE, k);
+        let inv_p_below = nextafter(inv_p, FX::ZERO);
+        let (r, flags) = with_flags(FE_DOWNWARD, || tgamma(xp));
+        assert!(same(r, inv_p_below), "tgamma(2^-{k}) DOWN = {r:?}");
+        assert_eq!(flags, FE_INEXACT);
+        let (r, _) = with_flags(FE_UPWARD, || tgamma(xp));
+        assert!(same(r, inv_p), "tgamma(2^-{k}) UP = {r:?}");
+
+        let inv_n = -inv_p;
+        let inv_n_below = nextafter(inv_n, FX::NEG_INFINITY);
+        let (r, flags) = with_flags(FE_DOWNWARD, || tgamma(-xp));
+        assert!(same(r, inv_n_below), "tgamma(-2^-{k}) DOWN = {r:?}");
+        assert_eq!(flags, FE_INEXACT);
+        let (r, _) = with_flags(FE_UPWARD, || tgamma(-xp));
+        assert!(same(r, inv_n), "tgamma(-2^-{k}) UP = {r:?}");
     }
 }

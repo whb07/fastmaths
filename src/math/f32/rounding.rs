@@ -3,11 +3,9 @@
 
 use super::super::arch::{Rounding, rounding_mode};
 use super::copysign;
-use super::utils::quiet;
+use super::utils::quiet_if_nan;
 use super::utils::{raise_inexact, raise_invalid};
 use super::{EXP_MASK, SIGN_BIT};
-
-const TWO63: f32 = 9_223_372_036_854_775_808.0; // 2^63, exact in f32
 
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
@@ -24,14 +22,14 @@ const ROUND_CEIL: i32 = 0x02;
     target_feature = "sse4.1"
 ))]
 const ROUND_TO_ZERO: i32 = 0x03;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
 ))]
 const ROUND_CURRENT: i32 = 0x04;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse4.1"
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse2")
 ))]
 const ROUND_NO_EXC: i32 = 0x08;
 
@@ -93,19 +91,26 @@ fn trunc_bits(x: f32) -> f32 {
     target_arch = "aarch64"
 )))]
 #[inline(always)]
-fn floor_bits(x: f32) -> f32 {
+fn floor_ceil_bits<const CEIL: bool>(x: f32) -> f32 {
     let u = x.to_bits();
     let sx = u >> 31;
     let e = ((u >> 23) & 0xff) as i32;
     if e == 0xff {
-        return quiet(x);
+        return quiet_if_nan(x);
     }
     let j0 = e - 127;
+    let bump = (sx == 0) == CEIL;
     if j0 < 0 {
         if (u << 1) == 0 {
             return x;
         }
-        return if sx == 1 { -1.0 } else { 0.0 };
+        return if CEIL {
+            if bump { 1.0 } else { -0.0 }
+        } else if bump {
+            -1.0
+        } else {
+            0.0
+        };
     }
     if j0 >= 23 {
         return x;
@@ -115,43 +120,7 @@ fn floor_bits(x: f32) -> f32 {
         return x;
     }
     let mut ui = u & !mask;
-    if sx == 1 {
-        ui = ui.wrapping_add(1u32 << (23 - j0));
-    }
-    f32::from_bits(ui)
-}
-
-#[cfg(not(any(
-    all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse4.1"
-    ),
-    target_arch = "aarch64"
-)))]
-#[inline(always)]
-fn ceil_bits(x: f32) -> f32 {
-    let u = x.to_bits();
-    let sx = u >> 31;
-    let e = ((u >> 23) & 0xff) as i32;
-    if e == 0xff {
-        return quiet(x);
-    }
-    let j0 = e - 127;
-    if j0 < 0 {
-        if (u << 1) == 0 {
-            return x;
-        }
-        return if sx == 0 { 1.0 } else { -0.0 };
-    }
-    if j0 >= 23 {
-        return x;
-    }
-    let mask = (1u32 << (23 - j0)) - 1;
-    if (u & mask) == 0 {
-        return x;
-    }
-    let mut ui = u & !mask;
-    if sx == 0 {
+    if bump {
         ui = ui.wrapping_add(1u32 << (23 - j0));
     }
     f32::from_bits(ui)
@@ -163,7 +132,7 @@ fn round_bits(x: f32) -> f32 {
     let u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax >= EXP_MASK {
-        return quiet(x);
+        return quiet_if_nan(x);
     }
     let e = ((ax >> 23) as i32) - 127;
     if e < 0 {
@@ -198,7 +167,7 @@ fn rint_nearest_even_bits(x: f32) -> f32 {
     let u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax >= EXP_MASK {
-        return quiet(x);
+        return quiet_if_nan(x);
     }
     let e = ((ax >> 23) as i32) - 127;
     if e >= 23 {
@@ -254,7 +223,7 @@ pub fn trunc(x: f32) -> f32 {
     )))]
     {
         if !x.is_finite() {
-            return quiet(x);
+            return quiet_if_nan(x);
         }
         trunc_bits(x)
     }
@@ -287,7 +256,7 @@ pub fn floor(x: f32) -> f32 {
         target_arch = "aarch64"
     )))]
     {
-        floor_bits(x)
+        floor_ceil_bits::<false>(x)
     }
 }
 
@@ -318,7 +287,7 @@ pub fn ceil(x: f32) -> f32 {
         target_arch = "aarch64"
     )))]
     {
-        ceil_bits(x)
+        floor_ceil_bits::<true>(x)
     }
 }
 
@@ -350,24 +319,21 @@ pub fn round(x: f32) -> f32 {
     not(target_feature = "sse4.1")
 ))]
 mod sse41_runtime {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86 as intr;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64 as intr;
-
-    /// `roundss` in the current mode; `NO_EXC` suppresses INEXACT.
+    /// `roundss` with immediate `IMM`.
+    /// Inline assembly (without `pure`) keeps the rounding-mode read and
+    /// INEXACT side effect observable across `fesetround()` calls.
     #[target_feature(enable = "sse4.1")]
-    pub(super) unsafe fn round_current<const NO_EXC: bool>(x: f32) -> f32 {
+    pub(super) unsafe fn round_current<const IMM: i32>(mut x: f32) -> f32 {
         // SAFETY: SSE4.1 is enabled for this function.
-        #[allow(unused_unsafe)]
         unsafe {
-            let v = intr::_mm_set_ss(x);
-            if NO_EXC {
-                intr::_mm_cvtss_f32(intr::_mm_round_ss::<0x0C>(v, v))
-            } else {
-                intr::_mm_cvtss_f32(intr::_mm_round_ss::<0x04>(v, v))
-            }
+            core::arch::asm!(
+                "roundss {x}, {x}, {imm}",
+                x = inout(xmm_reg) x,
+                imm = const IMM,
+                options(nomem, nostack),
+            );
         }
+        x
     }
 }
 
@@ -391,7 +357,7 @@ pub fn nearbyint(x: f32) -> f32 {
     {
         if super::super::arch::sse41_detected() {
             // SAFETY: SSE4.1 is available.
-            return unsafe { sse41_runtime::round_current::<true>(x) };
+            return unsafe { sse41_runtime::round_current::<{ ROUND_CURRENT | ROUND_NO_EXC }>(x) };
         }
         nearbyint_bits(x)
     }
@@ -452,7 +418,7 @@ fn rint_bits(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax >= 0x4b00_0000 {
         // |x| >= 2^23 or Inf/NaN
-        return if ax > EXP_MASK { quiet(x) } else { x };
+        return quiet_if_nan(x);
     }
     let r = nearbyint_bits(x);
     if r != x {
@@ -481,7 +447,7 @@ pub fn rint(x: f32) -> f32 {
     {
         if super::super::arch::sse41_detected() {
             // SAFETY: SSE4.1 is available.
-            return unsafe { sse41_runtime::round_current::<false>(x) };
+            return unsafe { sse41_runtime::round_current::<ROUND_CURRENT>(x) };
         }
         rint_bits(x)
     }
@@ -539,6 +505,21 @@ pub fn lrint(x: f32) -> i64 {
     lrint_generic(x)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline(always)]
+fn invalid_i64(x: f32) -> i64 {
+    raise_invalid();
+    #[cfg(target_arch = "arm")]
+    {
+        x as i64
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let _ = x;
+        i64::MIN
+    }
+}
+
 #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), allow(dead_code))]
 #[inline(always)]
 fn lrint_generic(x: f32) -> i64 {
@@ -548,8 +529,7 @@ fn lrint_generic(x: f32) -> i64 {
         if x.to_bits() == 0xdf00_0000 {
             return i64::MIN;
         }
-        raise_invalid();
-        return i64::MIN;
+        return invalid_i64(x);
     }
     // |rint(x)| <= 2^63 - 2^39 < 2^63, so the conversion is exact.
     rint(x) as i64
@@ -579,16 +559,16 @@ pub fn lround(x: f32) -> i64 {
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn lround_generic(x: f32) -> i64 {
-    if !x.is_finite() || x >= TWO63 || x < -TWO63 {
-        raise_invalid();
-        return i64::MIN;
+    let ax = x.to_bits() & !SIGN_BIT;
+    if ax >= 0x5f00_0000 {
+        // |x| >= 2^63, Inf, or NaN. Only exact -2^63 fits in i64.
+        if x.to_bits() == 0xdf00_0000 {
+            return i64::MIN;
+        }
+        return invalid_i64(x);
     }
-    let r = round(x);
-    if r >= TWO63 {
-        raise_invalid();
-        return i64::MIN;
-    }
-    r as i64
+    // Every finite f32 with |x| < 2^63 has |x| <= 2^63 - 2^39, so round(x) < 2^63.
+    round(x) as i64
 }
 
 /// Alias for [`lround`].

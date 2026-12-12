@@ -105,21 +105,19 @@ mod imp {
         }
     }
 
-    fn measure(
-        f: &impl Fn(f64, f64) -> f64,
-        g: &impl Fn(f64, f64) -> f64,
-        xs: &[f64],
-        ys: &[f64],
+    fn interleave(
+        mut fast_sample: impl FnMut() -> (f64, f64),
+        mut libm_sample: impl FnMut() -> (f64, f64),
     ) -> (Samples, Samples) {
         let mut fast = [(0.0, 0.0); REPEATS];
         let mut libm = fast;
         for i in 0..REPEATS {
             if i % 2 == 0 {
-                fast[i] = time(f, xs, ys);
-                libm[i] = time(g, xs, ys);
+                fast[i] = fast_sample();
+                libm[i] = libm_sample();
             } else {
-                libm[i] = time(g, xs, ys);
-                fast[i] = time(f, xs, ys);
+                libm[i] = libm_sample();
+                fast[i] = fast_sample();
             }
         }
         (
@@ -128,13 +126,22 @@ mod imp {
         )
     }
 
+    fn measure(
+        f: &impl Fn(f64, f64) -> f64,
+        g: &impl Fn(f64, f64) -> f64,
+        xs: &[f64],
+        ys: &[f64],
+    ) -> (Samples, Samples) {
+        interleave(|| time(f, xs, ys), || time(g, xs, ys))
+    }
+
     /// `fastmaths::f128` against glibc's `long double` functions, which are
     /// binary128 on AArch64 Linux. Stable Rust has no type with that ABI
     /// (the value travels in `v0`), so the C functions are called through a
     /// few instructions of assembly.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", feature = "f128"))]
     mod long_double {
-        use super::{N, REPEATS, ROUNDS, Samples};
+        use super::{N, ROUNDS, Samples};
         use fastmaths::f128::{self as m, F128};
         use std::hint::black_box;
         use std::time::Instant;
@@ -225,21 +232,7 @@ mod imp {
             xs: &[F128],
             ys: &[F128],
         ) -> (Samples, Samples) {
-            let mut fast = [(0.0, 0.0); REPEATS];
-            let mut libm = fast;
-            for i in 0..REPEATS {
-                if i % 2 == 0 {
-                    fast[i] = time(f, xs, ys);
-                    libm[i] = time(g, xs, ys);
-                } else {
-                    libm[i] = time(g, xs, ys);
-                    fast[i] = time(f, xs, ys);
-                }
-            }
-            (
-                Samples::paired(fast.map(|s| s.0), libm.map(|s| s.0)),
-                Samples::paired(fast.map(|s| s.1), libm.map(|s| s.1)),
-            )
+            super::interleave(|| time(f, xs, ys), || time(g, xs, ys))
         }
 
         /// Values in `[lo, hi)` with random low significand bits.
@@ -250,19 +243,17 @@ mod imp {
                     s ^= s << 13;
                     s ^= s >> 7;
                     s ^= s << 17;
-                    let v = lo + (hi - lo) * ((s >> 11) as f64 / (1u64 << 53) as f64);
+                    let u = ((s >> 12) as f64 + 1.0) / ((1u64 << 52) as f64 + 1.0);
+                    let v = lo + (hi - lo) * u;
                     F128::from_bits(F128::from_f64(v).to_bits() | u128::from(s >> 4))
                 })
                 .collect()
         }
 
         pub fn run(
-            lib: &libloading::Library,
             report: &mut impl FnMut(&str, (Samples, Samples)),
             wanted: &impl Fn(&str) -> bool,
         ) {
-            let sym =
-                |name: &str| -> Sym { unsafe { *lib.get::<Sym>(name.as_bytes()).expect(name) } };
             type U1 = fn(F128) -> F128;
             type U2 = fn(F128, F128) -> F128;
             let unary: [(&str, U1, f64, f64); 30] = [
@@ -301,7 +292,7 @@ mod imp {
                 if !wanted(name) {
                     continue;
                 }
-                let g = black_box(sym(name));
+                let g = black_box(super::super::common::load_libm_sym::<Sym>(name));
                 let f = black_box(f);
                 let xs = inputs(lo, hi, 800 + i as u64);
                 report(
@@ -325,7 +316,7 @@ mod imp {
                 if !wanted(name) {
                     continue;
                 }
-                let g = black_box(sym(name));
+                let g = black_box(super::super::common::load_libm_sym::<Sym>(name));
                 let f = black_box(f);
                 let xs = inputs(xlo, xhi, 900 + i as u64);
                 let ys = inputs(ylo, yhi, 950 + i as u64);
@@ -348,9 +339,7 @@ mod imp {
             .ok()
             .and_then(|v| v.parse().ok());
         let extended_ranges = std::env::var("FASTMATHS_BENCH_RANGES").as_deref() == Ok("1");
-        let lib = common::libm_library();
-        let c1 = |name: &str| -> C1 { unsafe { *lib.get::<C1>(name.as_bytes()).expect(name) } };
-        let c2 = |name: &str| -> C2 { unsafe { *lib.get::<C2>(name.as_bytes()).expect(name) } };
+        let _ = common::libm_library();
 
         // (name, fastmaths, libm symbol, argument range)
         let unary: [(&str, F1, &str, f64, f64); 30] = [
@@ -414,12 +403,6 @@ mod imp {
         type G2 = fn(f32, f32) -> f32;
         type D2 = unsafe extern "C" fn(f32, f32) -> f32;
         // Not every libm has every f32 function (libSystem lacks j0f): skip those.
-        let d1 = |name: &str| -> Option<D1> {
-            unsafe { lib.get::<D1>(name.as_bytes()).ok().map(|s| *s) }
-        };
-        let d2 = |name: &str| -> Option<D2> {
-            unsafe { lib.get::<D2>(name.as_bytes()).ok().map(|s| *s) }
-        };
         let unary_f32: [(&str, G1, &str, f64, f64); 36] = [
             ("expf", fastmaths::f32::exp, "expf", -20.0, 20.0),
             ("exp2f", fastmaths::f32::exp2, "exp2f", -20.0, 20.0),
@@ -458,59 +441,25 @@ mod imp {
             ("rintf", fastmaths::f32::rint, "rintf", -1e3, 1e3),
             ("logbf", fastmaths::f32::logb, "logbf", 1e-3, 1e3),
         ];
-        let binary_f32: [(&str, G2, &str, f64, f64, f64, f64); 9] = [
-            ("powf", fastmaths::f32::pow, "powf", 0.1, 10.0, -10.0, 10.0),
-            (
-                "atan2f",
-                fastmaths::f32::atan2,
-                "atan2f",
-                -10.0,
-                10.0,
-                -10.0,
-                10.0,
-            ),
-            (
-                "hypotf",
-                fastmaths::f32::hypot,
-                "hypotf",
-                -1e3,
-                1e3,
-                -1e3,
-                1e3,
-            ),
-            (
-                "fmodf",
-                fastmaths::f32::fmod,
-                "fmodf",
-                -1e6,
-                1e6,
-                0.5,
-                100.0,
-            ),
+        let binary_f32: [(&str, G2, f64, f64, f64, f64); 9] = [
+            ("powf", fastmaths::f32::pow, 0.1, 10.0, -10.0, 10.0),
+            ("atan2f", fastmaths::f32::atan2, -10.0, 10.0, -10.0, 10.0),
+            ("hypotf", fastmaths::f32::hypot, -1e3, 1e3, -1e3, 1e3),
+            ("fmodf", fastmaths::f32::fmod, -1e6, 1e6, 0.5, 100.0),
             (
                 "remainderf",
                 fastmaths::f32::remainder,
-                "remainderf",
                 -1e6,
                 1e6,
                 0.5,
                 100.0,
             ),
-            ("fdimf", fastmaths::f32::fdim, "fdimf", -1e3, 1e3, -1e3, 1e3),
-            ("fmaxf", fastmaths::f32::fmax, "fmaxf", -1e3, 1e3, -1e3, 1e3),
-            (
-                "copysignf",
-                fastmaths::f32::copysign,
-                "copysignf",
-                -1e3,
-                1e3,
-                -1e3,
-                1e3,
-            ),
+            ("fdimf", fastmaths::f32::fdim, -1e3, 1e3, -1e3, 1e3),
+            ("fmaxf", fastmaths::f32::fmax, -1e3, 1e3, -1e3, 1e3),
+            ("copysignf", fastmaths::f32::copysign, -1e3, 1e3, -1e3, 1e3),
             (
                 "nextafterf",
                 fastmaths::f32::nextafter,
-                "nextafterf",
                 -1e3,
                 1e3,
                 -1e3,
@@ -587,7 +536,7 @@ mod imp {
                 continue;
             }
             let xs = inputs(lo, hi, 1 + i as u64);
-            let (f, g) = (black_box(f), black_box(c1(sym)));
+            let (f, g) = (black_box(f), black_box(common::load_libm_sym::<C1>(sym)));
             report(
                 name,
                 measure(&|x, _| f(x), &|x, _| unsafe { g(x) }, &xs, &zeros),
@@ -607,14 +556,14 @@ mod imp {
                 inputs(xlo, xhi, 100 + i as u64),
                 inputs(ylo, yhi, 200 + i as u64),
             );
-            let (f, g) = (black_box(f), black_box(c2(sym)));
+            let (f, g) = (black_box(f), black_box(common::load_libm_sym::<C2>(sym)));
             report(name, measure(&f, &|x, y| unsafe { g(x, y) }, &xs, &ys));
         }
         for (i, (name, f, sym, lo, hi)) in unary_f32.into_iter().enumerate() {
             if !wanted(name) {
                 continue;
             }
-            let Some(g) = d1(sym) else {
+            let Some(g) = common::try_libm_sym::<D1>(sym) else {
                 println!("{name:10} (not in this libm)");
                 continue;
             };
@@ -630,11 +579,11 @@ mod imp {
                 ),
             );
         }
-        for (i, (name, f, sym, xlo, xhi, ylo, yhi)) in binary_f32.into_iter().enumerate() {
+        for (i, (name, f, xlo, xhi, ylo, yhi)) in binary_f32.into_iter().enumerate() {
             if !wanted(name) {
                 continue;
             }
-            let Some(g) = d2(sym) else {
+            let Some(g) = common::try_libm_sym::<D2>(name) else {
                 println!("{name:10} (not in this libm)");
                 continue;
             };
@@ -672,10 +621,7 @@ mod imp {
                 continue;
             }
             let xs = inputs(lo, hi, 600);
-            let (f, g) = (
-                black_box(f),
-                black_box(unsafe { *lib.get::<CN>(sym.as_bytes()).expect(sym) }),
-            );
+            let (f, g) = (black_box(f), black_box(common::load_libm_sym::<CN>(sym)));
             report(
                 name,
                 measure(&|x, _| f(n, x), &|x, _| unsafe { g(n, x) }, &xs, &zeros),
@@ -699,7 +645,7 @@ mod imp {
             if !wanted(name) {
                 continue;
             }
-            let Some(g) = (unsafe { lib.get::<Cn32>(sym.as_bytes()).ok().map(|s| *s) }) else {
+            let Some(g) = common::try_libm_sym::<Cn32>(sym) else {
                 println!("{name:10} (not in this libm)");
                 continue;
             };
@@ -717,7 +663,7 @@ mod imp {
         }
         if wanted("fmaf") {
             type C3F = unsafe extern "C" fn(f32, f32, f32) -> f32;
-            let g = black_box(unsafe { *lib.get::<C3F>(b"fmaf").unwrap() });
+            let g = black_box(common::load_libm_sym::<C3F>(b"fmaf"));
             let f = black_box(fastmaths::f32::fma as fn(f32, f32, f32) -> f32);
             let (xs, ys) = (inputs(-1e3, 1e3, 620), inputs(-1e3, 1e3, 621));
             report(
@@ -731,10 +677,10 @@ mod imp {
             );
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", feature = "f128"))]
-        long_double::run(lib, &mut report, &wanted);
+        long_double::run(&mut report, &wanted);
         if wanted("lgamma_r") {
             type CL = unsafe extern "C" fn(f64, *mut i32) -> f64;
-            let g = black_box(unsafe { *lib.get::<CL>(b"lgamma_r").unwrap() });
+            let g = black_box(common::load_libm_sym::<CL>(b"lgamma_r"));
             let f = black_box(fastmaths::lgamma_r as fn(f64) -> (f64, i32));
             let xs = inputs(-20.0, 20.0, 700);
             report(
@@ -758,7 +704,7 @@ mod imp {
             #[cfg(not(target_os = "macos"))]
             let g = {
                 type CSinCos = unsafe extern "C" fn(f64, *mut f64, *mut f64);
-                let g = black_box(unsafe { *lib.get::<CSinCos>(b"sincos").unwrap() });
+                let g = black_box(common::load_libm_sym::<CSinCos>(b"sincos"));
                 move |x| {
                     let (mut s, mut c) = (0.0, 0.0);
                     unsafe { g(x, &mut s, &mut c) };
@@ -774,7 +720,7 @@ mod imp {
                     cos: f64,
                 }
                 type CSinCos = unsafe extern "C" fn(f64) -> SinCos;
-                let g = black_box(unsafe { *lib.get::<CSinCos>(b"__sincos_stret").unwrap() });
+                let g = black_box(common::load_libm_sym::<CSinCos>(b"__sincos_stret"));
                 move |x| {
                     let r = unsafe { g(x) };
                     (r.sin, r.cos)
@@ -803,11 +749,6 @@ mod imp {
             use super::rounding::*;
             let mut ys = inputs(-10.0, 10.0, 100);
             let mut xs = inputs(-10.0, 10.0, 200);
-            // One known rounding-boundary input per 64 ordinary pairs.
-            for i in (0..N).step_by(64) {
-                ys[i] = 253669785601.0;
-                xs[i] = 32469071955840.0;
-            }
             // sin, cos, tan in the directed modes (correctly rounded there).
             for (name, f, sym) in [
                 ("sin_down", fastmaths::sin as F1, "sin"),
@@ -815,7 +756,7 @@ mod imp {
                 ("tan_down", fastmaths::tan, "tan"),
             ] {
                 if wanted(name) {
-                    let (f, g) = (black_box(f), black_box(c1(sym)));
+                    let (f, g) = (black_box(f), black_box(common::load_libm_sym::<C1>(sym)));
                     report(
                         name,
                         with_rounding_mode(FE_DOWNWARD, || {
@@ -824,8 +765,13 @@ mod imp {
                     );
                 }
             }
+            // One known rounding-boundary input per 64 ordinary pairs for atan2.
+            for i in (0..N).step_by(64) {
+                ys[i] = 253669785601.0;
+                xs[i] = 32469071955840.0;
+            }
             let f = black_box(fastmaths::atan2 as F2);
-            let g = black_box(c2("atan2"));
+            let g = black_box(common::load_libm_sym::<C2>("atan2"));
             for (name, mode) in [
                 ("atan2_mix_nearest", FE_TONEAREST),
                 ("atan2_mix_down", FE_DOWNWARD),

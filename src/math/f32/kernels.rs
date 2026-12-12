@@ -329,9 +329,8 @@ pub(super) fn sincos<const HW: bool>(x: f64) -> (f64, f64) {
 /// over the cosine as in [`cos`].
 #[inline(always)]
 pub(super) fn tan<const HW: bool>(x: f64) -> f64 {
-    let (k, r, tail) = trig_reduce::<HW>(x.abs());
-    let parts = cos_sin_reduced::<HW>(r, tail);
-    sin_at::<HW>(k + half_turn_if_negative(x), parts) / sin_at::<HW>(k + 32, parts)
+    let (s, c) = sincos::<HW>(x);
+    s / c
 }
 
 /// `2^(z / 64) = s (1 + q)` for `|z| < 2^14`: returns `(s, q)` with `q` good
@@ -660,7 +659,7 @@ pub(super) fn lgamma<const HW: bool>(x: f64) -> f64 {
     log1p::<HW>(tgamma::<HW>(x) - 1.0)
 }
 
-/// Approximate `ln(Gamma(x))` for a finite `f32` value `x >= 12` (bit
+/// Approximate `ln(Gamma(x))` for an `f32` value `12 <= x < 2^120` (bit
 /// pattern `ix`) by Stirling's series
 /// `(x - 1/2) ln x - x + ln(2 pi)/2 + 1/(12 x) - 1/(360 x^3) + ...`, whose
 /// first omitted term is below 2^-53 there.
@@ -675,16 +674,21 @@ pub(super) fn lgamma_stirling<const HW: bool>(ix: u32) -> f64 {
         1.0 / 1188.0,
         -691.0 / 360_360.0,
     ];
-    let x = f64::from(f32::from_bits(ix));
+    // A volatile read: the powers of 1/x below must stay on this path. Run
+    // speculatively on other arguments (the optimizer did, in builds that
+    // inline this kernel into its caller) they raise UNDERFLOW next to the
+    // largest values and OVERFLOW next to zero.
+    let x = crate::math::utils::opaque(f64::from(f32::from_bits(ix)));
     let (e, i, r, r2, q) = log_reduce::<HW, true>(ix);
     let ln_x = mla::<HW>(r2, q, mla::<HW>(e, LN2, f64::from_bits(LOG_LNC[i])) + r);
     let inv = 1.0 / x;
     let w = inv * inv;
     let w2 = w * w;
-    let series = mla::<HW>(
-        w2 * w2,
-        mla::<HW>(w, S[5], S[4]),
-        mla::<HW>(w2, mla::<HW>(w, S[3], S[2]), mla::<HW>(w, S[1], S[0])),
-    );
+    // Nested in w2 rather than forming w2 * w2 = x^-8, which would underflow
+    // binary64 at the top of the f32 range (or overflow next to zero).
+    let hi = mla::<HW>(w, S[5], S[4]);
+    let mid = mla::<HW>(w, S[3], S[2]);
+    let lo = mla::<HW>(w, S[1], S[0]);
+    let series = mla::<HW>(w2, mla::<HW>(w2, hi, mid), lo);
     mla::<HW>(x - 0.5, ln_x, HALF_LN_2PI - x) + inv * series
 }

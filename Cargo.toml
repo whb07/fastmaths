@@ -3,7 +3,7 @@ name = "fastmaths"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
-description = "High-performance no_std math routines targeting glibc parity and strict f64 accuracy."
+description = "High-performance no_std math routines targeting glibc parity across f64, f32, and optional f80/f128."
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/whb07/fastmaths"
@@ -21,10 +21,11 @@ exclude = [
     "HANDOFF.md",
     "AGENTS.md",
     "RELEASE_AUDIT.md",
+    "LIBM_COMPLETENESS_SPEC.md",
 ]
 
 [package.metadata.docs.rs]
-features = []
+features = ["f80", "f128"]
 
 [features]
 # Enables MPFR reference validation in the crate's test suite (`rug` is a

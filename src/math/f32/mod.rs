@@ -11,8 +11,9 @@
 //! `lgamma`, `lgamma_r`, `tgamma`, `j0`, `j1`, `y0`, `y1`, `cbrt`, `sqrt`) is
 //! correctly rounded in all four rounding modes, as are `hypot` and `fma`,
 //! and the exact operations are bit-exact. `pow`, `atan2`, `jn`, and `yn`
-//! are below 1 ULP (correctly rounded except, rarely, when the binary64
-//! result is within two ulps of an `f32` rounding boundary).
+//! are below 1 ULP: `pow` is correctly rounded outside a few subnormal and
+//! extreme-exponent cases, the others except, rarely, when the binary64
+//! result is within two ulps of an `f32` rounding boundary.
 
 /// Sign bit of an `f32`.
 const SIGN_BIT: u32 = 0x8000_0000;

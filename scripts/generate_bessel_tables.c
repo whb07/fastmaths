@@ -73,10 +73,16 @@ static void taylor_coeff(mpfr_t out, char kind, int nu, int k, const mpfr_t c) {
 static int nzeros;
 static mpfr_t zeros[MAXZ];
 
+static void clear_zeros(void) {
+    for (int i = 0; i < nzeros; i++)
+        mpfr_clear(zeros[i]);
+    nzeros = 0;
+}
+
 static void find_zeros(char kind, int nu, double lo, double hi) {
     mpfr_t a, b, m, fa, fm;
     mpfr_inits2(PREC, a, b, m, fa, fm, (mpfr_ptr)0);
-    nzeros = 0;
+    clear_zeros();
     if (kind == 'J' && nu == 1) {
         mpfr_init2(zeros[nzeros], PREC);
         mpfr_set_ui(zeros[nzeros++], 0, MPFR_RNDN);
@@ -111,8 +117,8 @@ static void find_zeros(char kind, int nu, double lo, double hi) {
 }
 
 static void emit_row(char kind, int nu, double lo, double hi, int force_zero_center) {
-    mpfr_t c, clo, coef, t, rem, tmax, fmin, tmp;
-    mpfr_inits2(PREC, c, clo, coef, t, rem, tmax, fmin, tmp, (mpfr_ptr)0);
+    mpfr_t c, clo, coef, t, tmp;
+    mpfr_inits2(PREC, c, clo, coef, t, tmp, (mpfr_ptr)0);
     double w = hi - lo;
     int zero_idx = -1;
     for (int z = 0; z < nzeros; z++) {
@@ -180,7 +186,7 @@ static void emit_row(char kind, int nu, double lo, double hi, int force_zero_cen
     for (int k = 0; k < NDD; k++)
         printf(" 0x%016llx%s", (unsigned long long)f64_to_bits(lo_c[k]), k + 1 < NDD ? "," : "");
     printf("],\n");
-    mpfr_clears(c, clo, coef, t, rem, tmax, fmin, tmp, (mpfr_ptr)0);
+    mpfr_clears(c, clo, coef, t, tmp, (mpfr_ptr)0);
 }
 
 static void emit_j(const char *name, int nu) {
@@ -203,39 +209,54 @@ static void emit_y(const char *name, int nu) {
     printf("];\n\n");
 }
 
-static void print_dd_array(const char *doc, const char *name, mpfr_t *v, int n) {
+static void print_f64_array(const char *doc, const char *name, mpfr_t *v, int start, int end) {
+    printf("/// %s\n", doc);
+    printf("#[rustfmt::skip]\npub(super) static %s: [u64; %d] = [\n", name, end - start);
+    for (int k = start; k < end; k++) {
+        double h = mpfr_get_d(v[k], MPFR_RNDN);
+        printf("    0x%016llx, // %.17g\n", (unsigned long long)f64_to_bits(h), h);
+    }
+    printf("];\n\n");
+}
+
+static void print_packed_dd_array(const char *doc, const char *name, mpfr_t *v, int nhi, int nlo) {
     mpfr_t tmp;
     mpfr_init2(tmp, PREC);
     printf("/// %s\n", doc);
-    printf("#[rustfmt::skip]\npub(super) static %s: [[u64; 2]; %d] = [\n", name, n);
-    for (int k = 0; k < n; k++) {
+    printf("#[rustfmt::skip]\npub(super) static %s: [u64; %d] = [\n", name, nhi + nlo);
+    for (int k = 0; k < nhi; k++) {
+        double h = mpfr_get_d(v[k], MPFR_RNDN);
+        printf("    0x%016llx, // hi[%d] %.17g\n", (unsigned long long)f64_to_bits(h), k, h);
+    }
+    for (int k = 0; k < nlo; k++) {
         double h = mpfr_get_d(v[k], MPFR_RNDN);
         mpfr_sub_d(tmp, v[k], h, MPFR_RNDN);
         double l = mpfr_get_d(tmp, MPFR_RNDN);
-        printf("    [0x%016llx, 0x%016llx], // %.17g\n", (unsigned long long)f64_to_bits(h),
-               (unsigned long long)f64_to_bits(l), h);
+        printf("    0x%016llx, // lo[%d]\n", (unsigned long long)f64_to_bits(l), k);
     }
     printf("];\n\n");
     mpfr_clear(tmp);
 }
 
-#define NSER 20
+#define NSER_S0 16
+#define NSER_T1 17
+#define NSER_DD 6
 
 /* Y0 = (2/pi) [ (ln(x/2) + gamma) J0(x) - S0(t) ],  S0(t) = sum_{k>=1} (-1)^k H_k t^k / (k!)^2.
  * Y1 = (2/pi) [ (ln(x/2) + gamma) J1(x) - 1/x - (x/4) T1(t) ],
  *      T1(t) = sum_{k>=0} (-1)^k (H_k + H_{k+1}) t^k / (k! (k+1)!).
- * Emitted as coefficients of t^1..t^NSER (S0) and t^0..t^(NSER-1) (T1). */
+ * Emitted packed as [hi(0..N), lo(0..6)]. */
 static void emit_log_series(void) {
-    mpfr_t s0[NSER], t1[NSER], h, hk1, fk, fk1, tmp;
+    mpfr_t s0[NSER_S0], t1[NSER_T1], h, hk1, fk, fk1, tmp;
     mpfr_inits2(PREC, h, hk1, fk, fk1, tmp, (mpfr_ptr)0);
-    for (int k = 0; k < NSER; k++) {
+    for (int k = 0; k < NSER_S0; k++)
         mpfr_init2(s0[k], PREC);
+    for (int k = 0; k < NSER_T1; k++)
         mpfr_init2(t1[k], PREC);
-    }
     /* S0 coefficients: index k-1 holds t^k. */
     mpfr_set_ui(h, 0, MPFR_RNDN);
     mpfr_set_ui(fk, 1, MPFR_RNDN);
-    for (int k = 1; k <= NSER; k++) {
+    for (int k = 1; k <= NSER_S0; k++) {
         mpfr_set_ui(tmp, 1, MPFR_RNDN);
         mpfr_div_ui(tmp, tmp, (unsigned long)k, MPFR_RNDN);
         mpfr_add(h, h, tmp, MPFR_RNDN);
@@ -249,7 +270,7 @@ static void emit_log_series(void) {
     mpfr_set_ui(h, 0, MPFR_RNDN);   /* H_k */
     mpfr_set_ui(fk, 1, MPFR_RNDN);  /* k! */
     mpfr_set_ui(fk1, 1, MPFR_RNDN); /* (k+1)! */
-    for (int k = 0; k < NSER; k++) {
+    for (int k = 0; k < NSER_T1; k++) {
         if (k > 0) {
             mpfr_set_ui(tmp, 1, MPFR_RNDN);
             mpfr_div_ui(tmp, tmp, (unsigned long)k, MPFR_RNDN);
@@ -266,14 +287,16 @@ static void emit_log_series(void) {
         if (k & 1)
             mpfr_neg(t1[k], t1[k], MPFR_RNDN);
     }
-    print_dd_array("Y0 small-x series S0(t) = sum_{k>=1} (-1)^k H_k t^k/(k!)^2: entry k-1 is the t^k coefficient.",
-                   "Y0_S0", s0, NSER);
-    print_dd_array("Y1 small-x series T1(t) = sum_{k>=0} (-1)^k (H_k + H_{k+1}) t^k/(k!(k+1)!): entry k is the t^k coefficient.",
-                   "Y1_T1", t1, NSER);
-    for (int k = 0; k < NSER; k++) {
+    print_packed_dd_array(
+        "Y0 small-x series S0(t) = sum_{k>=1} (-1)^k H_k t^k/(k!)^2: [hi(s_1..s_16), lo(s_1..s_6)].",
+        "Y0_S0", s0, NSER_S0, NSER_DD);
+    print_packed_dd_array(
+        "Y1 small-x series T1(t) = sum_{k>=0} (-1)^k (H_k + H_{k+1}) t^k/(k!(k+1)!): [hi(c_0..c_16), lo(c_0..c_5)].",
+        "Y1_T1", t1, NSER_T1, NSER_DD);
+    for (int k = 0; k < NSER_S0; k++)
         mpfr_clear(s0[k]);
+    for (int k = 0; k < NSER_T1; k++)
         mpfr_clear(t1[k]);
-    }
     mpfr_clears(h, hk1, fk, fk1, tmp, (mpfr_ptr)0);
 }
 
@@ -282,8 +305,7 @@ static void emit_log_series(void) {
 /* Hankel: a_k(nu) = prod_{j=1..k} (4 nu^2 - (2j-1)^2) / (k! 8^k);
  * P = sum_k (-1)^k a_{2k} w^k, Q = (1/x) sum_k (-1)^k a_{2k+1} w^k, w = 1/x^2. */
 static void emit_hankel(int nu) {
-    mpfr_t a[2 * NASY + 2], p[NASY], q[NASY], tmp;
-    mpfr_init2(tmp, PREC);
+    mpfr_t a[2 * NASY + 2], p[NASY], q[NASY];
     for (int k = 0; k < 2 * NASY + 2; k++)
         mpfr_init2(a[k], PREC);
     mpfr_set_ui(a[0], 1, MPFR_RNDN);
@@ -310,22 +332,22 @@ static void emit_hankel(int nu) {
             log2(tp), log2(tq));
     char name[32], doc[160];
     snprintf(name, sizeof name, "HANKEL_P%d", nu);
-    snprintf(doc, sizeof doc, "Hankel P_%d(w) coefficients of w^k, w = 1/x^2.", nu);
-    print_dd_array(doc, name, p, NASY);
+    snprintf(doc, sizeof doc, "Hankel P_%d(w) - 1 coefficients of w^1..w^11, w = 1/x^2.", nu);
+    print_f64_array(doc, name, p, 1, NASY);
     snprintf(name, sizeof name, "HANKEL_Q%d", nu);
-    snprintf(doc, sizeof doc, "Hankel x * Q_%d(w) coefficients of w^k, w = 1/x^2.", nu);
-    print_dd_array(doc, name, q, NASY);
+    snprintf(doc, sizeof doc, "Hankel x * Q_%d(w) coefficients of w^0..w^11, w = 1/x^2.", nu);
+    print_f64_array(doc, name, q, 0, NASY);
     for (int k = 0; k < 2 * NASY + 2; k++)
         mpfr_clear(a[k]);
     for (int k = 0; k < NASY; k++) {
         mpfr_clear(p[k]);
         mpfr_clear(q[k]);
     }
-    mpfr_clear(tmp);
 }
 
 #define JN_NMAX 22
 #define JN_K 15
+#define JN_DD 4
 
 /* jn series for 0 < x <= 2: J_n(x) = (x/2)^n sum_k c_k t^k, t = x^2/4, with
  * c_k = (-1)^k / (n! k! (n+1)...(n+k)) (so c_0 = 1/n!), for 2 <= n <= 22. */
@@ -333,9 +355,10 @@ static void emit_jn_series(void) {
     mpfr_t c, tmp;
     mpfr_inits2(PREC, c, tmp, (mpfr_ptr)0);
     printf("/// `J_n(x) = (x/2)^n sum_k c_k (x^2/4)^k` for 2 <= n <= %d: row n - 2 holds\n", JN_NMAX);
-    printf("/// `[hi(c_0), lo(c_0), ..., hi(c_%d), lo(c_%d)]`, `c_k = (-1)^k / (n! k! (n+1)...(n+k))`.\n", JN_K - 1, JN_K - 1);
-    printf("#[rustfmt::skip]\npub(super) static JN_SERIES: [[u64; %d]; %d] = [\n", 2 * JN_K, JN_NMAX - 1);
+    printf("/// `[hi(c_0)..hi(c_%d), lo(c_0)..lo(c_%d)]`, `c_k = (-1)^k / (n! k! (n+1)...(n+k))`.\n", JN_K - 1, JN_DD - 1);
+    printf("#[rustfmt::skip]\npub(super) static JN_SERIES: [[u64; %d]; %d] = [\n", JN_K + JN_DD, JN_NMAX - 1);
     for (int n = 2; n <= JN_NMAX; n++) {
+        double lo[JN_DD];
         mpfr_fac_ui(c, (unsigned long)n, MPFR_RNDN);
         mpfr_ui_div(c, 1, c, MPFR_RNDN);
         printf("    [");
@@ -346,10 +369,15 @@ static void emit_jn_series(void) {
                 mpfr_neg(c, c, MPFR_RNDN);
             }
             double h = mpfr_get_d(c, MPFR_RNDN);
-            mpfr_sub_d(tmp, c, h, MPFR_RNDN);
-            double l = mpfr_get_d(tmp, MPFR_RNDN);
-            printf("0x%016llx, 0x%016llx%s", (unsigned long long)f64_to_bits(h),
-                   (unsigned long long)f64_to_bits(l), k + 1 < JN_K ? ", " : "");
+            if (k < JN_DD) {
+                mpfr_sub_d(tmp, c, h, MPFR_RNDN);
+                lo[k] = mpfr_get_d(tmp, MPFR_RNDN);
+            }
+            printf("0x%016llx, ", (unsigned long long)f64_to_bits(h));
+        }
+        for (int k = 0; k < JN_DD; k++) {
+            printf("0x%016llx%s", (unsigned long long)f64_to_bits(lo[k]),
+                   k + 1 < JN_DD ? ", " : "");
         }
         printf("],\n");
     }
@@ -364,6 +392,7 @@ int main(void) {
     emit_j("J1_TAB", 1);
     emit_y("Y0_TAB", 0);
     emit_y("Y1_TAB", 1);
+    clear_zeros();
     emit_log_series();
     emit_hankel(0);
     emit_hankel(1);

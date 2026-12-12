@@ -4,7 +4,7 @@
 //! Subnormals are normalized on the bits (`subnormal_times_2p54_bits`), so no
 //! floating-point operation can raise a spurious exception.
 
-use super::utils::quiet_nan;
+use super::utils::quiet_if_nan;
 use super::{overflow, subnormal_times_2p54_bits, underflow};
 
 /// (m, e) with x = m 2^e and 0.5 <= |m| < 1 (m = x for 0, inf and NaN).
@@ -24,7 +24,7 @@ pub fn frexp(x: f64) -> (f64, i32) {
     }
     if e == 0x7ff {
         // Quiets a NaN (inf is returned as is).
-        return (if x.is_nan() { quiet_nan(x) } else { x }, 0);
+        return (quiet_if_nan(x), 0);
     }
     let exp = e - 1022;
     let mant = (ux & 0x800f_ffff_ffff_ffffu64) | (0x3feu64 << 52);
@@ -43,7 +43,7 @@ pub fn scalbn(x: f64, n: i32) -> f64 {
     const TWOM54: f64 = f64::from_bits(0x3c90_0000_0000_0000);
 
     if n == 0 {
-        return if x.is_nan() { quiet_nan(x) } else { x };
+        return quiet_if_nan(x);
     }
 
     let mut ix = x.to_bits();
@@ -56,7 +56,7 @@ pub fn scalbn(x: f64, n: i32) -> f64 {
         k = ((ix >> 52) & 0x7ff) as i32 - 54;
     }
     if k == 0x7ff {
-        return if x.is_nan() { quiet_nan(x) } else { x };
+        return quiet_if_nan(x);
     }
 
     let k = i64::from(k) + i64::from(n);

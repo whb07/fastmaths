@@ -8,15 +8,16 @@ use super::hard_cases as hc;
 use super::kernels::{
     self, BESSEL_BAND, ERF_BAND, ERFC_BAND, ERFC_TAIL_BAND, LGAMMA_BAND, TGAMMA_BAND,
 };
-use super::utils::quiet;
 use super::utils::{
     div_by_zero, domain_nan, f64_toward_zero, fma_dispatch, maybe_near_boundary, narrow, narrow_cr,
-    overflow, round_tiny, underflow, with_sign_of,
+    overflow, quiet, round_tiny, underflow, with_sign_of,
 };
 use super::{EXP_MASK, SIGN_BIT};
 use super::{copysign, signbit};
 use crate::math as m64;
 
+/// 2^-13 (bit pattern): below this, J_0 and J_1 use tiny-argument shortcuts.
+const BESSEL_TINY_END: u32 = 0x3900_0000;
 /// 38 (bit pattern): the end of the Bessel tables.
 const BESSEL_TABLE_END: u32 = 0x4218_0000;
 
@@ -130,8 +131,10 @@ pub fn lgamma_r(x: f32) -> (f32, i32) {
     }
     // Positive x outside (0.96, 1.04) and (1.95, 2.05), where
     // |ln Gamma(x)| is below 2^-6: Stirling's series from 12 on, below it
-    // the logarithm of the gamma kernel's value.
-    if u < EXP_MASK
+    // the logarithm of the gamma kernel's value. From 2^120 on (just below
+    // the ~4.09e36 overflow threshold) the binary64 routine takes over, keeping
+    // the series' powers of 1/x far from binary64 underflow.
+    if u < LGAMMA_KERNEL_END
         && !(0x3f75_c28f..0x3f85_1eb9).contains(&u)
         && !(0x3ff9_999a..0x4003_3334).contains(&u)
     {
@@ -145,6 +148,9 @@ pub fn lgamma_r(x: f32) -> (f32, i32) {
 
 /// 12 (bit pattern): where Stirling's series takes over.
 const LGAMMA_STIRLING: u32 = 0x4140_0000;
+/// 2^120 (bit pattern, ~1.33e36): the end of the kernels' range, just below
+/// the overflow threshold of `lgamma` (~4.09e36).
+const LGAMMA_KERNEL_END: u32 = 0x7b80_0000;
 
 fma_dispatch! {
     /// The gamma-logarithm kernels for the positive finite bit pattern `u`.
@@ -178,16 +184,13 @@ fn is_integer(ax: u32) -> bool {
     e >= 23 || ax & ((1u32 << (23 - e)) - 1) == 0
 }
 
-/// Whether the integer magnitude `ax` (from [`is_integer`], `|x| < 2^24`)
-/// is odd.
+/// Whether `|floor(x)| = trunc(|x|) + 1` is odd for a negative non-integer `x`
+/// with `1 <= |x| < 2^23` (integer arithmetic, no FP flags).
 #[inline(always)]
-fn is_odd_integer(ax: u32) -> bool {
+fn floor_mag_is_odd(ax: u32) -> bool {
     let e = (ax >> 23) as i32 - 127;
-    if !(0..=23).contains(&e) {
-        return false;
-    }
     let m = (ax & 0x007f_ffff) | 0x0080_0000;
-    (m >> (23 - e)) & 1 != 0
+    ((m >> (23 - e)) & 1) == 0
 }
 
 /// Natural logarithm of `|Gamma(x)|`.
@@ -225,12 +228,11 @@ fn tgamma_impl<const HW: bool>(x: f32) -> f32 {
             // |Gamma(x)| < 2^-150 here; its sign is (-1)^ceil(|x|), i.e.
             // negative when floor(x) is odd. |x| < 2^23 since x is not an
             // integer, so the integer part is exact.
-            let floor_mag = ax_floor_plus_one(ax);
-            return underflow(is_odd_integer(floor_mag));
+            return underflow(floor_mag_is_odd(ax));
         }
     } else if x > 36.0 {
         return overflow(false);
-    } else if x < 36.0 && !is_integer(ax) {
+    } else if !is_integer(ax) {
         // Gamma of an integer can be exact: those stay on the slow path.
         let r = kernels::tgamma::<HW>(x as f64);
         if !maybe_near_boundary(r, TGAMMA_BAND) {
@@ -246,16 +248,6 @@ fn tgamma_slow(x: f32) -> f32 {
     narrow_cr(m64::tgamma(x as f64), x, &hc::TGAMMA)
 }
 
-/// Bits of `trunc(|x|) + 1 = |floor(x)|` for a negative non-integer `x`
-/// with `1 <= |x| < 2^23` (integer arithmetic).
-#[inline(always)]
-fn ax_floor_plus_one(ax: u32) -> u32 {
-    let e = (ax >> 23) as i32 - 127;
-    let m = (ax & 0x007f_ffff) | 0x0080_0000;
-    let int = (m >> (23 - e)) + 1;
-    (int as f32).to_bits()
-}
-
 // ---- Bessel functions ----
 
 fma_dispatch! {
@@ -266,24 +258,28 @@ fma_dispatch! {
 #[inline(always)]
 fn j0_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
+    if !(BESSEL_TINY_END..BESSEL_TABLE_END).contains(&ax) {
+        return j0_special(x, ax);
+    }
+    let r = m64::bessel::j_table_f64::<HW, false>(f32::from_bits(ax) as f64);
+    if maybe_near_boundary(r, BESSEL_BAND) {
+        return j0_slow(x);
+    }
+    r as f32
+}
+
+#[cold]
+#[inline(never)]
+fn j0_special(x: f32, ax: u32) -> f32 {
     if ax >= EXP_MASK {
-        if ax == EXP_MASK {
-            return 0.0;
-        }
-        return quiet(x);
+        return if ax == EXP_MASK { 0.0 } else { quiet(x) };
     }
     if ax == 0 {
         return 1.0;
     }
-    if ax < 0x3900_0000 {
+    if ax < BESSEL_TINY_END {
         // |x| < 2^-13: J_0(x) = 1 - x^2/4 + ..., strictly below 1.0.
         return round_tiny(1.0, -1.0);
-    }
-    if ax < BESSEL_TABLE_END {
-        let r = m64::bessel::j_table_f64::<HW, false>(f32::from_bits(ax) as f64);
-        if !maybe_near_boundary(r, BESSEL_BAND) {
-            return r as f32;
-        }
     }
     j0_slow(x)
 }
@@ -302,28 +298,36 @@ fma_dispatch! {
 #[inline(always)]
 fn j1_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
+    if !(BESSEL_TINY_END..BESSEL_TABLE_END).contains(&ax) {
+        return j1_special(x, ax);
+    }
+    let r = m64::bessel::j_table_f64::<HW, true>(f32::from_bits(ax) as f64);
+    let r = f64::from_bits(r.to_bits() ^ (u64::from(x.to_bits() & SIGN_BIT) << 32));
+    if maybe_near_boundary(r, BESSEL_BAND) {
+        return j1_slow(x);
+    }
+    r as f32
+}
+
+#[cold]
+#[inline(never)]
+fn j1_special(x: f32, ax: u32) -> f32 {
     if ax >= EXP_MASK {
-        if ax == EXP_MASK {
-            // glibc: 1/x, so J_1(-inf) = -0.
-            return copysign(0.0, x);
-        }
-        return quiet(x);
+        // glibc: 1/x, so J_1(-inf) = -0.
+        return if ax == EXP_MASK {
+            copysign(0.0, x)
+        } else {
+            quiet(x)
+        };
     }
     if ax == 0 {
         return x;
     }
-    if ax < 0x3900_0000 {
+    if ax < BESSEL_TINY_END {
         // |x| < 2^-13: J_1(x) = (x/2)(1 - x^2/8 + ...). x/2 is exact in f64
         // and the correction is below 2^-29 relative, closer than any f32
         // boundary below |x/2|: one binary64 ulp inward rounds like J_1(x).
         return narrow(f64_toward_zero(x as f64 * 0.5));
-    }
-    if ax < BESSEL_TABLE_END {
-        let r = m64::bessel::j_table_f64::<HW, true>(f32::from_bits(ax) as f64);
-        let r = f64::from_bits(r.to_bits() ^ (u64::from(x.to_bits() & SIGN_BIT) << 32));
-        if !maybe_near_boundary(r, BESSEL_BAND) {
-            return r as f32;
-        }
     }
     j1_slow(x)
 }
@@ -334,13 +338,22 @@ fn j1_slow(x: f32) -> f32 {
     narrow_cr(m64::j1(x as f64), x, &hc::J1)
 }
 
-fma_dispatch! {
-    /// Bessel function of the second kind of order 0.
-    pub fn y0(x: f32) -> f32 = y0_impl;
+#[inline(always)]
+fn y01_impl<const HW: bool, const ORDER1: bool>(x: f32) -> f32 {
+    let u = x.to_bits();
+    // 2 <= x < 38: the table range (excludes negative, zero, Inf, NaN).
+    if (0x4000_0000..BESSEL_TABLE_END).contains(&u) {
+        let r = m64::bessel::y_table_f64::<HW, ORDER1>(x as f64);
+        if !maybe_near_boundary(r, BESSEL_BAND) {
+            return r as f32;
+        }
+    }
+    y01_slow::<ORDER1>(x)
 }
 
-#[inline(always)]
-fn y0_impl<const HW: bool>(x: f32) -> f32 {
+#[cold]
+#[inline(never)]
+fn y01_slow<const ORDER1: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if ax >= EXP_MASK {
         if ax == EXP_MASK {
@@ -354,20 +367,21 @@ fn y0_impl<const HW: bool>(x: f32) -> f32 {
     if signbit(x) {
         return domain_nan(x);
     }
-    // 2 <= x < 38: the table range.
-    if ax.wrapping_sub(0x4000_0000) < BESSEL_TABLE_END - 0x4000_0000 {
-        let r = m64::bessel::y_table_f64::<HW, false>(x as f64);
-        if !maybe_near_boundary(r, BESSEL_BAND) {
-            return r as f32;
-        }
+    if ORDER1 {
+        narrow_cr(m64::y1(x as f64), x, &hc::Y1)
+    } else {
+        narrow_cr(m64::y0(x as f64), x, &hc::Y0)
     }
-    y0_slow(x)
 }
 
-#[cold]
-#[inline(never)]
-fn y0_slow(x: f32) -> f32 {
-    narrow_cr(m64::y0(x as f64), x, &hc::Y0)
+fma_dispatch! {
+    /// Bessel function of the second kind of order 0.
+    pub fn y0(x: f32) -> f32 = y0_impl;
+}
+
+#[inline(always)]
+fn y0_impl<const HW: bool>(x: f32) -> f32 {
+    y01_impl::<HW, false>(x)
 }
 
 fma_dispatch! {
@@ -377,33 +391,7 @@ fma_dispatch! {
 
 #[inline(always)]
 fn y1_impl<const HW: bool>(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        if ax == EXP_MASK {
-            return if signbit(x) { domain_nan(x) } else { 0.0 };
-        }
-        return quiet(x);
-    }
-    if ax == 0 {
-        return div_by_zero(-1.0);
-    }
-    if signbit(x) {
-        return domain_nan(x);
-    }
-    // 2 <= x < 38: the table range.
-    if ax.wrapping_sub(0x4000_0000) < BESSEL_TABLE_END - 0x4000_0000 {
-        let r = m64::bessel::y_table_f64::<HW, true>(x as f64);
-        if !maybe_near_boundary(r, BESSEL_BAND) {
-            return r as f32;
-        }
-    }
-    y1_slow(x)
-}
-
-#[cold]
-#[inline(never)]
-fn y1_slow(x: f32) -> f32 {
-    narrow_cr(m64::y1(x as f64), x, &hc::Y1)
+    y01_impl::<HW, true>(x)
 }
 
 /// Bessel function of the first kind of integer order `n` (< 1 ULP).

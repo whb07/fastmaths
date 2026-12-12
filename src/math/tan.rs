@@ -8,9 +8,7 @@
 //! modes the quotient of the double-double `sin` and `cos` goes through Ziv's
 //! rounding test with a triple-double fallback, so it is correctly rounded.
 
-use super::trig::{
-    cold_trig_dispatch, reduce_fast, reduce_ph_u64, round_dd_or, sincos_dd_any, tiny_odd_result,
-};
+use super::trig::{reduce_fast, reduce_ph_u64, round_dd_or, sincos_dd_any, tiny_odd_result};
 use super::trig_data::{SINCOS64, TAN_C3, TAN_C5, TAN_C7, TAN_C9};
 use super::triple_double::{sincos_td_any, td_div};
 use super::utils::rounds_to_nearest;
@@ -77,9 +75,7 @@ fn dd_tan_from_sincos<const HW: bool>(s: (f64, f64), c: (f64, f64)) -> (f64, f64
     let (r1_hi, r1_lo) = two_sum(d0, r1_lo);
     let q2 = r1_hi * inv;
     // r2 = r1 - c * q2
-    let p2 = c.0 * q2;
-    let pe2 = mul_err::<HW>(c.0, q2, p2);
-    let r2 = (r1_hi - p2) + (r1_lo - pe2 - c.1 * q2);
+    let r2 = residual::<HW>(c.0, q2, r1_hi) + mla::<HW>(-c.1, q2, r1_lo);
     let q3 = r2 * inv;
     let (hi, lo) = two_sum(q1, q2);
     let mut l = 0.0;
@@ -92,9 +88,8 @@ fn dd_tan_from_sincos<const HW: bool>(s: (f64, f64), c: (f64, f64)) -> (f64, f64
 const TAN_DD_REL_ERR: f64 = f64::from_bits(0x3b60_0000_0000_0000); // 2^-73
 
 /// Triple-double `tan(x)` rounded in the active mode.
-#[cold]
-#[inline(never)]
-fn tan_td<const HW: bool>(x: f64) -> f64 {
+#[inline(always)]
+fn tan_td_body<const HW: bool>(x: f64) -> f64 {
     let (s, c) = sincos_td_any::<HW>(x);
     let t = td_div::<HW>(s, c);
     t.0 + (t.1 + t.2)
@@ -106,7 +101,7 @@ fn tan_large_body<const HW: bool>(x: f64, ax: u64) -> f64 {
         return super::domain_nan(x);
     }
     if !rounds_to_nearest() {
-        return tan_directed_body::<HW>(x);
+        return tan_directed::<HW>(x);
     }
     let (k, r, dr) = reduce_ph_u64::<HW>(x);
     eval_tan64::<HW>(k, r, dr)
@@ -120,20 +115,14 @@ fn tan_directed_body<const HW: bool>(x: f64) -> f64 {
     })
 }
 
-cold_trig_dispatch!(
-    tan_large,
-    tan_large_soft,
-    tan_large_fma,
-    tan_large_hw,
-    tan_large_body(x: f64, ax: u64) -> f64
-);
-cold_trig_dispatch!(
-    tan_directed,
-    tan_directed_soft,
-    tan_directed_fma,
-    tan_directed_hw,
-    tan_directed_body(x: f64) -> f64
-);
+fma_out_of_line! {
+    #[cold]
+    fn tan_td(x: f64) -> f64 = tan_td_body;
+    #[cold]
+    fn tan_large(x: f64, ax: u64) -> f64 = tan_large_body;
+    #[cold]
+    fn tan_directed(x: f64) -> f64 = tan_directed_body;
+}
 
 #[inline(always)]
 fn tan_impl<const HW: bool>(x: f64) -> f64 {

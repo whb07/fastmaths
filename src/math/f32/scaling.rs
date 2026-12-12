@@ -1,8 +1,9 @@
 //! `f32` scaling and decomposition: `frexp`, `ldexp`, `scalbn`, `scalbln`, `logb`, `ilogb`, `modf`.
 
 use super::copysign;
-use super::utils::quiet;
-use super::utils::{div_by_zero, keep, opaque, overflow, raise_invalid, underflow};
+use super::utils::{
+    div_by_zero, keep, opaque, overflow, quiet, quiet_if_nan, raise_invalid, underflow,
+};
 use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 
 /// glibc-compatible `FP_ILOGB0` and `FP_ILOGBNAN` constants.
@@ -15,7 +16,7 @@ pub fn frexp(x: f32) -> (f32, i32) {
     let mut u = x.to_bits();
     let ax = u & !SIGN_BIT;
     if ax == 0 || ax >= EXP_MASK {
-        return (if ax > EXP_MASK { quiet(x) } else { x }, 0);
+        return (quiet_if_nan(x), 0);
     }
     let mut e = (ax >> 23) as i32;
     if e == 0 {
@@ -32,52 +33,40 @@ pub fn frexp(x: f32) -> (f32, i32) {
 
 /// Scale `x` by `2^n` with exact IEEE 754 rounding and flags.
 #[inline]
-pub fn scalbn(mut x: f32, mut n: i32) -> f32 {
-    let u = x.to_bits();
-    let ax = u & !SIGN_BIT;
-    if ax == 0 || ax >= EXP_MASK {
-        return if ax > EXP_MASK { quiet(x) } else { x };
-    }
-    if n == 0 {
-        return x;
-    }
-    const TWO_POW_127: f32 = f32::from_bits(0x7f00_0000); // 2^127
-    const TWO_POW_NEG_126: f32 = f32::from_bits(0x0080_0000); // 2^-126
-    const TWO_POW_24: f32 = f32::from_bits(0x4b80_0000); // 2^24
+pub fn scalbn(x: f32, n: i32) -> f32 {
+    const TWOM25: f32 = f32::from_bits(0x3300_0000); // 2^-25
 
-    if n > 127 {
-        x = opaque(x) * TWO_POW_127;
-        n -= 127;
-        if n > 127 {
-            x = opaque(x) * TWO_POW_127;
-            n -= 127;
-            if n > 127 {
-                n = 127;
-            }
-        }
-    } else if n < -126 {
-        // Scale in steps without double-rounding by keeping an intermediate factor above subnormal.
-        x = opaque(x) * (TWO_POW_NEG_126 * TWO_POW_24); // 2^-102
-        n += 102;
-        if n < -126 {
-            x = opaque(x) * (TWO_POW_NEG_126 * TWO_POW_24);
-            n += 102;
-            if n < -126 {
-                // Guaranteed underflow below 2^-150; clamp to -126 so final multiply underflows cleanly.
-                if n < -150 {
-                    return underflow((u >> 31) != 0);
-                }
-                x = opaque(x) * (TWO_POW_NEG_126 * TWO_POW_24);
-                n += 102;
-            }
-        }
+    if n == 0 {
+        return quiet_if_nan(x);
     }
-    let scale = f32::from_bits(((127 + n) as u32) << 23);
-    let r = keep(opaque(x) * scale);
-    if !r.is_finite() {
-        return overflow((u >> 31) != 0);
+
+    let mut ix = x.to_bits();
+    let ax = ix & !SIGN_BIT;
+    let mut k = (ax >> 23) as i32;
+    if k == 0 {
+        if ax == 0 {
+            return x;
+        }
+        // Normalize subnormal on the bits so no FP operation can raise spurious flags.
+        let s = (ax.leading_zeros() as i32) - 8;
+        ix = (ix & SIGN_BIT) | ((ax << s) & MANT_MASK);
+        k = 1 - s;
+    } else if k == 0xff {
+        return quiet_if_nan(x);
     }
-    r
+
+    let k = i64::from(k) + i64::from(n);
+    if k > 0xfe {
+        return overflow((ix >> 31) != 0);
+    }
+    if k > 0 {
+        return f32::from_bits((ix & (SIGN_BIT | MANT_MASK)) | ((k as u32) << 23));
+    }
+    if k <= -25 {
+        return underflow((ix >> 31) != 0);
+    }
+    let res_bits = (ix & (SIGN_BIT | MANT_MASK)) | (((k + 25) as u32) << 23);
+    keep(opaque(f32::from_bits(res_bits)) * TWOM25)
 }
 
 /// Alias for [`scalbn`].
@@ -89,8 +78,18 @@ pub fn ldexp(x: f32, n: i32) -> f32 {
 /// Scale `x` by `2^n` where `n` is `i64`.
 #[inline]
 pub fn scalbln(x: f32, n: i64) -> f32 {
-    let clamped = n.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    scalbn(x, clamped)
+    scalbn(x, n.clamp(-512, 512) as i32)
+}
+
+/// Unbiased base-2 exponent of a finite nonzero `f32` magnitude `ax`.
+#[inline(always)]
+fn unbiased_exp(ax: u32) -> i32 {
+    let e = (ax >> 23) as i32;
+    if e == 0 {
+        -126 - ((ax.leading_zeros() as i32) - 8)
+    } else {
+        e - 127
+    }
 }
 
 /// Unbiased base-2 exponent of `x` as `f32`.
@@ -107,13 +106,7 @@ pub fn logb(x: f32) -> f32 {
             quiet(x)
         };
     }
-    let e = (ax >> 23) as i32;
-    if e == 0 {
-        let s = (ax.leading_zeros() as i32) - 8;
-        (-126 - s) as f32
-    } else {
-        (e - 127) as f32
-    }
+    unbiased_exp(ax) as f32
 }
 
 /// Unbiased base-2 exponent of `x` as `i32` (matches glibc `FP_ILOGB0`/`FP_ILOGBNAN` and raises `INVALID` on 0/Inf/NaN).
@@ -132,13 +125,7 @@ pub fn ilogb(x: f32) -> i32 {
             FP_ILOGBNAN
         };
     }
-    let e = (ax >> 23) as i32;
-    if e == 0 {
-        let s = (ax.leading_zeros() as i32) - 8;
-        -126 - s
-    } else {
-        e - 127
-    }
+    unbiased_exp(ax)
 }
 
 /// Split `x` into `(fractional, integral)` parts, both with the sign of `x`.

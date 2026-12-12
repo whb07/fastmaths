@@ -885,12 +885,10 @@ fn worst_case_inputs() {
                             mp.rounded(round),
                             &format!("{name}({x:e}) mode {mode:#x}"),
                         );
-                    }
-                    let bound = 1.0;
-                    if !mp.within(got, bound) {
+                    } else if !mp.within(got, 1.0) {
                         let err = mp.error(got);
                         bad.push(format!(
-                            "{name}({x:e}, {y:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP > {bound}"
+                            "{name}({x:e}, {y:e}) in mode {mode:#x}: {got:e}, error {err:.4} ULP > 1.0"
                         ));
                     }
                 }

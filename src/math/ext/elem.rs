@@ -3,13 +3,13 @@
 //! inverse trigonometry, hyperbolic functions, and `pow`.
 
 use super::ExtFloat;
-use super::data::{INV_LN2, INV_LN10, LN2, LN10, PI, TWO_OVER_PI, TWO_OVER_PI_EXT};
+use super::data::{INV_LN2, INV_LN10, LN2, LN10, PI, TWO_OVER_PI};
 use super::tables::{ATAN_TABLE, LN_TABLE, SINCOS_TABLE};
 use core::cmp::Ordering;
 
 // ---- Exponentials ----
 
-/// `exp(r) - 1` for `|r| <= 0.5` to ~190 bits via 5 halvings + Taylor series + 5 squarings.
+/// `exp(r) - 1` for `|r| < 1` to ~190 bits via 5 halvings + Taylor series + 5 squarings.
 fn expm1_small(r: ExtFloat) -> ExtFloat {
     if r.is_zero() {
         return ExtFloat::ZERO;
@@ -40,7 +40,7 @@ pub(crate) fn exp(x: ExtFloat) -> ExtFloat {
         return ExtFloat::ONE;
     }
     // k = round(x / ln2), r = x - k * ln2 with |r| <= ln(2)/2 < 0.35.
-    let (k, _) = x.mul(INV_LN2).round_nearest_i64();
+    let k = x.mul(INV_LN2).round_i64();
     let r = x.sub(LN2.mul(ExtFloat::from_i64(k)));
     let e_r = ExtFloat::ONE.add(expm1_small(r));
     e_r.ldexp(k as i32)
@@ -63,7 +63,8 @@ pub(crate) fn exp2(x: ExtFloat) -> ExtFloat {
     if x.is_zero() {
         return ExtFloat::ONE;
     }
-    let (k, f) = x.round_nearest_i64();
+    let k = x.round_i64();
+    let f = x.sub(ExtFloat::from_i64(k));
     if f.is_zero() {
         return ExtFloat::ONE.ldexp(k as i32);
     }
@@ -80,6 +81,23 @@ pub(crate) fn exp10(x: ExtFloat) -> ExtFloat {
 }
 
 // ---- Logarithms ----
+
+/// Odd power series `t + t*q/3 + t*q^2/5 + ...` (used by `ln`, `log1p`, and `atan`).
+fn odd_series(t: ExtFloat, q: ExtFloat, max_k: u64) -> ExtFloat {
+    let mut pow = t;
+    let mut sum = t;
+    let mut k = 3u64;
+    while k <= max_k {
+        pow = pow.mul(q);
+        let term = pow.div_small(k);
+        sum = sum.add(term);
+        if term.is_zero() || sum.exp - term.exp > 195 {
+            break;
+        }
+        k += 2;
+    }
+    sum
+}
 
 /// `ln(x)` for positive `x` to ~190 bits.
 pub(crate) fn ln(x: ExtFloat) -> ExtFloat {
@@ -114,19 +132,7 @@ pub(crate) fn ln(x: ExtFloat) -> ExtFloat {
     let k = (((m.hi >> (119 - m.exp)) + 1) >> 1) as u64;
     let c = ExtFloat::from_u64(k).ldexp(-7);
     let t = m.sub(c).div(m.add(c));
-    let t2 = t.mul(t);
-    let mut pow = t;
-    let mut sum = t;
-    let mut j = 3u64;
-    while j <= 31 {
-        pow = pow.mul(t2);
-        let term = pow.div_small(j);
-        sum = sum.add(term);
-        if term.is_zero() || sum.exp - term.exp > 195 {
-            break;
-        }
-        j += 2;
-    }
+    let sum = odd_series(t, t.mul(t), 31);
     let ln_m = LN_TABLE[(k - 90) as usize].add(sum.ldexp(1));
     if e == 0 {
         ln_m
@@ -138,7 +144,7 @@ pub(crate) fn ln(x: ExtFloat) -> ExtFloat {
 /// `log2(x)` for positive `x`.
 pub(crate) fn log2(x: ExtFloat) -> ExtFloat {
     // Exact powers of 2 stay exact!
-    if x.hi == (1u128 << 127) && x.lo == 0 {
+    if x.is_pow2() {
         return ExtFloat::from_i64(x.exp as i64);
     }
     ln(x).mul(INV_LN2)
@@ -157,20 +163,7 @@ pub(crate) fn log1p(x: ExtFloat) -> ExtFloat {
     if x.exp <= -3 {
         // |x| < 0.25: direct t = x / (2 + x), |t| < 0.143 -> zero cancellation!
         let t = x.div(ExtFloat::TWO.add(x));
-        let t2 = t.mul(t);
-        let mut pow = t;
-        let mut sum = t;
-        let mut k = 3u64;
-        while k <= 85 {
-            pow = pow.mul(t2);
-            let term = pow.div_small(k);
-            sum = sum.add(term);
-            if term.is_zero() || sum.exp - term.exp > 195 {
-                break;
-            }
-            k += 2;
-        }
-        return sum.ldexp(1);
+        return odd_series(t, t.mul(t), 85).ldexp(1);
     }
     ln(ExtFloat::ONE.add(x))
 }
@@ -179,143 +172,21 @@ pub(crate) fn log1p(x: ExtFloat) -> ExtFloat {
 
 /// Exact Payne-Hanek range reduction of `x` (with `|x| >= 0.5`, up to `2^16384`)
 /// modulo `pi / 2`, returning `(quadrant_mod_4, r)` with `|r| <= pi / 4` to >190 bits.
-pub(crate) fn reduce_pio2(x: ExtFloat) -> (u8, ExtFloat) {
+fn reduce_pio2(x: ExtFloat) -> (u8, ExtFloat) {
     if x.is_zero() || x.exp < -1 {
         // |x| < 0.5 < pi/4: already reduced!
         return (0, x);
     }
     // Fast path for |x| < 2^28 when not very close to a multiple of pi/2:
     if x.exp < 28 {
-        let q = x.mul(TWO_OVER_PI);
-        let (k, _) = q.round_nearest_i64();
+        let k = x.mul(TWO_OVER_PI).round_i64();
         let r = x.sub(PI.ldexp(-1).mul(ExtFloat::from_i64(k)));
         if r.is_zero() || x.exp - r.exp < 30 {
             return ((k & 3) as u8, r);
         }
     }
-    // Exact integer Payne-Hanek against the 17,280-bit `TWO_OVER_PI_EXT`.
-    // |x| = M 2^(exp - 127) with M = x.hi (bit 127 set; inputs have lo == 0),
-    // and bit p of 2/pi has weight 2^-(p + 1): its product with bit j of M
-    // has weight 2^(exp - 128 + j - p). For p <= exp - 130 that is a multiple
-    // of 4 for every j and drops out modulo 4, so the window starts there.
-    let bit_start = (x.exp - 130).max(0) as usize;
-    let word_idx = bit_start >> 6;
-    let bit_sh = (bit_start & 63) as u32;
-
-    let mut w = [0u64; 8];
-    for (i, slot) in w.iter_mut().enumerate() {
-        let idx = word_idx + i;
-        let a = TWO_OVER_PI_EXT.get(idx).copied().unwrap_or(0);
-        let b = TWO_OVER_PI_EXT.get(idx + 1).copied().unwrap_or(0);
-        *slot = if bit_sh == 0 {
-            a
-        } else {
-            (a << bit_sh) | (b >> (64 - bit_sh))
-        };
-    }
-
-    // Multiply 128-bit M = (m_hi << 64) | m_lo by the 512-bit integer W = sum w[i] * 2^(64*(7-i)).
-    // Weight of W_lsb (bit 0 of w[7]) is 2^-(bit_start + 512).
-    // Weight of product bit 0 is 2^(exp - 127 - bit_start - 512).
-    // Units place (2^0) is at bit position `unit_pos = bit_start + 512 - (exp - 127)` = `bit_start + 639 - exp`.
-    let m_lo = x.hi as u64;
-    let m_hi = (x.hi >> 64) as u64;
-    // prod[0] is LSW, prod[9] is MSW (little-endian limbs).
-    let mut prod = [0u64; 10];
-    for i in 0..8 {
-        let wi = w[7 - i] as u128;
-        let p0 = wi * (m_lo as u128) + (prod[i] as u128);
-        prod[i] = p0 as u64;
-        let p1 = wi * (m_hi as u128) + (prod[i + 1] as u128) + (p0 >> 64);
-        prod[i + 1] = p1 as u64;
-        let mut c = p1 >> 64;
-        let mut j = i + 2;
-        while c != 0 && j < 10 {
-            let s = (prod[j] as u128) + c;
-            prod[j] = s as u64;
-            c = s >> 64;
-            j += 1;
-        }
-    }
-
-    let unit_pos = (bit_start as i32 + 639 - x.exp) as usize;
-    // Helper to extract bit `pos` (0 = LSB of prod[0]).
-    let get_bit = |pos: usize| -> u64 {
-        let wi = pos >> 6;
-        let bi = pos & 63;
-        if wi < 10 { (prod[wi] >> bi) & 1 } else { 0 }
-    };
-    let mut q = ((get_bit(unit_pos + 1) << 1) | get_bit(unit_pos)) as u8;
-    // Extract 256 fractional bits immediately below `unit_pos`: bits [unit_pos-1 .. unit_pos-256].
-    let mut frac = [0u64; 4]; // frac[0] = MSW (bits unit_pos-1 .. unit_pos-64)
-    for (k, slot) in frac.iter_mut().enumerate() {
-        let top = unit_pos - 1 - 64 * k; // MSB of this 64-bit slice
-        let bot = top.saturating_sub(63);
-        let mut word = 0u64;
-        for b in (bot..=top).rev() {
-            word = (word << 1) | get_bit(b);
-        }
-        *slot = word;
-    }
-    // Round to nearest integer quadrant: if frac >= 0.5 (MSB of frac[0] set), q += 1 and negate frac.
-    let neg_f = (frac[0] >> 63) != 0;
-    if neg_f {
-        q = (q + 1) & 3;
-        // Two's complement of 256-bit frac:
-        let mut borrow = 0u128;
-        for i in (0..4).rev() {
-            let sub = (frac[i] as u128) + borrow;
-            let res = (1u128 << 64) - sub;
-            frac[i] = res as u64;
-            borrow = if sub == 0 { 0 } else { 1 };
-        }
-    }
-    // Convert 256-bit normalized fraction `frac * 2^-256` into 192-bit ExtFloat.
-    let mut lz = 0u32;
-    let mut first = 4usize;
-    for (i, &w) in frac.iter().enumerate() {
-        if w != 0 {
-            lz += w.leading_zeros();
-            first = i;
-            break;
-        }
-        lz += 64;
-    }
-    if first == 4 {
-        if x.sign {
-            q = (4 - q) & 3;
-        }
-        return (q, ExtFloat::ZERO);
-    }
-    // Shift left by `lz` so MSB is at bit 63 of norm[0].
-    let w_off = (lz / 64) as usize;
-    let b_sh = lz % 64;
-    let mut norm = [0u64; 4];
-    for (i, slot) in norm.iter_mut().enumerate() {
-        let a = frac.get(w_off + i).copied().unwrap_or(0);
-        let b = frac.get(w_off + i + 1).copied().unwrap_or(0);
-        *slot = if b_sh == 0 {
-            a
-        } else {
-            (a << b_sh) | (b >> (64 - b_sh))
-        };
-    }
-    let f_hi = ((norm[0] as u128) << 64) | (norm[1] as u128);
-    let f_lo = norm[2];
-    let f_guard = (norm[3] >> 63) != 0;
-    let f_sticky = (norm[3] & ((1u64 << 63) - 1)) != 0;
-    let f_ext = ExtFloat::normalize_round(
-        neg_f ^ x.sign,
-        -1 - (lz as i32),
-        f_hi,
-        f_lo,
-        f_guard,
-        f_sticky,
-    );
-    if x.sign {
-        q = (4 - q) & 3;
-    }
-    (q, f_ext.mul(PI.ldexp(-1)))
+    let (q, r) = super::mp::reduce_pio2_exact::<3>(super::mp::Mp::<3>::from_ext(x));
+    (q, r.to_ext())
 }
 
 /// Evaluate `(sin(r), cos(r))` for `|r| <= pi / 4` to ~190 bits:
@@ -406,33 +277,18 @@ pub(crate) fn atan(x: ExtFloat) -> ExtFloat {
     } else {
         ax.sub(c).div(ExtFloat::ONE.add(ax.mul(c)))
     };
-    let neg_t2 = t.mul(t).neg();
-    let mut pow = t;
-    let mut sum = t;
-    let mut j = 3u64;
-    while j <= 35 {
-        pow = pow.mul(neg_t2);
-        let term = pow.div_small(j);
-        sum = sum.add(term);
-        if term.is_zero() || sum.exp - term.exp > 195 {
-            break;
-        }
-        j += 2;
-    }
+    let sum = odd_series(t, t.mul(t).neg(), 35);
     let mut res = ATAN_TABLE[k as usize].add(sum);
     if recip_reduced {
         res = PI.ldexp(-1).sub(res);
     }
-    res.sign = sign;
-    res
+    res.with_sign(sign)
 }
 
 /// `atan2(y, x)` for finite nonzero `(y, x)`.
 pub(crate) fn atan2(y: ExtFloat, x: ExtFloat) -> ExtFloat {
     let a = atan(y.abs().div(x.abs()));
-    let mut r = if x.sign { PI.sub(a) } else { a };
-    r.sign = y.sign;
-    r
+    (if x.sign { PI.sub(a) } else { a }).with_sign(y.sign)
 }
 
 /// `asin(x)` for `|x| < 1`.

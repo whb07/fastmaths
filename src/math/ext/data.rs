@@ -2,18 +2,8 @@
 
 use super::ExtFloat;
 
-pub(crate) const PI: ExtFloat = ExtFloat::from_raw(
-    false,
-    1,
-    0xc90fdaa22168c234c4c6628b80dc1cd1,
-    0x29024e088a67cc74,
-);
-pub(super) const LN2: ExtFloat = ExtFloat::from_raw(
-    false,
-    -1,
-    0xb17217f7d1cf79abc9e3b39803f2f6af,
-    0x40f343267298b62e,
-);
+pub(crate) const PI: ExtFloat = PI_MP.to_ext_rounded();
+pub(super) const LN2: ExtFloat = LN2_MP.to_ext_rounded();
 pub(super) const LN10: ExtFloat = ExtFloat::from_raw(
     false,
     1,
@@ -337,9 +327,35 @@ impl Limbs {
     pub(crate) const fn new(sign: bool, exp: i32, m: [u64; 8]) -> Self {
         Self { sign, exp, m }
     }
+
+    /// Round this 512-bit constant to the nearest 192-bit `ExtFloat` (ties to even).
+    pub(crate) const fn to_ext_rounded(self) -> ExtFloat {
+        let mut hi = ((self.m[0] as u128) << 64) | (self.m[1] as u128);
+        let mut lo = self.m[2];
+        let mut exp = self.exp;
+        let guard = (self.m[3] >> 63) != 0;
+        let sticky = (self.m[3] & ((1u64 << 63) - 1)) != 0
+            || self.m[4] != 0
+            || self.m[5] != 0
+            || self.m[6] != 0
+            || self.m[7] != 0;
+        if guard && (sticky || (lo & 1) != 0) {
+            let (new_lo, c) = lo.overflowing_add(1);
+            lo = new_lo;
+            if c {
+                let (new_hi, c2) = hi.overflowing_add(1);
+                hi = new_hi;
+                if c2 {
+                    hi = 1u128 << 127;
+                    exp += 1;
+                }
+            }
+        }
+        ExtFloat::from_raw(self.sign, exp, hi, lo)
+    }
 }
 
-/// Stirling coefficients `B_{2m} / (2m (2m - 1))` for `m = 1..=64`.
+/// 512-bit mathematical constants (`pi`, `ln 2`, Euler's `gamma`, `ln(sqrt(2 pi))`, `sqrt(2/pi)`).
 pub(crate) const PI_MP: Limbs = Limbs::new(
     false,
     1,
@@ -410,6 +426,7 @@ pub(crate) const SQRT_2_OVER_PI_MP: Limbs = Limbs::new(
         0x4f1d32688be119ff,
     ],
 );
+/// Stirling coefficients `B_{2m} / (2m (2m - 1))` for `m = 1..=64`.
 pub(crate) const STIRLING_MP: [Limbs; 64] = [
     Limbs::new(
         false,

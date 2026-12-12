@@ -9,15 +9,15 @@
 
 use super::classify::is_snan;
 use super::hard_cases as hc;
+use super::kernel_data::{EXP_SCALE_10, EXP_SCALE_E};
 use super::kernels::{
     self, ASIN_BAND, ATAN_BAND, ATAN2_BAND, EXP_BAND, EXPM1_BAND, HYP_BAND, LOG_BAND, LOG1P_BAND,
     TAN_BAND, TRIG_BAND,
 };
 use super::utils::{
     div_by_zero, domain_nan, fma_dispatch, maybe_near_boundary, narrow, narrow_cr, near_boundary,
-    overflow, round_tiny, underflow, with_sign_of,
+    overflow, quiet, quiet2, round_tiny, underflow, with_sign_of,
 };
-use super::utils::{quiet, quiet2};
 use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 use super::{copysign, fabs, isnan, signbit};
 use crate::math as m64;
@@ -44,6 +44,40 @@ fn finish_near<const BAND: u64>(r: f64, x: f32, slow: fn(f32) -> f32) -> f32 {
 
 // ---- Exponentials ----
 
+/// Shared cold path for `exp`, `exp2`, `exp10` outside the main kernel range.
+#[cold]
+#[inline(never)]
+fn exp_special(
+    x: f32,
+    tiny_bits: u32,
+    hi_cut: f32,
+    lo_cut: f32,
+    scale: f64,
+    slow: fn(f32) -> f32,
+) -> f32 {
+    let ax = x.to_bits() & !SIGN_BIT;
+    if ax >= EXP_MASK {
+        if ax > EXP_MASK {
+            return quiet(x);
+        }
+        return if signbit(x) { 0.0 } else { f32::INFINITY };
+    }
+    if ax < tiny_bits {
+        return if ax == 0 {
+            1.0
+        } else {
+            round_tiny(1.0, copysign(1.0, x))
+        };
+    }
+    if x >= hi_cut {
+        return overflow(false);
+    }
+    if x < lo_cut {
+        return underflow(false);
+    }
+    finish_kernel::<EXP_BAND>(kernels::exp2_64::<false>(x as f64 * scale), x, slow)
+}
+
 fma_dispatch! {
     /// Natural exponential `e^x`.
     pub fn exp(x: f32) -> f32 = exp_impl;
@@ -54,38 +88,10 @@ fn exp_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3300_0000..0x42b0_0000).contains(&ax) {
         // |x| >= 88, |x| < 2^-25, Inf or NaN.
-        return exp_special(x);
+        return exp_special(x, 0x3300_0000, 89.0, -104.0, EXP_SCALE_E, exp_slow);
     }
-    let z = x as f64 * super::kernel_data::EXP_SCALE_E;
+    let z = x as f64 * EXP_SCALE_E;
     finish_kernel::<EXP_BAND>(kernels::exp2_64::<HW>(z), x, exp_slow)
-}
-
-#[cold]
-#[inline(never)]
-fn exp_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        if ax > EXP_MASK {
-            return quiet(x);
-        }
-        return if signbit(x) { 0.0 } else { f32::INFINITY };
-    }
-    if ax < 0x3300_0000 {
-        // |x| < 2^-25: e^x = 1 + x + ..., within half an ulp of 1.
-        return if ax == 0 {
-            1.0
-        } else {
-            round_tiny(1.0, copysign(1.0, x))
-        };
-    }
-    if x > 89.0 {
-        return overflow(false);
-    }
-    if x < -104.0 {
-        return underflow(false);
-    }
-    let z = x as f64 * super::kernel_data::EXP_SCALE_E;
-    finish_kernel::<EXP_BAND>(kernels::exp2_64::<false>(z), x, exp_slow)
 }
 
 #[cold]
@@ -104,36 +110,10 @@ fn exp2_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3300_0000..0x42fc_0000).contains(&ax) {
         // |x| >= 126, |x| < 2^-25, Inf or NaN.
-        return exp2_special(x);
+        return exp_special(x, 0x3300_0000, 128.0, -150.0, 64.0, exp2_slow);
     }
     // 64 x is exact; integer x gives an exact power of two without INEXACT.
     finish_kernel::<EXP_BAND>(kernels::exp2_64::<HW>(x as f64 * 64.0), x, exp2_slow)
-}
-
-#[cold]
-#[inline(never)]
-fn exp2_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        if ax > EXP_MASK {
-            return quiet(x);
-        }
-        return if signbit(x) { 0.0 } else { f32::INFINITY };
-    }
-    if ax < 0x3300_0000 {
-        return if ax == 0 {
-            1.0
-        } else {
-            round_tiny(1.0, copysign(1.0, x))
-        };
-    }
-    if x >= 128.0 {
-        return overflow(false);
-    }
-    if x < -150.0 {
-        return underflow(false);
-    }
-    finish_kernel::<EXP_BAND>(kernels::exp2_64::<false>(x as f64 * 64.0), x, exp2_slow)
 }
 
 #[cold]
@@ -162,7 +142,7 @@ fn exp10_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3200_0000..0x4218_0000).contains(&ax) {
         // |x| >= 38, |x| < 2^-27, Inf or NaN.
-        return exp10_special(x);
+        return exp_special(x, 0x3200_0000, 39.0, -46.0, EXP_SCALE_10, exp10_slow);
     }
     // Exact powers of ten (10^10 = 5^10 2^10 with 5^10 < 2^24): the integers
     // 1..=10 all have their low 20 bits clear, which screens out the rest.
@@ -171,7 +151,7 @@ fn exp10_impl<const HW: bool>(x: f32) -> f32 {
             return POW10[k];
         }
     }
-    let z = x as f64 * super::kernel_data::EXP_SCALE_10;
+    let z = x as f64 * EXP_SCALE_10;
     finish_kernel::<EXP_BAND>(kernels::exp2_64::<HW>(z), x, exp10_slow)
 }
 
@@ -202,34 +182,6 @@ fn power_of_ten(u: u32) -> Option<usize> {
     }
     let k = (((e + 1) * 1233) >> 12) as usize;
     (k <= 10 && POW10[k].to_bits() == u).then_some(k)
-}
-
-#[cold]
-#[inline(never)]
-fn exp10_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        if ax > EXP_MASK {
-            return quiet(x);
-        }
-        return if signbit(x) { 0.0 } else { f32::INFINITY };
-    }
-    if ax < 0x3200_0000 {
-        // |x| < 2^-27: |x ln 10| < 2^-25.8, within half an ulp of 1.
-        return if ax == 0 {
-            1.0
-        } else {
-            round_tiny(1.0, copysign(1.0, x))
-        };
-    }
-    if x > 39.0 {
-        return overflow(false);
-    }
-    if x < -46.0 {
-        return underflow(false);
-    }
-    let z = x as f64 * super::kernel_data::EXP_SCALE_10;
-    finish_kernel::<EXP_BAND>(kernels::exp2_64::<false>(z), x, exp10_slow)
 }
 
 #[cold]
@@ -416,9 +368,10 @@ fn log1p_slow(x: f32) -> f32 {
 
 // ---- Trigonometry ----
 //
-// The crate's binary64 sin/cos/tan (error below one ulp in every mode) are
-// faster than an f32-specific polynomial with the accuracy correct rounding
-// needs, so they are narrowed with the band check and hard-case tables.
+// For 2^-12 <= |x| < 2^16 the `f32` kernels are narrowed with the band
+// check; next to a rounding boundary, and for larger arguments, the crate's
+// binary64 sin/cos/tan (error below one ulp in every mode) and the hard-case
+// tables decide.
 
 /// `sin`, `cos`, `tan` of a tiny argument, as glibc and the `f64` routines
 /// do it: in round-to-nearest the result is `x` (or 1) without INEXACT,
@@ -440,6 +393,23 @@ fn trig_tiny_result(x: f32, delta: f32) -> f32 {
 /// kernels, which reduce the argument in plain binary64.
 const TRIG_KERNEL_END: u32 = 0x4780_0000;
 
+/// Shared cold path for `sin`, `cos`, `tan` outside `[2^-12, 2^16)`.
+#[cold]
+#[inline(never)]
+fn trig_special(x: f32, base: f32, delta: f32, slow: fn(f32) -> f32) -> f32 {
+    let ax = x.to_bits() & !SIGN_BIT;
+    if ax >= EXP_MASK {
+        return domain_nan(x);
+    }
+    if ax >= TRIG_KERNEL_END {
+        return slow(x);
+    }
+    if ax == 0 {
+        return base;
+    }
+    trig_tiny_result(base, delta)
+}
+
 fma_dispatch! {
     /// Sine `sin(x)`.
     pub fn sin(x: f32) -> f32 = sin_impl;
@@ -449,7 +419,7 @@ fma_dispatch! {
 fn sin_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3980_0000..TRIG_KERNEL_END).contains(&ax) {
-        return sin_special(x);
+        return trig_special(x, x, -x, sin_slow);
     }
     finish_kernel::<TRIG_BAND>(kernels::sin::<HW>(x as f64), x, sin_slow)
 }
@@ -458,23 +428,6 @@ fn sin_impl<const HW: bool>(x: f32) -> f32 {
 #[inline(never)]
 fn sin_slow(x: f32) -> f32 {
     narrow_cr(m64::sin(x as f64), x, &hc::SIN)
-}
-
-#[cold]
-#[inline(never)]
-fn sin_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        return domain_nan(x);
-    }
-    if ax >= TRIG_KERNEL_END {
-        return sin_slow(x);
-    }
-    if ax == 0 {
-        return x;
-    }
-    // |x| < 2^-12: sin(x) = x - x^3/6 + ... (inward)
-    trig_tiny_result(x, -x)
 }
 
 fma_dispatch! {
@@ -486,7 +439,7 @@ fma_dispatch! {
 fn cos_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3980_0000..TRIG_KERNEL_END).contains(&ax) {
-        return cos_special(x);
+        return trig_special(x, 1.0, -1.0, cos_slow);
     }
     finish_kernel::<TRIG_BAND>(kernels::cos::<HW>(x as f64), x, cos_slow)
 }
@@ -495,23 +448,6 @@ fn cos_impl<const HW: bool>(x: f32) -> f32 {
 #[inline(never)]
 fn cos_slow(x: f32) -> f32 {
     narrow_cr(m64::cos(x as f64), x, &hc::COS)
-}
-
-#[cold]
-#[inline(never)]
-fn cos_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        return domain_nan(x);
-    }
-    if ax >= TRIG_KERNEL_END {
-        return cos_slow(x);
-    }
-    if ax == 0 {
-        return 1.0;
-    }
-    // |x| < 2^-12: cos(x) = 1 - x^2/2 + ... < 1
-    trig_tiny_result(1.0, -1.0)
 }
 
 fma_dispatch! {
@@ -523,7 +459,7 @@ fma_dispatch! {
 fn tan_impl<const HW: bool>(x: f32) -> f32 {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3980_0000..TRIG_KERNEL_END).contains(&ax) {
-        return tan_special(x);
+        return trig_special(x, x, x, tan_slow);
     }
     finish_kernel::<TAN_BAND>(kernels::tan::<HW>(x as f64), x, tan_slow)
 }
@@ -532,23 +468,6 @@ fn tan_impl<const HW: bool>(x: f32) -> f32 {
 #[inline(never)]
 fn tan_slow(x: f32) -> f32 {
     narrow_cr(m64::tan(x as f64), x, &hc::TAN)
-}
-
-#[cold]
-#[inline(never)]
-fn tan_special(x: f32) -> f32 {
-    let ax = x.to_bits() & !SIGN_BIT;
-    if ax >= EXP_MASK {
-        return domain_nan(x);
-    }
-    if ax >= TRIG_KERNEL_END {
-        return tan_slow(x);
-    }
-    if ax == 0 {
-        return x;
-    }
-    // |x| < 2^-12: tan(x) = x + x^3/3 + ... (outward)
-    trig_tiny_result(x, x)
 }
 
 fma_dispatch! {
@@ -560,13 +479,31 @@ fma_dispatch! {
 fn sincos_impl<const HW: bool>(x: f32) -> (f32, f32) {
     let ax = x.to_bits() & !SIGN_BIT;
     if !(0x3980_0000..TRIG_KERNEL_END).contains(&ax) {
-        return (sin_special(x), cos_special(x));
+        return sincos_special(x);
     }
     let (s, c) = kernels::sincos::<HW>(x as f64);
     (
         finish_kernel::<TRIG_BAND>(s, x, sin_slow),
         finish_kernel::<TRIG_BAND>(c, x, cos_slow),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn sincos_special(x: f32) -> (f32, f32) {
+    let ax = x.to_bits() & !SIGN_BIT;
+    if ax >= EXP_MASK {
+        let nan = domain_nan(x);
+        return (nan, nan);
+    }
+    if ax >= TRIG_KERNEL_END {
+        let (s, c) = m64::sincos(x as f64);
+        return (narrow_cr(s, x, &hc::SIN), narrow_cr(c, x, &hc::COS));
+    }
+    if ax == 0 {
+        return (x, 1.0);
+    }
+    (trig_tiny_result(x, -x), trig_tiny_result(1.0, -1.0))
 }
 
 // ---- Inverse trigonometry ----
@@ -625,8 +562,9 @@ fn acos_impl<const HW: bool>(x: f32) -> f32 {
     if u == 0x3f80_0000 {
         return 0.0;
     }
-    // 2^-18 <= |x| < 1. Below, acos(x) = pi/2 - x to 2^-56 and the kernel's
-    // powers of x^2 would underflow: those go through the binary64 routine.
+    // 2^-18 <= |x| < 1, the kernel's range: it stops far above the arguments
+    // whose powers of x^2 underflow (which would raise a spurious UNDERFLOW).
+    // Smaller arguments, rare for acos, go through the binary64 routine.
     if ax.wrapping_sub(0x3680_0000) < 0x3f80_0000 - 0x3680_0000 {
         let r = kernels::acos::<HW>(x as f64);
         if !maybe_near_boundary(r, ASIN_BAND) {
@@ -1030,7 +968,6 @@ fn pow_general(x: f32, y: f32) -> f32 {
 fn pow_resolve(x: f32, y: f32, r: f64) -> Option<f64> {
     use super::super::fixed::Fixed;
     use super::super::log_precision::log_magnitude;
-    use core::cmp::Ordering;
 
     let ra = r.to_bits() & !(1u64 << 63);
     let ay = fabs(y) as f64;
@@ -1053,18 +990,14 @@ fn pow_resolve(x: f32, y: f32, r: f64) -> Option<f64> {
     } else {
         (p.add(lb), p_neg)
     };
-    // ln errors below 2^13 units each, amplified by |y| < 2^40.
-    let side = if mag.sub(Fixed::<4>::shifted(1, 56)).1 {
-        Ordering::Equal
+    // ln errors below 2^13 units each, amplified by |y| < 2^40: within
+    // that of the boundary the power is the boundary itself.
+    let v = if mag.sub(Fixed::<4>::shifted(1, 56)).1 {
+        b_bits
     } else if neg {
-        Ordering::Less
+        b_bits - 1
     } else {
-        Ordering::Greater
-    };
-    let v = match side {
-        Ordering::Equal => b_bits,
-        Ordering::Greater => b_bits + 1,
-        Ordering::Less => b_bits - 1,
+        b_bits + 1
     };
     Some(f64::from_bits(v | (r.to_bits() & (1u64 << 63))))
 }

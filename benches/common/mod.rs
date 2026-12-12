@@ -306,12 +306,18 @@ pub fn libm_library() -> &'static libloading::Library {
     })
 }
 
-fn load_libm_sym<T: Copy>(name: &[u8]) -> T {
+pub fn load_libm_sym<T: Copy>(name: impl AsRef<[u8]>) -> T {
+    let name = name.as_ref();
     let lib = libm_library();
     unsafe {
         *lib.get::<T>(name)
             .unwrap_or_else(|err| panic!("load symbol {:?}: {err}", String::from_utf8_lossy(name)))
     }
+}
+
+pub fn try_libm_sym<T: Copy>(name: impl AsRef<[u8]>) -> Option<T> {
+    let lib = libm_library();
+    unsafe { lib.get::<T>(name.as_ref()).ok().map(|s| *s) }
 }
 
 macro_rules! define_glibc_fns {

@@ -1,7 +1,6 @@
 //! The `F80` routine family (glibc `*l` on `x86_64`): the encoding-specific
 //! pieces here, everything else from the shared implementation in `ext::libm`.
 
-use super::super::ext::ExtFloat;
 use super::super::ext::libm::{Format, ext_libm_api, format_forwarding};
 use super::super::utils::raise_underflow;
 use super::{F80, Kind80};
@@ -23,7 +22,7 @@ impl Format for F80 {
     const ERF_SATURATE: f64 = 7.5;
     const ERFC_UNDERFLOW: f64 = 107.0;
     const ERFC_SATURATE: f64 = -8.0;
-    const TGAMMA_UNDERFLOW: f64 = -1765.0;
+    const TGAMMA_UNDERFLOW: f64 = -1766.0;
 
     format_forwarding!(F80);
 
@@ -105,7 +104,6 @@ impl Format for F80 {
             exp -= 1;
             if exp == 0 {
                 mant = 0x7fff_ffff_ffff_ffff;
-                raise_underflow();
             } else {
                 mant = u64::MAX;
             }

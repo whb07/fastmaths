@@ -11,7 +11,7 @@ pub(super) const PREC: u32 = 64;
 
 /// The NaN an invalid operation returns (the x87 default NaN is negative).
 pub(super) fn default_nan() -> F80 {
-    F80::from_bits(0xc000_0000_0000_0000, 0xffff)
+    F80::DEFAULT_NAN
 }
 
 /// A signaling NaN.

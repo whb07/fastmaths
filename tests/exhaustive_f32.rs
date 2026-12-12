@@ -54,6 +54,7 @@ mod exhaustive {
     use fastmaths::f32 as m;
     use rug::Float;
     use rug::float::Round;
+    use rug::ops::AssignRound;
     use std::fmt::Write as _;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -491,13 +492,20 @@ mod exhaustive {
     }
 
     fn selected() -> Vec<Func> {
-        let only = std::env::var("FASTMATHS_F32_FUNCS").ok();
-        funcs()
-            .into_iter()
-            .filter(|f| {
-                only.as_ref()
-                    .is_none_or(|o| o.split(',').any(|n| n == f.name))
-            })
+        let all = funcs();
+        let Ok(only) = std::env::var("FASTMATHS_F32_FUNCS") else {
+            return all;
+        };
+        // A name that matches nothing would otherwise pass without having
+        // checked anything.
+        for name in only.split(',') {
+            assert!(
+                all.iter().any(|f| f.name == name),
+                "FASTMATHS_F32_FUNCS: no function named {name:?}"
+            );
+        }
+        all.into_iter()
+            .filter(|f| only.split(',').any(|n| n == f.name))
             .collect()
     }
 
@@ -599,7 +607,10 @@ mod exhaustive {
                                 let want = v.to_f32_round(round);
                                 let (_, fl) = flagged(|| (func.f32)(black_box(x)));
                                 let representable = is_exact && v == want;
-                                let overflows = v.to_f32_round(Round::Nearest).is_infinite();
+                                let mut r24 = Float::new(24);
+                                r24.assign_round(&v, round);
+                                let finite_overflow = v.is_finite()
+                                    && *r24.as_abs() >= f64::from_bits(0x47f0_0000_0000_0000);
                                 let glibc_tiny = matches!(
                                     func.name,
                                     "sin" | "cos" | "tan" | "sincos.0" | "sincos.1"
@@ -613,6 +624,8 @@ mod exhaustive {
                                 // overflow, DIVBYZERO only at a pole and
                                 // INVALID only with a NaN result.
                                 let tiny = !v.is_zero() && *v.as_abs() < f32::MIN_POSITIVE;
+                                let pole = v.is_infinite() && x.is_finite();
+                                let underflow_zero = !v.is_zero() && want == 0.0;
                                 let mut allowed = 0;
                                 if !representable {
                                     allowed |= INEXACT;
@@ -620,30 +633,42 @@ mod exhaustive {
                                         allowed |= UNDERFLOW;
                                     }
                                 }
-                                if overflows {
+                                if finite_overflow {
                                     allowed |= OVERFLOW | INEXACT;
                                 }
-                                if v.is_infinite() {
+                                if pole {
                                     allowed |= DIVBYZERO;
                                 }
                                 if want.is_nan() {
                                     allowed |= INVALID;
                                 }
-                                // One half of sincos also carries the flags
-                                // of the other: INEXACT for a nonzero x,
-                                // UNDERFLOW where the sine is tiny.
-                                if func.name.starts_with("sincos") && x != 0.0 {
-                                    allowed |= INEXACT;
-                                    if x.abs() <= f32::MIN_POSITIVE {
-                                        allowed |= UNDERFLOW;
-                                    }
+                                // The cosine half of sincos also carries the
+                                // sine's UNDERFLOW, where that is tiny.
+                                if func.name.starts_with("sincos")
+                                    && x != 0.0
+                                    && x.abs() <= f32::MIN_POSITIVE
+                                {
+                                    allowed |= UNDERFLOW;
                                 }
+                                let nan_flags_ok = !want.is_nan()
+                                    || if x.is_nan() {
+                                        let snan = (x.to_bits() & 0x0040_0000) == 0;
+                                        (fl & INVALID != 0) == snan
+                                    } else {
+                                        fl & INVALID != 0
+                                    };
                                 (got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()))
+                                    && nan_flags_ok
                                     && (want.is_nan()
-                                        || overflows
+                                        || finite_overflow
                                         || glibc_tiny
                                         || ((fl & INEXACT != 0) == !representable))
-                                    && (!subnormal || representable || fl & UNDERFLOW != 0)
+                                    && (!finite_overflow
+                                        || fl & (OVERFLOW | INEXACT) == (OVERFLOW | INEXACT))
+                                    && (!pole || fl & DIVBYZERO != 0)
+                                    && ((!subnormal && !underflow_zero)
+                                        || representable
+                                        || fl & UNDERFLOW != 0)
                                     && fl & !allowed == 0
                             };
                             // Inputs outside the table domain take analytic
@@ -661,11 +686,17 @@ mod exhaustive {
                                 }
                                 (got.to_bits() == r.to_bits() && gflags == rflags) || mpfr_verdict()
                             } else if r64.is_nan() && got.is_nan() {
-                                true
+                                !with_flags || gflags == rflags
                             } else {
                                 mpfr_verdict()
                             };
-                            if !ok {
+                            let sign_ok = if func.name == "lgamma" && mode == FE_TONEAREST {
+                                m::lgamma_r(black_box(x)).1
+                                    == fastmaths::lgamma_r(black_box(x as f64)).1
+                            } else {
+                                true
+                            };
+                            if !ok || !sign_ok {
                                 let n = bad.fetch_add(1, AtomicOrdering::Relaxed);
                                 if n < 20 {
                                     let (v, _) = exact(x, func.mpfr);

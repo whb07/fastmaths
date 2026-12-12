@@ -3,7 +3,7 @@
 use super::super::arch::{HAS_ROUNDING_MODE, Rounding, rounding_mode};
 use super::kernels;
 use super::utils::{
-    domain_nan, fma_dispatch, keep, maybe_near_boundary, narrow, opaque, overflow, with_sign_of,
+    domain_nan, fma_dispatch, keep, maybe_near_boundary, narrow, opaque, with_sign_of,
 };
 use super::utils::{quiet, quiet2};
 use super::{EXP_MASK, SIGN_BIT};
@@ -169,9 +169,11 @@ fn fma_hw_f32(a: f32, b: f32, c: f32) -> f32 {
     target_arch = "x86_64",
     all(target_arch = "x86", target_feature = "sse2")
 ))]
-#[target_feature(enable = "fma")]
+#[inline(always)]
 unsafe fn fma_x86_f32(mut a: f32, b: f32, c: f32) -> f32 {
-    // SAFETY: caller verified FMA support.
+    // SAFETY (caller): the CPU supports FMA. Inline assembly needs no
+    // target feature, so a generic build can inline this after detecting
+    // support at run time (as the binary64 `fma_hw_with_flags`).
     unsafe {
         core::arch::asm!(
             "vfmadd213ss {a}, {b}, {c}",
@@ -368,8 +370,7 @@ fn cbrt_slow(x: f32) -> f32 {
     // r^3 against xd in exact f64-pair arithmetic so narrowing is 100% bit-exact in all 4 modes.
     let mut r = super::super::cbrt(xd);
     let r_bits = r.to_bits();
-    let low29 = r_bits & 0x1fff_ffff;
-    if low29 <= 2 || low29 >= 0x1fff_fffe || (0x0fff_fffe..=0x1000_0002).contains(&low29) {
+    if maybe_near_boundary(r, super::utils::F64_BAND) {
         // Exact comparison of r^3 vs xd via double-double cube.
         let r2_hi = r * r;
         let r2_lo = super::super::fma(r, r, -r2_hi);
@@ -389,9 +390,5 @@ fn cbrt_slow(x: f32) -> f32 {
     if neg {
         r = -r;
     }
-    let out = narrow(r);
-    if !out.is_finite() {
-        return overflow(neg);
-    }
-    out
+    narrow(r)
 }

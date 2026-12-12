@@ -11,7 +11,6 @@ use core::cmp::Ordering;
 
 /// Largest supported limb count (size of the constant tables).
 pub(crate) const MAXL: usize = 8;
-const BUF: usize = 2 * MAXL + 2;
 
 /// `(-1)^sign * (m / 2^(64N - 1)) * 2^exp` with `m[0]` the most significant limb;
 /// nonzero values are normalized (`m[0] >> 63 == 1`), zero has `m[0] == 0`.
@@ -193,11 +192,10 @@ impl<const N: usize> Mp<N> {
         if d > 64 * N as u64 + 2 {
             return a;
         }
-        // buf = [0, a.m..., 0] (N + 2 limbs); b is placed likewise, shifted right by d.
+        // buf = [0, a.m..., 0] (N + 2 limbs); b is read shifted right by d on the fly.
         let len = N + 2;
-        let mut buf = [0u64; BUF];
+        let mut buf = [0u64; MAXL + 2];
         buf[1..=N].copy_from_slice(&a.m);
-        let mut bb = [0u64; BUF];
         let q = (d / 64) as usize;
         let r = (d % 64) as u32;
         // source limbs of b's buffer [0, b.m..., 0]: index t maps to b.m[t - 1].
@@ -208,18 +206,18 @@ impl<const N: usize> Mp<N> {
                 0
             }
         };
-        for (j, slot) in bb.iter_mut().take(len).enumerate() {
+        let b_at = |j: usize| -> u64 {
             let t = j as isize - q as isize;
-            *slot = if r == 0 {
+            if r == 0 {
                 src(t)
             } else {
                 (src(t) >> r) | (src(t - 1) << (64 - r))
-            };
-        }
+            }
+        };
         if a.sign == b.sign {
             let mut carry = 0u64;
             for j in (0..len).rev() {
-                let (s1, c1) = buf[j].overflowing_add(bb[j]);
+                let (s1, c1) = buf[j].overflowing_add(b_at(j));
                 let (s2, c2) = s1.overflowing_add(carry);
                 buf[j] = s2;
                 carry = u64::from(c1 || c2);
@@ -227,7 +225,7 @@ impl<const N: usize> Mp<N> {
         } else {
             let mut borrow = 0u64;
             for j in (0..len).rev() {
-                let (s1, b1) = buf[j].overflowing_sub(bb[j]);
+                let (s1, b1) = buf[j].overflowing_sub(b_at(j));
                 let (s2, b2) = s1.overflowing_sub(borrow);
                 buf[j] = s2;
                 borrow = u64::from(b1 || b2);
@@ -245,23 +243,18 @@ impl<const N: usize> Mp<N> {
         if self.is_zero() || rhs.is_zero() {
             return Self::ZERO;
         }
-        // Little-endian product limbs.
-        let mut p = [0u64; BUF];
-        for i in 0..N {
-            let ai = self.m[N - 1 - i] as u128;
+        let mut p = [0u64; 2 * MAXL];
+        for i in (0..N).rev() {
+            let ai = self.m[i] as u128;
             let mut carry = 0u128;
-            for j in 0..N {
-                let t = ai * (rhs.m[N - 1 - j] as u128) + p[i + j] as u128 + carry;
-                p[i + j] = t as u64;
+            for j in (0..N).rev() {
+                let t = ai * (rhs.m[j] as u128) + p[i + j + 1] as u128 + carry;
+                p[i + j + 1] = t as u64;
                 carry = t >> 64;
             }
-            p[i + N] = carry as u64;
+            p[i] = carry as u64;
         }
-        let mut be = [0u64; BUF];
-        for k in 0..2 * N {
-            be[k] = p[2 * N - 1 - k];
-        }
-        Self::from_buf(self.sign ^ rhs.sign, self.exp + rhs.exp + 1, &be[..2 * N])
+        Self::from_buf(self.sign ^ rhs.sign, self.exp + rhs.exp + 1, &p[..2 * N])
     }
 
     /// Product with an integer: one pass over the limbs (the same value and
@@ -270,7 +263,7 @@ impl<const N: usize> Mp<N> {
         if self.is_zero() || k == 0 {
             return Self::ZERO;
         }
-        let mut be = [0u64; BUF];
+        let mut be = [0u64; MAXL + 1];
         let mut carry = 0u128;
         for i in (0..N).rev() {
             let t = u128::from(self.m[i]) * u128::from(k) + carry;
@@ -290,7 +283,7 @@ impl<const N: usize> Mp<N> {
         if k >> 32 != 0 {
             return self.div(Self::from_u64(k));
         }
-        let mut out = [0u64; BUF];
+        let mut out = [0u64; MAXL + 1];
         let mut rem = 0u64;
         for idx in 0..2 * (N + 1) {
             let limb = if idx / 2 < N { self.m[idx / 2] } else { 0 };
@@ -488,21 +481,31 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
     if x.is_zero() || x.exp < -1 {
         return (0, x);
     }
-    let pio2 = pi::<N>().ldexp(-1);
     if x.exp < 2 {
-        // |x| < 4: subtract k * pi/2 at full precision.
+        // |x| < 4: subtract k * pi/2 at full precision. Fall through to
+        // Payne-Hanek on heavy cancellation when `x` fits in 128 bits.
+        let pio2 = pi::<N>().ldexp(-1);
         let k = x.div(pio2).round_i64();
         let r = x.sub(pio2.mul(Mp::from_i64(k)));
-        return ((k & 3) as u8, r);
+        if r.is_zero() || x.exp - r.exp < 30 || x.m[2..].iter().any(|&w| w != 0) {
+            return ((k & 3) as u8, r);
+        }
     }
+    reduce_pio2_exact(x)
+}
+
+/// Exact Payne-Hanek reduction of a 128-bit significand (`x.m[2..] == 0`)
+/// modulo `pi/2` using the 17,280-bit `TWO_OVER_PI_EXT` table.
+pub(crate) fn reduce_pio2_exact<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
     debug_assert!(x.m[2..].iter().all(|&w| w == 0));
+    let pio2 = pi::<N>().ldexp(-1);
     let mant = ((x.m[0] as u128) << 64) | x.m[1] as u128;
-    let w_len = N + 3;
+    let w_len = N + 4;
     let bit_start = (x.exp - 130).max(0) as usize;
     let word_idx = bit_start >> 6;
     let bit_sh = (bit_start & 63) as u32;
     // Window of 2/pi bits [bit_start, bit_start + 64 w_len), big-endian words.
-    let mut w = [0u64; MAXL + 3];
+    let mut w = [0u64; MAXL + 4];
     for (i, slot) in w.iter_mut().take(w_len).enumerate() {
         let a = TWO_OVER_PI_EXT.get(word_idx + i).copied().unwrap_or(0);
         let b = TWO_OVER_PI_EXT.get(word_idx + i + 1).copied().unwrap_or(0);
@@ -515,7 +518,7 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
     // prod = mant * W, little-endian limbs (w_len + 2).
     let m_lo = mant as u64 as u128;
     let m_hi = mant >> 64;
-    let mut prod = [0u64; MAXL + 5];
+    let mut prod = [0u64; MAXL + 6];
     for i in 0..w_len {
         let wi = w[w_len - 1 - i] as u128;
         let p0 = wi * m_lo + prod[i] as u128;
@@ -532,7 +535,7 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
         }
     }
     // Weight of prod bit 0 is 2^(exp - 127 - bit_start - 64 w_len); unit bit position:
-    let unit_pos = bit_start + 64 * w_len + 127 - x.exp as usize;
+    let unit_pos = (bit_start as i32 + 64 * w_len as i32 + 127 - x.exp) as usize;
     let total = 64 * (w_len + 2);
     let bit = |pos: usize| -> u64 {
         if pos >= total {
@@ -544,18 +547,10 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
     // 64-bit slice whose MSB is at bit position `top`.
     let slice = |top: usize| -> u64 {
         let lo = top as isize - 63;
-        let (wi, bi) = if lo >= 0 {
-            ((lo as usize) >> 6, (lo as usize) & 63)
-        } else {
-            (0, 0)
-        };
         if lo < 0 {
-            let mut v = 0u64;
-            for b in (0..=top).rev() {
-                v = (v << 1) | bit(b);
-            }
-            return v << (63 - top);
+            return prod[0] << (63 - top);
         }
+        let (wi, bi) = ((lo as usize) >> 6, (lo as usize) & 63);
         let a = if wi < w_len + 2 { prod[wi] } else { 0 };
         let b = if wi + 1 < w_len + 2 { prod[wi + 1] } else { 0 };
         if bi == 0 {
@@ -565,8 +560,10 @@ pub(crate) fn reduce_pio2<const N: usize>(x: Mp<N>) -> (u8, Mp<N>) {
         }
     };
     let mut q = ((bit(unit_pos + 1) << 1) | bit(unit_pos)) as u8;
-    let flen = N + 1;
-    let mut frac = [0u64; MAXL + 1];
+    // Extract 64 * (N + 3) fractional bits (384 for N = 3, 704 for N = 8):
+    // retains full N-limb precision even after 192 bits of cancellation.
+    let flen = N + 3;
+    let mut frac = [0u64; MAXL + 3];
     for (k, slot) in frac.iter_mut().take(flen).enumerate() {
         *slot = slice(unit_pos - 1 - 64 * k);
     }

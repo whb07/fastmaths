@@ -10,14 +10,11 @@ pub(crate) mod libm;
 pub(crate) mod mp;
 pub(crate) mod special;
 mod tables;
-#[cfg(all(
-    test,
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(test)]
 pub(crate) mod test_support;
 
-use super::arch::Rounding;
+use super::arch::{Rounding, rounding_mode};
+use super::utils::{overflow as raise_overflow_f64, raise_inexact, raise_underflow};
 use core::cmp::Ordering;
 
 /// `1/3` rounded to 192 bits.
@@ -129,6 +126,39 @@ impl ExtFloat {
     }
 
     #[inline(always)]
+    pub const fn with_sign(mut self, sign: bool) -> Self {
+        self.sign = sign;
+        self
+    }
+
+    #[inline(always)]
+    pub const fn is_pow2(self) -> bool {
+        self.hi == (1u128 << 127) && self.lo == 0
+    }
+
+    /// Whether `self` is an exact integer (zero, or all bits below `2^0` are zero).
+    #[inline(always)]
+    pub const fn is_int(self) -> bool {
+        if self.is_zero() {
+            return true;
+        }
+        if self.exp < 0 {
+            return false;
+        }
+        if self.exp < 127 {
+            let frac_hi = (1u128 << (127 - self.exp as u32)) - 1;
+            (self.hi & frac_hi) == 0 && self.lo == 0
+        } else if self.exp == 127 {
+            self.lo == 0
+        } else if self.exp < 191 {
+            let frac_lo = (1u64 << (191 - self.exp as u32)) - 1;
+            (self.lo & frac_lo) == 0
+        } else {
+            true
+        }
+    }
+
+    #[inline(always)]
     pub const fn ldexp(mut self, k: i32) -> Self {
         if !self.is_zero() {
             self.exp += k;
@@ -227,17 +257,27 @@ impl ExtFloat {
     }
 
     /// Normalize `(hi, lo)` with optional extra `guard` bit (at weight 2^-1 below `lo`)
-    /// and `sticky` flag into a 192-bit normalized `ExtFloat` (round-to-nearest-even).
+    /// Normalize and round a 192-bit significand `(hi, lo)` with `guard`, `round`,
+    /// and `sticky` bits into a 192-bit normalized `ExtFloat` (round-to-nearest-even).
     #[inline(always)]
-    fn normalize_round(
+    fn normalize_round_grs(
         sign: bool,
         mut exp: i32,
         mut hi: u128,
         mut lo: u64,
         guard: bool,
+        round: bool,
         sticky: bool,
     ) -> Self {
         if hi == 0 && lo == 0 {
+            if guard {
+                return Self {
+                    sign,
+                    exp: exp - 192,
+                    hi: 1u128 << 127,
+                    lo: 0,
+                };
+            }
             return Self::ZERO;
         }
         let lz = if hi != 0 {
@@ -245,7 +285,14 @@ impl ExtFloat {
         } else {
             128 + lo.leading_zeros()
         };
-        if lz > 0 {
+        let (eff_guard, eff_sticky) = if lz == 0 {
+            (guard, round || sticky)
+        } else if lz == 1 {
+            exp -= 1;
+            hi = (hi << 1) | ((lo >> 63) as u128);
+            lo = (lo << 1) | u64::from(guard);
+            (round, sticky)
+        } else {
             exp -= lz as i32;
             if lz < 64 {
                 hi = (hi << lz) | ((lo >> (64 - lz)) as u128);
@@ -263,9 +310,9 @@ impl ExtFloat {
                 lo = 0;
             }
             return Self { sign, exp, hi, lo };
-        }
-        // Already normalized (bit 127 of hi is set): round to nearest even using (guard, sticky).
-        if guard && (sticky || (lo & 1) != 0) {
+        };
+        // Normalized (bit 127 of hi is set): round to nearest even using (eff_guard, eff_sticky).
+        if eff_guard && (eff_sticky || (lo & 1) != 0) {
             let (new_lo, c1) = lo.overflowing_add(1);
             lo = new_lo;
             if c1 {
@@ -280,6 +327,12 @@ impl ExtFloat {
             }
         }
         Self { sign, exp, hi, lo }
+    }
+
+    /// Normalize and round a 192-bit significand `(hi, lo)` with `guard` and `sticky`.
+    #[inline(always)]
+    fn normalize_round(sign: bool, exp: i32, hi: u128, lo: u64, guard: bool, sticky: bool) -> Self {
+        Self::normalize_round_grs(sign, exp, hi, lo, guard, false, sticky)
     }
 
     /// `self` plus a term of sign `negative` 2^-180 below its leading bit:
@@ -320,14 +373,16 @@ impl ExtFloat {
         } else {
             (rhs, self)
         };
-        let diff = (a.exp - b.exp) as u32;
+        let diff = i64::from(a.exp) - i64::from(b.exp);
         if diff >= 195 {
             return a;
         }
-        // Right-shift b by `diff`, capturing (b_hi, b_lo, guard, sticky).
-        let (b_hi, b_lo, guard, sticky) = shr_192(b.hi, b.lo, diff);
+        let diff = diff as u32;
+        // Right-shift b by `diff`, capturing (b_hi, b_lo, guard, round, sticky).
+        let (b_hi, b_lo, guard, round, sticky_lo) = shr_192_grs(b.hi, b.lo, diff);
 
         if a.sign == b.sign {
+            let sticky = round || sticky_lo;
             let (lo, c0) = a.lo.overflowing_add(b_lo);
             let (hi1, c1) = a.hi.overflowing_add(b_hi);
             let (hi, c2) = hi1.overflowing_add(c0 as u128);
@@ -342,15 +397,23 @@ impl ExtFloat {
                 Self::normalize_round(a.sign, a.exp, hi, lo, guard, sticky)
             }
         } else {
-            // Subtract: |a| >= |b| -> borrow into (guard, sticky) when guard || sticky.
-            let sub_borrow = guard || sticky;
+            // Subtract: |a| >= |b| -> borrow into (guard, round, sticky_lo).
+            let sub_borrow = guard || round || sticky_lo;
             let (lo1, b0) = a.lo.overflowing_sub(b_lo);
             let (lo, b1) = lo1.overflowing_sub(sub_borrow as u64);
             let (hi1, _) = a.hi.overflowing_sub(b_hi);
             let hi = hi1.wrapping_sub((b0 as u128) + (b1 as u128));
-            // Remainder after borrowing 1 from lo is (1 - 0.5*guard - eps*sticky).
-            let res_guard = if sticky { !guard } else { guard };
-            Self::normalize_round(a.sign, a.exp, hi, lo, res_guard, sticky)
+            // Remainder after borrowing 1 from lo is 1 - (0.5*guard + 0.25*round + eps*sticky_lo).
+            let (res_g, res_r, res_s) = if !sub_borrow {
+                (false, false, false)
+            } else if sticky_lo {
+                (!guard, !round, true)
+            } else if round {
+                (!guard, true, false)
+            } else {
+                (true, false, false)
+            };
+            Self::normalize_round_grs(a.sign, a.exp, hi, lo, res_g, res_r, res_s)
         }
     }
 
@@ -417,18 +480,15 @@ impl ExtFloat {
             hi: self.hi,
             lo: self.lo,
         };
-        // ~2^255 / hi in (2^127, 2^128]: 1 / x scaled by 2^128 (saturated
+        // ~2^255 / hi in [2^127, 2^128): 1 / x scaled by 2^128 (saturated
         // for x = 1, which the Newton step absorbs).
         let seed = recip_u128(self.hi);
-        let mut r = if seed >> 127 != 0 {
-            Self {
-                sign: false,
-                exp: -1,
-                hi: seed,
-                lo: 0,
-            }
-        } else {
-            Self::ONE
+        debug_assert!(seed >> 127 != 0);
+        let mut r = Self {
+            sign: false,
+            exp: -1,
+            hi: seed,
+            lo: 0,
         };
         r = r.mul(Self::TWO.sub(x.mul(r)));
         r.sign = self.sign;
@@ -498,9 +558,10 @@ impl ExtFloat {
     /// than [`Self::div_u64`]), for the terms of the series.
     #[inline]
     pub fn div_small(self, k: u64) -> Self {
-        match RECIPROCALS.get(k as usize) {
-            Some(&inv) if k != 0 => self.mul(inv),
-            _ => self.div_u64(k),
+        if (1..RECIPROCALS.len() as u64).contains(&k) {
+            self.mul(RECIPROCALS[k as usize])
+        } else {
+            self.div_u64(k)
         }
     }
 
@@ -599,83 +660,90 @@ impl ExtFloat {
         r
     }
 
-    /// Nearest integer to `self` (ties to even) as `i64` for `|self| < 2^60`,
-    /// returning `(k, self - k)`.
-    pub fn round_nearest_i64(self) -> (i64, Self) {
-        let shifted = self.add(if self.sign {
+    /// Nearest integer to `self` (ties away from zero) as `i64` for `|self| < 2^60`.
+    pub fn round_i64(self) -> i64 {
+        self.add(if self.sign {
             Self::HALF.neg()
         } else {
             Self::HALF
-        });
-        let f = shifted.trunc_to_i64();
-        (f, self.sub(Self::from_i64(f)))
+        })
+        .trunc_to_i64()
     }
 
-    /// `self` truncated to an integer, as `i64` for `|self| < 2^63`; for
-    /// `2^63 <= |self| < 2^128` the low 64 bits of that integer in two's
-    /// complement (callers that only want its parity).
+    /// Truncate `self` to `i64` (caller guarantees `|self| < 2^62`).
     pub fn trunc_to_i64(self) -> i64 {
         if self.is_zero() || self.exp < 0 {
             return 0;
         }
         let shift = 127 - (self.exp as u32);
         let mag = (self.hi >> shift) as i64;
-        if self.sign { mag.wrapping_neg() } else { mag }
+        if self.sign { -mag } else { mag }
     }
+
+    /// Whether `self` truncated to an integer is odd, at any magnitude: the
+    /// bit worth one, if the significand reaches down to it.
+    pub fn trunc_is_odd(self) -> bool {
+        match self.exp {
+            0..=127 => (self.hi >> (127 - self.exp)) & 1 != 0,
+            128..=191 => (self.lo >> (191 - self.exp)) & 1 != 0,
+            _ => false,
+        }
+    }
+}
+
+/// Right-shift a 192-bit integer `(hi, lo)` by `shift` bits (`0 <= shift <= 194`),
+/// returning `(new_hi, new_lo, guard_bit, round_bit, sticky_bit)`.
+#[inline(always)]
+fn shr_192_grs(hi: u128, lo: u64, shift: u32) -> (u128, u64, bool, bool, bool) {
+    if shift == 0 {
+        return (hi, lo, false, false, false);
+    }
+    let (new_hi, new_lo) = if shift < 64 {
+        (hi >> shift, ((hi as u64) << (64 - shift)) | (lo >> shift))
+    } else if shift == 64 {
+        (hi >> 64, hi as u64)
+    } else if shift < 128 {
+        (hi >> shift, (hi >> (shift - 64)) as u64)
+    } else if shift < 192 {
+        (0, (hi >> (shift - 64)) as u64)
+    } else {
+        (0, 0)
+    };
+    let bit = |pos: u32| -> bool {
+        if pos < 64 {
+            ((lo >> pos) & 1) != 0
+        } else if pos < 192 {
+            ((hi >> (pos - 64)) & 1) != 0
+        } else {
+            false
+        }
+    };
+    let any_below = |n: u32| -> bool {
+        if n == 0 {
+            false
+        } else if n < 64 {
+            (lo & ((1u64 << n) - 1)) != 0
+        } else if n == 64 {
+            lo != 0
+        } else if n < 192 {
+            let s = n - 64;
+            (hi & ((1u128 << s) - 1)) != 0 || lo != 0
+        } else {
+            hi != 0 || lo != 0
+        }
+    };
+    let guard = bit(shift - 1);
+    let round = shift >= 2 && bit(shift - 2);
+    let sticky = shift >= 3 && any_below(shift - 2);
+    (new_hi, new_lo, guard, round, sticky)
 }
 
 /// Right-shift a 192-bit integer `(hi, lo)` by `shift` bits (`0 <= shift <= 194`),
 /// returning `(new_hi, new_lo, guard_bit, sticky_bit)`.
 #[inline(always)]
 fn shr_192(hi: u128, lo: u64, shift: u32) -> (u128, u64, bool, bool) {
-    if shift == 0 {
-        return (hi, lo, false, false);
-    }
-    if shift < 64 {
-        let new_hi = hi >> shift;
-        let new_lo = ((hi as u64) << (64 - shift)) | (lo >> shift);
-        let guard = ((lo >> (shift - 1)) & 1) != 0;
-        let mask = if shift == 1 {
-            0
-        } else {
-            (1u64 << (shift - 1)) - 1
-        };
-        let sticky = (lo & mask) != 0;
-        (new_hi, new_lo, guard, sticky)
-    } else if shift == 64 {
-        let new_hi = hi >> 64;
-        let new_lo = hi as u64;
-        let guard = (lo >> 63) != 0;
-        let sticky = (lo & ((1u64 << 63) - 1)) != 0;
-        (new_hi, new_lo, guard, sticky)
-    } else if shift < 128 {
-        let s = shift - 64;
-        let new_hi = hi >> shift;
-        let new_lo = (hi >> s) as u64;
-        let guard = ((hi >> (s - 1)) & 1) != 0;
-        let mask = if s == 1 { 0 } else { (1u128 << (s - 1)) - 1 };
-        let sticky = (hi & mask) != 0 || lo != 0;
-        (new_hi, new_lo, guard, sticky)
-    } else if shift == 128 {
-        let new_hi = 0;
-        let new_lo = (hi >> 64) as u64;
-        let guard = ((hi >> 63) & 1) != 0;
-        let sticky = (hi & ((1u128 << 63) - 1)) != 0 || lo != 0;
-        (new_hi, new_lo, guard, sticky)
-    } else if shift < 192 {
-        let s = shift - 128;
-        let new_hi = 0;
-        let new_lo = (hi >> (64 + s)) as u64;
-        let guard = ((hi >> (63 + s)) & 1) != 0;
-        let sticky = (hi & ((1u128 << (63 + s)) - 1)) != 0 || lo != 0;
-        (new_hi, new_lo, guard, sticky)
-    } else if shift == 192 {
-        let guard = (hi >> 127) != 0;
-        let sticky = (hi & ((1u128 << 127) - 1)) != 0 || lo != 0;
-        (0, 0, guard, sticky)
-    } else {
-        (0, 0, false, hi != 0 || lo != 0)
-    }
+    let (new_hi, new_lo, guard, round, sticky) = shr_192_grs(hi, lo, shift);
+    (new_hi, new_lo, guard, round || sticky)
 }
 
 #[inline(always)]
@@ -707,9 +775,10 @@ pub(crate) fn round_ext_to_ieee(
     min_exp: i32,
     max_exp: i32,
     mode: Rounding,
+    force_inexact: bool,
 ) -> (u128, i32, bool, bool, bool) {
     if v.is_zero() {
-        return (0, 0, false, false, false);
+        return (0, 0, false, force_inexact, force_inexact);
     }
     let exp = v.exp;
     if exp > max_exp {
@@ -720,7 +789,7 @@ pub(crate) fn round_ext_to_ieee(
     // Normal: shift = 192 - prec.
     // Subnormal (exp < min_exp): extra shift = min_exp - exp.
     let subnormal_shift = if exp < min_exp {
-        (min_exp - exp) as u32
+        (i64::from(min_exp) - i64::from(exp)).min(256) as u32
     } else {
         0
     };
@@ -735,14 +804,13 @@ pub(crate) fn round_ext_to_ieee(
     let (sh_hi, sh_lo, guard, sticky) = shr_192(v.hi, v.lo, total_shift);
     // For prec <= 128, result fits in u128: low 128 bits of (sh_hi, sh_lo).
     let mut sig = ((sh_hi as u64) as u128) << 64 | (sh_lo as u128);
-    let inexact = guard || sticky;
+    let round_inexact = guard || sticky;
+    let inexact = round_inexact || force_inexact;
 
-    let round_up = if inexact {
+    let round_up = if round_inexact {
         match mode {
             Rounding::Nearest => guard && (sticky || (sig & 1) != 0),
-            Rounding::Down => v.sign,
-            Rounding::Up => !v.sign,
-            Rounding::TowardZero => false,
+            _ => mode.rounds_away(v.sign),
         }
     } else {
         false
@@ -758,7 +826,7 @@ pub(crate) fn round_ext_to_ieee(
         // x86 detects tininess after rounding (to `prec` bits with an unbounded
         // exponent range); other targets (AArch64, soft-fp) before rounding.
         let tiny = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-            !(exp == min_exp - 1 && rounds_up_to_power_of_two(v, prec, mode))
+            !(rounded_to_normal && exp == min_exp - 1 && rounds_up_to_power_of_two(v, prec, mode))
         } else {
             true
         };
@@ -792,11 +860,269 @@ fn rounds_up_to_power_of_two(v: ExtFloat, prec: u32, mode: Rounding) -> bool {
     }
     match mode {
         Rounding::Nearest => guard,
-        Rounding::Down => v.sign,
-        Rounding::Up => !v.sign,
-        Rounding::TowardZero => false,
+        _ => mode.rounds_away(v.sign),
     }
 }
+
+/// Round a finite nonzero `ExtFloat` to `f64`, honoring the active IEEE 754
+/// rounding mode and exception flags.
+pub(crate) fn ext_to_f64(v: ExtFloat) -> f64 {
+    let neg = v.sign;
+    let (sig, biased, ovf, unf, inexact) =
+        round_ext_to_ieee(v, 53, -1022, 1023, rounding_mode(), false);
+    if ovf {
+        return raise_overflow_f64(neg);
+    }
+    if unf {
+        raise_underflow();
+    } else if inexact {
+        raise_inexact();
+    }
+    let sbit = if neg { 1u64 << 63 } else { 0 };
+    f64::from_bits(sbit | ((biased as u64) << 52) | ((sig as u64) & ((1u64 << 52) - 1)))
+}
+
+/// Round a finite nonzero `ExtFloat` to `f32`, honoring the active IEEE 754
+/// rounding mode and exception flags.
+pub(crate) fn ext_to_f32(v: ExtFloat) -> f32 {
+    let neg = v.sign;
+    let mode = rounding_mode();
+    let (sig, biased, ovf, unf, inexact) = round_ext_to_ieee(v, 24, -126, 127, mode, false);
+    if ovf {
+        let _ = raise_overflow_f64(neg);
+        return if mode.rounds_inward(neg) {
+            if neg { -f32::MAX } else { f32::MAX }
+        } else if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    if unf {
+        raise_underflow();
+    } else if inexact {
+        raise_inexact();
+    }
+    let sbit = if neg { 1u32 << 31 } else { 0 };
+    f32::from_bits(sbit | ((biased as u32) << 23) | ((sig as u32) & 0x007f_ffff))
+}
+
+/// Shared exact IEEE 754 arithmetic, assignment, `Default`, and `From` trait
+/// implementations for `F80` and `F128`.
+macro_rules! ext_float_ops {
+    ($T:ident) => {
+        impl core::ops::Add for $T {
+            type Output = Self;
+            fn add(self, rhs: Self) -> Self {
+                if self.is_nan() || rhs.is_nan() {
+                    return Self::nan2(self, rhs);
+                }
+                if self.is_infinite() || rhs.is_infinite() {
+                    if self.is_infinite()
+                        && rhs.is_infinite()
+                        && self.is_sign_negative() != rhs.is_sign_negative()
+                    {
+                        return Self::domain_nan();
+                    }
+                    return if self.is_infinite() { self } else { rhs };
+                }
+                if self.is_zero() && rhs.is_zero() {
+                    let neg = if self.is_sign_negative() == rhs.is_sign_negative() {
+                        self.is_sign_negative()
+                    } else {
+                        $crate::math::arch::rounding_mode() == $crate::math::arch::Rounding::Down
+                    };
+                    return if neg { Self::NEG_ZERO } else { Self::ZERO };
+                }
+                let s = self.to_ext().add_exact_sticky(rhs.to_ext());
+                if s.is_zero() {
+                    return if $crate::math::arch::rounding_mode()
+                        == $crate::math::arch::Rounding::Down
+                    {
+                        Self::NEG_ZERO
+                    } else {
+                        Self::ZERO
+                    };
+                }
+                Self::from_ext_rounded(s, false)
+            }
+        }
+
+        impl core::ops::Sub for $T {
+            type Output = Self;
+            #[inline]
+            fn sub(self, rhs: Self) -> Self {
+                if self.is_nan() || rhs.is_nan() {
+                    return Self::nan2(self, rhs);
+                }
+                self + (-rhs)
+            }
+        }
+
+        impl core::ops::Mul for $T {
+            type Output = Self;
+            fn mul(self, rhs: Self) -> Self {
+                if self.is_nan() || rhs.is_nan() {
+                    return Self::nan2(self, rhs);
+                }
+                let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
+                if self.is_infinite() || rhs.is_infinite() {
+                    if self.is_zero() || rhs.is_zero() {
+                        return Self::domain_nan();
+                    }
+                    return if neg {
+                        Self::NEG_INFINITY
+                    } else {
+                        Self::INFINITY
+                    };
+                }
+                if self.is_zero() || rhs.is_zero() {
+                    return if neg { Self::NEG_ZERO } else { Self::ZERO };
+                }
+                let a = self.to_ext();
+                let b = rhs.to_ext();
+                let prod_ext =
+                    $crate::math::ext::Wide::product(neg, a.exp, a.hi, b.exp, b.hi).to_ext_jam();
+                Self::from_ext_rounded(prod_ext, false)
+            }
+        }
+
+        impl core::ops::Div for $T {
+            type Output = Self;
+            fn div(self, rhs: Self) -> Self {
+                if self.is_nan() || rhs.is_nan() {
+                    return Self::nan2(self, rhs);
+                }
+                let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
+                if self.is_infinite() {
+                    if rhs.is_infinite() {
+                        return Self::domain_nan();
+                    }
+                    return if neg {
+                        Self::NEG_INFINITY
+                    } else {
+                        Self::INFINITY
+                    };
+                }
+                if rhs.is_infinite() {
+                    return if neg { Self::NEG_ZERO } else { Self::ZERO };
+                }
+                if rhs.is_zero() {
+                    if self.is_zero() {
+                        return Self::domain_nan();
+                    }
+                    return Self::div_by_zero(neg);
+                }
+                if self.is_zero() {
+                    return if neg { Self::NEG_ZERO } else { Self::ZERO };
+                }
+                let a = self.to_ext();
+                let b = rhs.to_ext();
+                let (q, adj, inexact) = $crate::math::ext::div_sig(a.hi, b.hi);
+                let q_ext = $crate::math::ext::ExtFloat {
+                    sign: neg,
+                    exp: a.exp - b.exp + adj,
+                    hi: q,
+                    lo: u64::from(inexact),
+                };
+                Self::from_ext_rounded(q_ext, false)
+            }
+        }
+
+        impl core::ops::Rem for $T {
+            type Output = Self;
+            #[inline]
+            fn rem(self, rhs: Self) -> Self {
+                $crate::math::ext::libm::fmod(self, rhs)
+            }
+        }
+
+        impl core::ops::AddAssign for $T {
+            #[inline]
+            fn add_assign(&mut self, rhs: Self) {
+                *self = *self + rhs;
+            }
+        }
+
+        impl core::ops::SubAssign for $T {
+            #[inline]
+            fn sub_assign(&mut self, rhs: Self) {
+                *self = *self - rhs;
+            }
+        }
+
+        impl core::ops::MulAssign for $T {
+            #[inline]
+            fn mul_assign(&mut self, rhs: Self) {
+                *self = *self * rhs;
+            }
+        }
+
+        impl core::ops::DivAssign for $T {
+            #[inline]
+            fn div_assign(&mut self, rhs: Self) {
+                *self = *self / rhs;
+            }
+        }
+
+        impl core::ops::RemAssign for $T {
+            #[inline]
+            fn rem_assign(&mut self, rhs: Self) {
+                *self = *self % rhs;
+            }
+        }
+
+        impl Default for $T {
+            #[inline(always)]
+            fn default() -> Self {
+                Self::ZERO
+            }
+        }
+
+        impl From<f32> for $T {
+            #[inline]
+            fn from(v: f32) -> Self {
+                Self::from_f32(v)
+            }
+        }
+
+        impl From<f64> for $T {
+            #[inline]
+            fn from(v: f64) -> Self {
+                Self::from_f64(v)
+            }
+        }
+
+        impl From<i32> for $T {
+            #[inline]
+            fn from(v: i32) -> Self {
+                Self::from_i64(i64::from(v))
+            }
+        }
+
+        impl From<u32> for $T {
+            #[inline]
+            fn from(v: u32) -> Self {
+                Self::from_u64(u64::from(v))
+            }
+        }
+
+        impl From<i64> for $T {
+            #[inline]
+            fn from(v: i64) -> Self {
+                Self::from_i64(v)
+            }
+        }
+
+        impl From<u64> for $T {
+            #[inline]
+            fn from(v: u64) -> Self {
+                Self::from_u64(v)
+            }
+        }
+    };
+}
+pub(crate) use ext_float_ops;
 
 // ---- Exact integer kernels for correctly rounded F80 / F128 arithmetic ----
 
@@ -1036,7 +1362,13 @@ pub(crate) fn div_sig(a: u128, b: u128) -> (u128, i32, bool) {
     let (adj, nh, nl, mut q) = if a >= b {
         (0, a >> 1, a << 127, ph)
     } else {
-        (-1, a, 0u128, (ph << 1) | (pl >> 127))
+        // Clamp if ph >= 2^127 (can happen when a == b - 1 so a * v >= 2^255).
+        let q0 = if ph >> 127 != 0 {
+            u128::MAX
+        } else {
+            (ph << 1) | (pl >> 127)
+        };
+        (-1, a, 0u128, q0)
     };
     // Signed 256-bit remainder r = N - q*b, then fix q by a few units.
     let (qh, ql) = mul_128x128(q, b);
@@ -1227,5 +1559,78 @@ pub(crate) fn exact_cbrt_candidate(x: ExtFloat, r: ExtFloat, prec: u32) -> Optio
         Some(c)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn ext_float_engine_regressions() {
+        // 1.0 - (1 - 2^-192) = 2^-192 (used to drop to ZERO before GRS fix).
+        let just_below_one = ExtFloat {
+            sign: false,
+            exp: -1,
+            hi: u128::MAX,
+            lo: u64::MAX,
+        };
+        let d = ExtFloat::ONE.sub(just_below_one);
+        assert!(!d.is_zero());
+        assert!(!d.sign);
+        assert_eq!(d.exp, -192);
+        assert_eq!(d.hi, 1u128 << 127);
+        assert_eq!(d.lo, 0);
+
+        // lz == 1 subtraction RNE with guard + round + sticky:
+        // a = 1.0, b = (1 + 2^-191) * 2^-2 = 0.25 + 2^-193 -> diff = 2,
+        // exact a - b = 0.75 - 2^-193 = (1.5 - 2^-192) * 2^-1.
+        // Normalized to exp = -1: mantissa is 1.5 - 2^-192 (exact tie at bit -192,
+        // below bit -191 = LSB), so RNE ties-to-even rounds to 1.5 * 2^-1 = 0.75!
+        let b_tie = ExtFloat {
+            sign: false,
+            exp: -2,
+            hi: 1u128 << 127,
+            lo: 1,
+        };
+        let r_tie = ExtFloat::ONE.sub(b_tie);
+        assert_eq!(r_tie.exp, -1);
+        assert_eq!(r_tie.hi, 3u128 << 126);
+        assert_eq!(r_tie.lo, 0);
+
+        // With an odd LSB (a = 1 + 2^-190 = 1 + 2*ulp(1), wait: at exp = -1, LSB is 2^-192):
+        // a = 1 + 2^-191 (odd after shift-left-by-1? Wait: a - b = 0.75 + 2^-191 - 2^-193):
+        // Let a = 1 + 2^-191 (lo = 1), b = 0.25 + 2^-193 (b_tie):
+        // a - b = (1.5 + 2^-190 - 2^-192) * 2^-1 -> normalized at exp = -1:
+        // hi = 3<<126, lo = 1 (LSB weight 2^-191 at exp=-1 -> 2^-192 in value),
+        // exact minus 2^-193 is midpoint between lo=1 and lo=2, so RNE rounds to EVEN (lo = 2? no,
+        // 1 + 2^-191 - (0.25 + 2^-193) = 0.75 + 3 * 2^-193 = (1.5 + 3 * 2^-192) * 2^-1:
+        // at exp = -1, 1 ULP is 2^-192! Wait: 3 * 2^-192 * 2^-1 = 1.5 ULP -> midpoint between lo=1 and lo=2 -> rounds to even lo=2!).
+        let a_odd = ExtFloat {
+            sign: false,
+            exp: 0,
+            hi: 1u128 << 127,
+            lo: 1,
+        };
+        let r_odd = a_odd.sub(b_tie);
+        assert_eq!(r_odd.exp, -1);
+        assert_eq!(r_odd.hi, 3u128 << 126);
+        assert_eq!(r_odd.lo, 2);
+
+        // div_sig(b - 1, b) must terminate and satisfy q*b <= 2^128*(b-1) < (q+1)*b
+        // (for 2^127 < b < 2^128, floor(2^128*(b-1)/b) = 2^128 - 2 = u128::MAX - 1).
+        for b in [(1u128 << 127) | 1, (1u128 << 127) + 12345, u128::MAX] {
+            let (q, adj, inexact) = div_sig(b - 1, b);
+            assert_eq!(q, u128::MAX - 1);
+            assert_eq!(adj, -1);
+            assert!(inexact);
+        }
+
+        // div_small with k >= 2^32 must not truncate k on 32-bit targets.
+        let big_k = 1u64 << 32;
+        let q = ExtFloat::from_u64(big_k).div_small(big_k);
+        assert_eq!(q.exp, 0);
+        assert_eq!(q.hi, 1u128 << 127);
+        assert_eq!(q.lo, 0);
     }
 }

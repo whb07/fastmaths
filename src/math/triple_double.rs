@@ -5,7 +5,7 @@
 use super::trig::reduce_ph_frac_td;
 
 /// `pi / 64` in triple-double (~159 bits).
-pub(super) const PI_OVER_64_TD: Td = (
+const PI_OVER_64_TD: Td = (
     f64::from_bits(0x3fa9_21fb_5444_2d18),
     f64::from_bits(0x3c41_a626_3314_5c07),
     f64::from_bits(0xb8cf_1976_b7ed_8fbc),
@@ -13,11 +13,11 @@ pub(super) const PI_OVER_64_TD: Td = (
 
 pub(super) type Td = (f64, f64, f64);
 
-/// Exact 3-term sum `a + b = s + e1 + e2` in ALL four IEEE 754 rounding modes
-/// (unlike Knuth's `two_sum`, which loses precision in directed rounding when
-/// `|b| < ulp(a)` and `a + b` rounds away from `a`).
+/// 3-term sum `a + b ≈ s + e1 + e2` accurate to ~158 bits in all four IEEE 754
+/// rounding modes (unlike Knuth's `two_sum`, which loses precision in directed
+/// rounding when `|b| < ulp(a)` and `a + b` rounds away from `a`).
 #[inline(always)]
-pub(super) fn td_two_sum(a: f64, b: f64) -> (f64, f64, f64) {
+fn td_two_sum(a: f64, b: f64) -> (f64, f64, f64) {
     let (x, y) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
     let s = x + y;
     let d = s - x;
@@ -31,7 +31,7 @@ pub(super) fn td_two_sum(a: f64, b: f64) -> (f64, f64, f64) {
 }
 
 #[inline(always)]
-pub(super) fn td_renorm(a: f64, b: f64, c: f64) -> Td {
+fn td_renorm(a: f64, b: f64, c: f64) -> Td {
     let (s, e1, e1b) = td_two_sum(a, b);
     let (s2, e2, e2b) = td_two_sum(e1, c + e1b);
     let (h, m, mb) = td_two_sum(s, s2);
@@ -43,22 +43,34 @@ pub(super) fn td_renorm(a: f64, b: f64, c: f64) -> Td {
 pub(super) fn td_add(a: Td, b: Td) -> Td {
     let (s0, e0, e0b) = td_two_sum(a.0, b.0);
     let (s1, e1, e1b) = td_two_sum(a.1, b.1);
-    let (s2, _, _) = td_two_sum(a.2, b.2);
+    let s2 = a.2 + b.2;
     let (t1, e2, e2b) = td_two_sum(s1, e0);
     let t2 = s2 + e1 + e2 + e0b + e1b + e2b;
     td_renorm(s0, t1, t2)
 }
 
 #[inline(always)]
+pub(super) fn td_neg(a: Td) -> Td {
+    (-a.0, -a.1, -a.2)
+}
+
+#[inline(always)]
 pub(super) fn td_sub(a: Td, b: Td) -> Td {
-    td_add(a, (-b.0, -b.1, -b.2))
+    td_add(a, td_neg(b))
 }
 
 /// Exact `a * b - p` for `p = a * b`, used only in cold triple-double paths so
 /// `soft-fma` achieves full ~158-bit precision (unlike `mul_err::<false>`'s 26/27 split).
 #[inline(always)]
-pub(super) fn exact_mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
+fn exact_mul_err<const HW: bool>(a: f64, b: f64, p: f64) -> f64 {
     super::utils::fma_t::<HW>(a, b, -p)
+}
+
+/// Exact product `a * b` of two `f64` values as a `Td`.
+#[inline(always)]
+pub(super) fn td_prod_f64<const HW: bool>(a: f64, b: f64) -> Td {
+    let p = a * b;
+    (p, exact_mul_err::<HW>(a, b, p), 0.0)
 }
 
 #[inline(always)]
@@ -88,9 +100,9 @@ pub(super) fn td_mul_f64<const HW: bool>(a: Td, b: f64) -> Td {
 #[inline(always)]
 pub(super) fn td_div_f64<const HW: bool>(a: Td, b: f64) -> Td {
     let q0 = super::utils::scalar_div(a.0, b);
-    let r1 = td_sub(a, td_mul_f64::<HW>((q0, 0.0, 0.0), b));
+    let r1 = td_sub(a, td_prod_f64::<HW>(q0, b));
     let q1 = super::utils::scalar_div(r1.0, b);
-    let r2 = td_sub(r1, td_mul_f64::<HW>((q1, 0.0, 0.0), b));
+    let r2 = td_sub(r1, td_prod_f64::<HW>(q1, b));
     let q2 = super::utils::scalar_div(r2.0, b);
     td_renorm(q0, q1, q2)
 }
@@ -106,9 +118,9 @@ pub(super) fn td_div<const HW: bool>(a: Td, b: Td) -> Td {
 }
 
 /// `(sin, cos)` of `x + k_shift * pi / 64` in triple-double (about 2^-150
-/// relative) for finite `|x| >= 2^-10`.
-#[cold]
-#[inline(never)]
+/// relative) for finite `|x| >= 2^-10`. Always invoked from cold out-of-line
+/// `#[target_feature(enable = "fma")]` callers when `HW = true`.
+#[inline]
 pub(super) fn sincos_shifted_td<const HW: bool>(x: f64, k_shift: usize) -> (Td, Td) {
     let (k, f_td) = reduce_ph_frac_td(x);
     let k_s = k.wrapping_add(k_shift) & 127;
@@ -120,8 +132,7 @@ pub(super) fn sincos_shifted_td<const HW: bool>(x: f64, k_shift: usize) -> (Td, 
 }
 
 /// `(sin, cos)` of any finite `x` with `|x| >= 2^-30` in triple-double.
-#[cold]
-#[inline(never)]
+#[inline]
 pub(super) fn sincos_td_any<const HW: bool>(x: f64) -> (Td, Td) {
     if x.abs() < f64::from_bits(0x3f50_0000_0000_0000) {
         // |x| < 2^-10: no reduction needed.
@@ -134,12 +145,10 @@ pub(super) fn sincos_td_any<const HW: bool>(x: f64) -> (Td, Td) {
 /// `(sin, cos)` of `r + q * pi/2` for `|r| <= 0.81` from the Taylor series.
 #[inline(always)]
 fn sincos_td_quadrant<const HW: bool>(r: Td, q: usize) -> (Td, Td) {
-    // 18 terms of the series reach 2^-165 at |r| = 0.81; stop earlier once
-    // the terms fall below 2^-160 relative (also avoiding underflow for tiny r).
-    let neg_r2 = {
-        let r2 = td_mul::<HW>(r, r);
-        (-r2.0, -r2.1, -r2.2)
-    };
+    // 18 terms leave the first omitted term (k = 19) below 2^-160 at |r| = 0.81;
+    // stop earlier once terms fall below 2^-160 relative (also avoiding underflow
+    // for tiny r).
+    let neg_r2 = td_neg(td_mul::<HW>(r, r));
     const STOP: f64 = f64::from_bits(0x35f0_0000_0000_0000); // 2^-160
     let mut s_term = r;
     let mut s_sum = r;
@@ -155,11 +164,10 @@ fn sincos_td_quadrant<const HW: bool>(r: Td, q: usize) -> (Td, Td) {
             break;
         }
     }
-    let neg = |v: Td| (-v.0, -v.1, -v.2);
     match q {
         0 => (s_sum, c_sum),
-        1 => (c_sum, neg(s_sum)),
-        2 => (neg(s_sum), neg(c_sum)),
-        _ => (neg(c_sum), s_sum),
+        1 => (c_sum, td_neg(s_sum)),
+        2 => (td_neg(s_sum), td_neg(c_sum)),
+        _ => (td_neg(c_sum), s_sum),
     }
 }

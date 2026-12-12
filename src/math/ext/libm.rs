@@ -139,11 +139,11 @@ macro_rules! format_forwarding {
             $T::from_i64(v)
         }
         #[inline]
-        fn to_ext(self) -> ExtFloat {
+        fn to_ext(self) -> $crate::math::ext::ExtFloat {
             $T::to_ext(self)
         }
         #[inline]
-        fn from_ext_rounded(v: ExtFloat, force_inexact: bool) -> Self {
+        fn from_ext_rounded(v: $crate::math::ext::ExtFloat, force_inexact: bool) -> Self {
             $T::from_ext_rounded(v, force_inexact)
         }
         #[inline]
@@ -235,14 +235,11 @@ pub(crate) fn fdim<T: Format>(x: T, y: T) -> T {
 
 #[inline]
 pub(crate) fn fmax<T: Format>(x: T, y: T) -> T {
-    if x.is_snan() {
-        return x.quiet_nan();
-    }
-    if y.is_snan() {
-        return y.quiet_nan();
+    if x.is_snan() || y.is_snan() || (x.is_nan() && y.is_nan()) {
+        return T::nan2(x, y);
     }
     if x.is_nan() {
-        return if y.is_nan() { x } else { y };
+        return y;
     }
     if y.is_nan() {
         return x;
@@ -259,14 +256,11 @@ pub(crate) fn fmax<T: Format>(x: T, y: T) -> T {
 
 #[inline]
 pub(crate) fn fmin<T: Format>(x: T, y: T) -> T {
-    if x.is_snan() {
-        return x.quiet_nan();
-    }
-    if y.is_snan() {
-        return y.quiet_nan();
+    if x.is_snan() || y.is_snan() || (x.is_nan() && y.is_nan()) {
+        return T::nan2(x, y);
     }
     if x.is_nan() {
-        return if y.is_nan() { x } else { y };
+        return y;
     }
     if y.is_nan() {
         return x;
@@ -367,7 +361,16 @@ pub(crate) fn modf<T: Format>(x: T) -> (T, T) {
 
 // ---- Rounding ----
 
-pub(crate) fn trunc<T: Format>(x: T) -> T {
+#[derive(Clone, Copy)]
+enum IntRound {
+    Trunc,
+    Floor,
+    Ceil,
+    NearestAway,
+    NearestEven,
+}
+
+fn round_to_int<T: Format>(x: T, mode: IntRound) -> T {
     if x.is_nan() {
         return x.quiet_nan();
     }
@@ -375,100 +378,18 @@ pub(crate) fn trunc<T: Format>(x: T) -> T {
         return x;
     }
     let e = x.to_ext();
-    if e.exp < 0 {
-        return copysign(T::ZERO, x);
-    }
     if e.exp >= T::PREC as i32 - 1 {
         return x;
     }
-    let frac_bits = T::PREC - 1 - (e.exp as u32);
-    let mask = (1u128 << frac_bits) - 1;
-    let m = sig::<T>(e);
-    if (m & mask) == 0 {
-        return x;
-    }
-    T::from_parts(e.sign, e.exp, m & !mask)
-}
-
-pub(crate) fn floor<T: Format>(x: T) -> T {
-    round_toward::<T>(x, true)
-}
-
-pub(crate) fn ceil<T: Format>(x: T) -> T {
-    round_toward::<T>(x, false)
-}
-
-/// `x` rounded to an integer toward `-inf` (`down`) or `+inf`, on the
-/// significand: the magnitude grows when the direction is that of the sign.
-fn round_toward<T: Format>(x: T, down: bool) -> T {
-    if x.is_nan() {
-        return x.quiet_nan();
-    }
-    if x.is_zero() || x.is_infinite() {
-        return x;
-    }
-    let e = x.to_ext();
-    let away = e.sign == down;
     if e.exp < 0 {
+        let away = match mode {
+            IntRound::Trunc => false,
+            IntRound::Floor => e.sign,
+            IntRound::Ceil => !e.sign,
+            IntRound::NearestAway => e.exp == -1,
+            IntRound::NearestEven => e.exp == -1 && sig::<T>(e) > 1u128 << (T::PREC - 1),
+        };
         return copysign(if away { T::ONE } else { T::ZERO }, x);
-    }
-    if e.exp >= T::PREC as i32 - 1 {
-        return x;
-    }
-    let mask = (1u128 << (T::PREC - 1 - e.exp as u32)) - 1;
-    let m = sig::<T>(e);
-    if m & mask == 0 {
-        return x;
-    }
-    let t = m & !mask;
-    pack_int::<T>(e, if away { t + mask + 1 } else { t })
-}
-
-pub(crate) fn round<T: Format>(x: T) -> T {
-    if x.is_nan() {
-        return x.quiet_nan();
-    }
-    if x.is_zero() || x.is_infinite() {
-        return x;
-    }
-    let e = x.to_ext();
-    if e.exp < 0 {
-        return if e.exp == -1 {
-            copysign(T::ONE, x)
-        } else {
-            copysign(T::ZERO, x)
-        };
-    }
-    if e.exp >= T::PREC as i32 - 1 {
-        return x;
-    }
-    let frac_bits = T::PREC - 1 - (e.exp as u32);
-    let half = 1u128 << (frac_bits - 1);
-    let mask = (half << 1) - 1;
-    let m = sig::<T>(e);
-    if (m & mask) == 0 {
-        return x;
-    }
-    pack_int::<T>(e, (m + half) & !mask)
-}
-
-fn round_even<T: Format>(x: T) -> T {
-    if x.is_nan() {
-        return x.quiet_nan();
-    }
-    if x.is_zero() || x.is_infinite() {
-        return x;
-    }
-    let e = x.to_ext();
-    if e.exp >= T::PREC as i32 - 1 {
-        return x;
-    }
-    if e.exp < 0 {
-        return if e.exp == -1 && sig::<T>(e) > 1u128 << (T::PREC - 1) {
-            copysign(T::ONE, x)
-        } else {
-            copysign(T::ZERO, x)
-        };
     }
     let frac_bits = T::PREC - 1 - (e.exp as u32);
     let half = 1u128 << (frac_bits - 1);
@@ -478,22 +399,45 @@ fn round_even<T: Format>(x: T) -> T {
     if frac == 0 {
         return x;
     }
+    let base = m & !mask;
     let lsb = 1u128 << frac_bits;
-    let mut base = m & !mask;
-    if frac > half || (frac == half && (base & lsb) != 0) {
-        base += lsb;
-    }
-    pack_int::<T>(e, base)
+    let away = match mode {
+        IntRound::Trunc => false,
+        IntRound::Floor => e.sign,
+        IntRound::Ceil => !e.sign,
+        IntRound::NearestAway => frac >= half,
+        IntRound::NearestEven => frac > half || (frac == half && (base & lsb) != 0),
+    };
+    pack_int::<T>(e, if away { base + lsb } else { base })
+}
+
+pub(crate) fn trunc<T: Format>(x: T) -> T {
+    round_to_int(x, IntRound::Trunc)
+}
+
+pub(crate) fn floor<T: Format>(x: T) -> T {
+    round_to_int(x, IntRound::Floor)
+}
+
+pub(crate) fn ceil<T: Format>(x: T) -> T {
+    round_to_int(x, IntRound::Ceil)
+}
+
+pub(crate) fn round<T: Format>(x: T) -> T {
+    round_to_int(x, IntRound::NearestAway)
 }
 
 #[inline]
 pub(crate) fn nearbyint<T: Format>(x: T) -> T {
-    match rounding_mode() {
-        Rounding::Nearest => round_even(x),
-        Rounding::Down => floor(x),
-        Rounding::Up => ceil(x),
-        Rounding::TowardZero => trunc(x),
-    }
+    round_to_int(
+        x,
+        match rounding_mode() {
+            Rounding::Nearest => IntRound::NearestEven,
+            Rounding::Down => IntRound::Floor,
+            Rounding::Up => IntRound::Ceil,
+            Rounding::TowardZero => IntRound::Trunc,
+        },
+    )
 }
 
 #[inline]
@@ -636,9 +580,10 @@ pub(crate) fn remquo<T: Format>(x: T, y: T) -> (T, i32) {
     if ex.exp >= ey.exp {
         let mut n = ex.exp - ey.exp;
         if n == 0 {
-            let q = rem / my;
-            rem %= my;
-            q_low = (q as u32) & 7;
+            if rem >= my {
+                rem -= my;
+                q_low = 1;
+            }
         } else {
             while n > 0 {
                 let step = n.min(127 - T::PREC as i32);
@@ -765,20 +710,14 @@ pub(crate) fn cbrt<T: Format>(x: T) -> T {
 }
 
 pub(crate) fn hypot<T: Format>(x: T, y: T) -> T {
-    if x.is_snan() {
-        return x.quiet_nan();
-    }
-    if y.is_snan() {
-        return y.quiet_nan();
+    if x.is_snan() || y.is_snan() {
+        return T::nan2(x, y);
     }
     if x.is_infinite() || y.is_infinite() {
         return T::INFINITY;
     }
-    if x.is_nan() {
-        return x;
-    }
-    if y.is_nan() {
-        return y;
+    if x.is_nan() || y.is_nan() {
+        return T::nan2(x, y);
     }
     if x.is_zero() {
         return y.abs();
@@ -845,8 +784,7 @@ pub(crate) fn exp2<T: Format>(x: T) -> T {
         return T::from_ext_rounded(ExtFloat::ONE.nudge(e.sign), true);
     }
     let r = elem::exp2(e);
-    let exact = trunc(x) == x;
-    T::from_ext_rounded(r, !exact)
+    T::from_ext_rounded(r, !e.is_int())
 }
 
 pub(crate) fn exp10<T: Format>(x: T) -> T {
@@ -872,7 +810,7 @@ pub(crate) fn exp10<T: Format>(x: T) -> T {
         return T::underflow(false);
     }
     // Integer exponents: 10^n = 5^n * 2^n formed exactly, then rounded once.
-    if trunc(x) == x && (-60.0..=60.0).contains(&xf) {
+    if (-60.0..=60.0).contains(&xf) && e.is_int() {
         if let Some(r) = exact_int_power(false, 5, 1, xf as i64) {
             return T::from_ext_rounded(r, false);
         }
@@ -949,8 +887,10 @@ pub(crate) fn log2<T: Format>(x: T) -> T {
         return T::INFINITY;
     }
     let e = x.to_ext();
-    let exact = e.hi == (1u128 << 127) && e.lo == 0;
-    T::from_ext_rounded(elem::log2(e), !exact)
+    if e.is_pow2() {
+        return T::from_i64(e.exp as i64);
+    }
+    T::from_ext_rounded(elem::log2(e), true)
 }
 
 pub(crate) fn log10<T: Format>(x: T) -> T {
@@ -969,12 +909,13 @@ pub(crate) fn log10<T: Format>(x: T) -> T {
     if x == T::ONE {
         return T::ZERO;
     }
+    let e = x.to_ext();
     // log10(10^k) = k exactly (10^k = 5^k * 2^k).
-    let (odd, k) = odd_part(x.to_ext());
+    let (odd, k) = odd_part(e);
     if (1..=55).contains(&k) && odd == 5u128.pow(k as u32) {
         return T::from_i64(k);
     }
-    T::from_ext_rounded(elem::log10(x.to_ext()), true)
+    T::from_ext_rounded(elem::log10(e), true)
 }
 
 pub(crate) fn log1p<T: Format>(x: T) -> T {
@@ -1070,7 +1011,10 @@ pub(crate) fn sincos<T: Format>(x: T) -> (T, T) {
     }
     let e = x.to_ext();
     if e.exp < T::SMALL_EXP {
-        return (sin(x), cos(x));
+        return (
+            T::from_ext_rounded(e.nudge(!e.sign), true),
+            T::from_ext_rounded(ExtFloat::ONE.nudge(true), true),
+        );
     }
     let (s, c) = elem::sincos(e);
     (T::from_ext_rounded(s, true), T::from_ext_rounded(c, true))
@@ -1088,14 +1032,11 @@ pub(crate) fn asin<T: Format>(x: T) -> T {
         return T::domain_nan();
     }
     if ax == T::ONE {
-        let mut r = data::PI.ldexp(-1);
-        r.sign = x.is_sign_negative();
-        return T::from_ext_rounded(r, true);
+        return T::from_ext_rounded(data::PI.ldexp(-1).with_sign(x.is_sign_negative()), true);
     }
     let e = x.to_ext();
     if e.exp < T::SMALL_EXP {
-        let v = e.nudge(e.sign);
-        return T::from_ext_rounded(v, true);
+        return T::from_ext_rounded(e.nudge(e.sign), true);
     }
     T::from_ext_rounded(elem::asin(e), true)
 }
@@ -1124,14 +1065,11 @@ pub(crate) fn atan<T: Format>(x: T) -> T {
         return x;
     }
     if x.is_infinite() {
-        let mut r = data::PI.ldexp(-1);
-        r.sign = x.is_sign_negative();
-        return T::from_ext_rounded(r, true);
+        return T::from_ext_rounded(data::PI.ldexp(-1).with_sign(x.is_sign_negative()), true);
     }
     let e = x.to_ext();
     if e.exp < T::SMALL_EXP {
-        let v = e.nudge(!e.sign);
-        return T::from_ext_rounded(v, true);
+        return T::from_ext_rounded(e.nudge(!e.sign), true);
     }
     T::from_ext_rounded(elem::atan(e), true)
 }
@@ -1144,45 +1082,36 @@ pub(crate) fn atan2<T: Format>(y: T, x: T) -> T {
     let neg_x = x.is_sign_negative();
     if y.is_zero() {
         return if neg_x {
-            let mut r = data::PI;
-            r.sign = neg_y;
-            T::from_ext_rounded(r, true)
+            T::from_ext_rounded(data::PI.with_sign(neg_y), true)
         } else {
             y
         };
     }
     if x.is_zero() {
-        let mut r = data::PI.ldexp(-1);
-        r.sign = neg_y;
-        return T::from_ext_rounded(r, true);
+        return T::from_ext_rounded(data::PI.ldexp(-1).with_sign(neg_y), true);
     }
     if x.is_infinite() {
         if y.is_infinite() {
-            let mut r = if neg_x {
+            let r = if neg_x {
                 data::PI.mul_u64(3).ldexp(-2)
             } else {
                 data::PI.ldexp(-2)
             };
-            r.sign = neg_y;
-            return T::from_ext_rounded(r, true);
+            return T::from_ext_rounded(r.with_sign(neg_y), true);
         }
         return if neg_x {
-            let mut r = data::PI;
-            r.sign = neg_y;
-            T::from_ext_rounded(r, true)
+            T::from_ext_rounded(data::PI.with_sign(neg_y), true)
         } else {
             copysign(T::ZERO, y)
         };
     }
     if y.is_infinite() {
-        let mut r = data::PI.ldexp(-1);
-        r.sign = neg_y;
-        return T::from_ext_rounded(r, true);
+        return T::from_ext_rounded(data::PI.ldexp(-1).with_sign(neg_y), true);
     }
     let (ye, xe) = (y.to_ext(), x.to_ext());
-    if !neg_x && ye.exp - xe.exp < T::SMALL_EXP - 1 {
-        // atan(q) = q - q^3/3 + ...: the quotient, strictly inward (so a tiny
-        // result underflows like `atan`'s).
+    if !neg_x && ye.exp - xe.exp < -96 {
+        // |q| < 2^-95 => q^2/3 < 2^-191 (below 192-bit precision of elem::atan):
+        // atan(q) = q - q^3/3 + ... is strictly inward of the exact quotient.
         let q = ye.div(xe);
         return T::from_ext_rounded(q.nudge(!q.sign), true);
     }
@@ -1301,23 +1230,12 @@ pub(crate) fn atanh<T: Format>(x: T) -> T {
 
 /// Check if finite `y` is an integer, returning `(is_int, is_odd_int)`.
 fn classify_int<T: Format>(y: T) -> (bool, bool) {
-    if y.is_zero() {
-        return (true, false);
-    }
     let e = y.to_ext();
-    if e.exp < 0 {
-        return (false, false);
+    if e.is_int() {
+        (true, e.trunc_is_odd())
+    } else {
+        (false, false)
     }
-    if e.exp >= T::PREC as i32 {
-        return (true, false);
-    }
-    let m = sig::<T>(e);
-    let frac_bits = T::PREC - 1 - (e.exp as u32);
-    if frac_bits > 0 && (m & ((1u128 << frac_bits) - 1)) != 0 {
-        return (false, false);
-    }
-    let odd = ((m >> frac_bits) & 1) != 0;
-    (true, odd)
 }
 
 pub(crate) fn pow<T: Format>(x: T, y: T) -> T {
@@ -1382,8 +1300,7 @@ pub(crate) fn pow<T: Format>(x: T, y: T) -> T {
     };
     let ax = x.abs().to_ext();
     let ye = y.to_ext();
-    let is_pow2 = |v: ExtFloat| v.hi == (1u128 << 127) && v.lo == 0;
-    if is_pow2(ax) && ax.exp == 0 {
+    if ax.is_pow2() && ax.exp == 0 {
         // (-1)^y for an integer y of any size.
         return if neg_out { T::NEG_ONE } else { T::ONE };
     }
@@ -1395,11 +1312,12 @@ pub(crate) fn pow<T: Format>(x: T, y: T) -> T {
         if total_exp < T::EXP_FLOOR as i64 {
             return T::underflow(neg_out);
         }
-        let mut r = ExtFloat::ONE.ldexp(total_exp as i32);
-        r.sign = neg_out;
-        T::from_ext_rounded(r, false)
+        T::from_ext_rounded(
+            ExtFloat::ONE.ldexp(total_exp as i32).with_sign(neg_out),
+            false,
+        )
     };
-    if is_pow2(ax) && y_is_int && ye.exp < 30 {
+    if ax.is_pow2() && y_is_int && ye.exp < 30 {
         return pow2((ax.exp as i64).saturating_mul(ye.trunc_to_i64()));
     }
     // Exact integer powers (`odd^n * 2^(k n)` fits): one correctly rounded result.
@@ -1426,7 +1344,7 @@ pub(crate) fn pow<T: Format>(x: T, y: T) -> T {
         }
         if root.lo == 0 {
             let n = if ye.sign { -(ym as i64) } else { ym as i64 };
-            if is_pow2(root) {
+            if root.is_pow2() {
                 return pow2((root.exp as i64).saturating_mul(n));
             }
             let (odd, k) = odd_part(root);
@@ -1444,9 +1362,10 @@ pub(crate) fn pow<T: Format>(x: T, y: T) -> T {
     if pf < T::POW_UNDERFLOW {
         return T::underflow(neg_out);
     }
-    let mut r = elem::exp(prod);
-    r.sign = neg_out;
-    T::from_ext_rounded(r, true)
+    if !prod.is_zero() && prod.exp < T::TINY_EXP {
+        return T::from_ext_rounded(ExtFloat::ONE.nudge(prod.sign).with_sign(neg_out), true);
+    }
+    T::from_ext_rounded(elem::exp(prod).with_sign(neg_out), true)
 }
 
 // ---- Special functions & Bessel ----
@@ -1463,9 +1382,7 @@ pub(crate) fn erf<T: Format>(x: T) -> T {
     }
     let e = x.to_ext();
     if e.abs().to_f64_approx() > T::ERF_SATURATE {
-        let mut v = ExtFloat::ONE.nudge(true);
-        v.sign = e.sign;
-        return T::from_ext_rounded(v, true);
+        return T::from_ext_rounded(ExtFloat::ONE.nudge(true).with_sign(e.sign), true);
     }
     T::from_ext_rounded(special::erf(e), true)
 }
@@ -1516,10 +1433,11 @@ pub(crate) fn lgamma_r<T: Format>(x: T) -> (T, i32) {
     if x == T::ONE || x == T::TWO {
         return (T::ZERO, 1);
     }
-    if x.is_sign_negative() && floor(x) == x {
+    let e = x.to_ext();
+    if e.sign && e.is_int() {
         return (T::div_by_zero(false), 1);
     }
-    let (v, s) = special::lgamma_r(x.to_ext(), T::PREC);
+    let (v, s) = special::lgamma_r(e, T::PREC);
     (T::from_ext_rounded(v, true), s)
 }
 
@@ -1544,14 +1462,14 @@ pub(crate) fn tgamma<T: Format>(x: T) -> T {
     }
     let e = x.to_ext();
     let xf = e.to_f64_approx();
-    if x.is_sign_negative() {
-        let fx = floor(x);
-        if fx == x {
+    if e.sign {
+        if e.is_int() {
             return T::domain_nan();
         }
         if xf < T::TGAMMA_UNDERFLOW {
-            let odd = (fx.to_ext().trunc_to_i64() & 1) != 0;
-            return T::underflow(odd);
+            // For negative non-integer x, floor(x) = trunc(x) - 1, so floor(x)
+            // is odd iff trunc(x) is even.
+            return T::underflow(!e.trunc_is_odd());
         }
     } else if xf > 1756.0 {
         return T::overflow(false);
@@ -1559,7 +1477,7 @@ pub(crate) fn tgamma<T: Format>(x: T) -> T {
     // Small integers: (n - 1)! is formed exactly (45! is below 2^192) and
     // rounded once, so the result is correctly rounded and raises INEXACT
     // only when the factorial is not representable in the format.
-    if !x.is_sign_negative() && trunc(x) == x && (1.0..=46.0).contains(&xf) {
+    if !e.sign && (1.0..=46.0).contains(&xf) && e.is_int() {
         let n = xf as u64;
         let mut p = ExtFloat::ONE;
         for k in 2..n {
@@ -1605,13 +1523,7 @@ pub(crate) fn j1<T: Format>(x: T) -> T {
     }
     let e = x.to_ext();
     if e.exp < T::SMALL_EXP {
-        let half = e.ldexp(-1);
-        let v = half.add_exact_sticky(ExtFloat {
-            sign: !e.sign,
-            exp: half.exp - 180,
-            hi: 1u128 << 127,
-            lo: 0,
-        });
+        let v = e.ldexp(-1).nudge(!e.sign);
         return T::from_ext_rounded(v, true);
     }
     T::from_ext_rounded(special::j1(e, T::PREC), true)
@@ -1878,14 +1790,14 @@ macro_rules! ext_libm_api {
             $crate::math::ext::libm::remainder(x, y)
         }
 
-        /// Correctly rounded the format square root (exact integer square root with an exact
+        /// Correctly rounded square root (exact integer square root with an exact
         /// remainder test; no `INEXACT` for exact results).
         #[inline]
         pub fn sqrt(x: $T) -> $T {
             $crate::math::ext::libm::sqrt(x)
         }
 
-        /// Correctly rounded the format fused multiply-add `a * b + c` (exact product and sum,
+        /// Correctly rounded fused multiply-add `a * b + c` (exact product and sum,
         /// one rounding).
         #[inline]
         pub fn fma(a: $T, b: $T, c: $T) -> $T {

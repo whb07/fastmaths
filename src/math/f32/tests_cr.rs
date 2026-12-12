@@ -130,7 +130,7 @@ mod modes {
 
     type Op = fn(&mut Float, Round) -> Ordering;
     type F1 = fn(f32) -> f32;
-    type Case = (&'static str, F1, Op);
+    type Case = (&'static str, F1, Op, Option<&'static utils::HardCases>);
 
     /// Exact value (nudged when inexact so any later rounding is correct)
     /// and whether it is exact.
@@ -228,40 +228,46 @@ mod modes {
         sincos(x).1
     }
 
-    fn unary_cases() -> Vec<Case> {
-        vec![
-            ("exp", exp, Float::exp_round),
-            ("exp2", exp2, Float::exp2_round),
-            ("exp10", exp10, Float::exp10_round),
-            ("expm1", expm1, Float::exp_m1_round),
-            ("ln", ln, Float::ln_round),
-            ("log2", log2, Float::log2_round),
-            ("log10", log10, Float::log10_round),
-            ("log1p", log1p, Float::ln_1p_round),
-            ("sin", sin, Float::sin_round),
-            ("cos", cos, Float::cos_round),
-            ("sincos.0", sincos_s, Float::sin_round),
-            ("sincos.1", sincos_c, Float::cos_round),
-            ("tan", tan, Float::tan_round),
-            ("asin", asin, Float::asin_round),
-            ("acos", acos, Float::acos_round),
-            ("atan", atan, Float::atan_round),
-            ("sinh", sinh, Float::sinh_round),
-            ("cosh", cosh, Float::cosh_round),
-            ("tanh", tanh, Float::tanh_round),
-            ("asinh", asinh, Float::asinh_round),
-            ("acosh", acosh, Float::acosh_round),
-            ("atanh", atanh, Float::atanh_round),
-            ("erf", erf, Float::erf_round),
-            ("erfc", erfc, Float::erfc_round),
-            ("tgamma", tgamma, Float::gamma_round),
-            ("lgamma", lgamma0, |f, r| f.ln_abs_gamma_round(r).1),
-            ("j0", j0, Float::j0_round),
-            ("j1", j1, Float::j1_round),
-            ("y0", y0, Float::y0_round),
-            ("y1", y1, Float::y1_round),
-            ("cbrt", cbrt, Float::cbrt_round),
-            ("sqrt", sqrt, Float::sqrt_round),
+    fn unary_cases() -> [Case; 32] {
+        use crate::math::f32::hard_cases as hc;
+        [
+            ("exp", exp, Float::exp_round, Some(&hc::EXP)),
+            ("exp2", exp2, Float::exp2_round, Some(&hc::EXP2)),
+            ("exp10", exp10, Float::exp10_round, Some(&hc::EXP10)),
+            ("expm1", expm1, Float::exp_m1_round, Some(&hc::EXPM1)),
+            ("ln", ln, Float::ln_round, Some(&hc::LN)),
+            ("log2", log2, Float::log2_round, Some(&hc::LOG2)),
+            ("log10", log10, Float::log10_round, Some(&hc::LOG10)),
+            ("log1p", log1p, Float::ln_1p_round, Some(&hc::LOG1P)),
+            ("sin", sin, Float::sin_round, Some(&hc::SIN)),
+            ("cos", cos, Float::cos_round, Some(&hc::COS)),
+            ("sincos.0", sincos_s, Float::sin_round, None),
+            ("sincos.1", sincos_c, Float::cos_round, None),
+            ("tan", tan, Float::tan_round, Some(&hc::TAN)),
+            ("asin", asin, Float::asin_round, Some(&hc::ASIN)),
+            ("acos", acos, Float::acos_round, Some(&hc::ACOS)),
+            ("atan", atan, Float::atan_round, Some(&hc::ATAN)),
+            ("sinh", sinh, Float::sinh_round, Some(&hc::SINH)),
+            ("cosh", cosh, Float::cosh_round, Some(&hc::COSH)),
+            ("tanh", tanh, Float::tanh_round, Some(&hc::TANH)),
+            ("asinh", asinh, Float::asinh_round, Some(&hc::ASINH)),
+            ("acosh", acosh, Float::acosh_round, Some(&hc::ACOSH)),
+            ("atanh", atanh, Float::atanh_round, Some(&hc::ATANH)),
+            ("erf", erf, Float::erf_round, Some(&hc::ERF)),
+            ("erfc", erfc, Float::erfc_round, Some(&hc::ERFC)),
+            ("tgamma", tgamma, Float::gamma_round, Some(&hc::TGAMMA)),
+            (
+                "lgamma",
+                lgamma0,
+                |f, r| f.ln_abs_gamma_round(r).1,
+                Some(&hc::LGAMMA),
+            ),
+            ("j0", j0, Float::j0_round, Some(&hc::J0)),
+            ("j1", j1, Float::j1_round, Some(&hc::J1)),
+            ("y0", y0, Float::y0_round, Some(&hc::Y0)),
+            ("y1", y1, Float::y1_round, Some(&hc::Y1)),
+            ("cbrt", cbrt, Float::cbrt_round, None),
+            ("sqrt", sqrt, Float::sqrt_round, None),
         ]
     }
 
@@ -348,7 +354,7 @@ mod modes {
     #[test]
     fn f32_unary_correctly_rounded_all_modes() {
         let xs = unary_inputs();
-        for (name, f, op) in unary_cases() {
+        for (name, f, op, _) in unary_cases() {
             for &x in &xs {
                 check_cr(name, f, op, x);
             }
@@ -360,42 +366,8 @@ mod modes {
     #[test]
     fn f32_hard_cases_correctly_rounded_all_modes() {
         use crate::math::f32::hard_cases as hc;
-        let tables: [(&str, F1, Op, &utils::HardCases); 28] = [
-            ("exp", exp, Float::exp_round, &hc::EXP),
-            ("exp2", exp2, Float::exp2_round, &hc::EXP2),
-            ("exp10", exp10, Float::exp10_round, &hc::EXP10),
-            ("expm1", expm1, Float::exp_m1_round, &hc::EXPM1),
-            ("ln", ln, Float::ln_round, &hc::LN),
-            ("log2", log2, Float::log2_round, &hc::LOG2),
-            ("log10", log10, Float::log10_round, &hc::LOG10),
-            ("log1p", log1p, Float::ln_1p_round, &hc::LOG1P),
-            ("sin", sin, Float::sin_round, &hc::SIN),
-            ("cos", cos, Float::cos_round, &hc::COS),
-            ("tan", tan, Float::tan_round, &hc::TAN),
-            ("asin", asin, Float::asin_round, &hc::ASIN),
-            ("acos", acos, Float::acos_round, &hc::ACOS),
-            ("atan", atan, Float::atan_round, &hc::ATAN),
-            ("sinh", sinh, Float::sinh_round, &hc::SINH),
-            ("cosh", cosh, Float::cosh_round, &hc::COSH),
-            ("tanh", tanh, Float::tanh_round, &hc::TANH),
-            ("asinh", asinh, Float::asinh_round, &hc::ASINH),
-            ("acosh", acosh, Float::acosh_round, &hc::ACOSH),
-            ("atanh", atanh, Float::atanh_round, &hc::ATANH),
-            ("erf", erf, Float::erf_round, &hc::ERF),
-            ("erfc", erfc, Float::erfc_round, &hc::ERFC),
-            ("tgamma", tgamma, Float::gamma_round, &hc::TGAMMA),
-            (
-                "lgamma",
-                lgamma0,
-                |f, r| f.ln_abs_gamma_round(r).1,
-                &hc::LGAMMA,
-            ),
-            ("j0", j0, Float::j0_round, &hc::J0),
-            ("j1", j1, Float::j1_round, &hc::J1),
-            ("y0", y0, Float::y0_round, &hc::Y0),
-            ("y1", y1, Float::y1_round, &hc::Y1),
-        ];
-        for (name, f, op, table) in tables {
+        for (name, f, op, table) in unary_cases() {
+            let Some(table) = table else { continue };
             for &key in table.keys {
                 let x = f32::from_bits(key);
                 check_cr(name, f, op, x);
@@ -425,6 +397,14 @@ mod modes {
         for x in [4.0f32, 4.5, 6.0, 1e30] {
             check_cr("erf", erf, Float::erf_round, x);
             check_cr("erf", erf, Float::erf_round, -x);
+        }
+        // lgamma where it overflows raises OVERFLOW and INEXACT only
+        // (Stirling's x^-8 used to underflow in binary64 next to f32::MAX).
+        for x in [f32::MAX, 2.9e38, 1e38, 5e36] {
+            for (mode, _) in MODES {
+                let (_, fl) = with_rounding_mode(mode, || with_ieee_flags(|| lgamma(black_box(x))));
+                assert_eq!(fl, OVERFLOW | INEXACT, "lgamma({x:e}) mode {mode:#x}");
+            }
         }
         // j1 on odd subnormals: x/2 was rounded before the tiny correction.
         for bits in (1u32..200).chain([0x007f_ffff, 0x0080_0001, 0x0100_0001]) {
@@ -688,39 +668,42 @@ mod modes {
         }
     }
 
+    /// Check `jn(n, ±x)` and `yn(n, x)` (`x > 0`) are below 1 ULP in all modes.
+    fn check_bessel_n(n: i32, x: f32) {
+        for sx in [x, -x] {
+            let (vj, _) = {
+                let mut v = Float::with_val(320, sx);
+                let d = v.jn_round(n, Round::Nearest);
+                nudge(v, d)
+            };
+            for (mode, round) in MODES {
+                let g = with_rounding_mode(mode, || jn(n, black_box(sx)));
+                assert!(
+                    ulp_err_mode(g, &vj, round) < 1.0,
+                    "jn({n}, {sx:e}) mode {mode:#x}: {g:e}"
+                );
+            }
+        }
+        let (vy, _) = {
+            let mut v = Float::with_val(320, x);
+            let d = v.yn_round(n, Round::Nearest);
+            nudge(v, d)
+        };
+        for (mode, round) in MODES {
+            let g = with_rounding_mode(mode, || yn(n, black_box(x)));
+            assert!(
+                ulp_err_mode(g, &vy, round) < 1.0,
+                "yn({n}, {x:e}) mode {mode:#x}: {g:e}"
+            );
+        }
+    }
+
     /// `jn`/`yn` below 1 ULP in all modes.
     #[test]
     fn f32_bessel_n_all_modes() {
         for n in [-7, -2, -1, 2, 3, 10, 40] {
             for &x in &[1e-20f32, 0.1, 0.5, 1.5, 2.4048257, 5.5, 25.0, 100.0, 1e4] {
-                for sx in [x, -x] {
-                    let (vj, _) = {
-                        let mut v = Float::with_val(320, sx);
-                        let d = v.jn_round(n, Round::Nearest);
-                        nudge(v, d)
-                    };
-                    for (mode, round) in MODES {
-                        let g = with_rounding_mode(mode, || jn(n, black_box(sx)));
-                        assert!(
-                            ulp_err_mode(g, &vj, round) < 1.0,
-                            "jn({n}, {sx:e}) mode {mode:#x}: {g:e}"
-                        );
-                    }
-                    if sx > 0.0 {
-                        let (vy, _) = {
-                            let mut v = Float::with_val(320, sx);
-                            let d = v.yn_round(n, Round::Nearest);
-                            nudge(v, d)
-                        };
-                        for (mode, round) in MODES {
-                            let g = with_rounding_mode(mode, || yn(n, black_box(sx)));
-                            assert!(
-                                ulp_err_mode(g, &vy, round) < 1.0,
-                                "yn({n}, {sx:e}) mode {mode:#x}: {g:e}"
-                            );
-                        }
-                    }
-                }
+                check_bessel_n(n, x);
             }
         }
     }
@@ -770,34 +753,8 @@ mod modes {
             }
         }
         for (n, x) in cases {
-            if x <= 0.0 {
-                continue;
-            }
-            for sx in [x, -x] {
-                let (vj, _) = {
-                    let mut v = Float::with_val(320, sx);
-                    let d = v.jn_round(n, Round::Nearest);
-                    nudge(v, d)
-                };
-                for (mode, round) in MODES {
-                    let g = with_rounding_mode(mode, || jn(n, black_box(sx)));
-                    assert!(
-                        ulp_err_mode(g, &vj, round) < 1.0,
-                        "jn({n}, {sx:e}) mode {mode:#x}: {g:e}"
-                    );
-                }
-            }
-            let (vy, _) = {
-                let mut v = Float::with_val(320, x);
-                let d = v.yn_round(n, Round::Nearest);
-                nudge(v, d)
-            };
-            for (mode, round) in MODES {
-                let g = with_rounding_mode(mode, || yn(n, black_box(x)));
-                assert!(
-                    ulp_err_mode(g, &vy, round) < 1.0,
-                    "yn({n}, {x:e}) mode {mode:#x}: {g:e}"
-                );
+            if x > 0.0 {
+                check_bessel_n(n, x);
             }
         }
     }
@@ -832,62 +789,24 @@ mod modes {
                 assert_eq!((v.to_bits(), fl), ((k as f32).to_bits(), 0), "log10(1e{k})");
                 p *= 10.0;
             }
-            for (name, v, fl) in [
-                (
-                    "exp(0)",
-                    run(&|| exp(black_box(0.0))).0,
-                    run(&|| exp(black_box(0.0))).1,
-                ),
-                (
-                    "ln(1)",
-                    run(&|| ln(black_box(1.0))).0,
-                    run(&|| ln(black_box(1.0))).1,
-                ),
-                (
-                    "pow(3,2)",
-                    run(&|| pow(black_box(3.0), black_box(2.0))).0,
-                    run(&|| pow(black_box(3.0), black_box(2.0))).1,
-                ),
-                (
-                    "pow(4,0.5)",
-                    run(&|| pow(black_box(4.0), black_box(0.5))).0,
-                    run(&|| pow(black_box(4.0), black_box(0.5))).1,
-                ),
+            for (name, (v, fl)) in [
+                ("exp(0)", run(&|| exp(black_box(0.0)))),
+                ("ln(1)", run(&|| ln(black_box(1.0)))),
+                ("pow(3,2)", run(&|| pow(black_box(3.0), black_box(2.0)))),
+                ("pow(4,0.5)", run(&|| pow(black_box(4.0), black_box(0.5)))),
                 (
                     "pow(2^64,1/64)",
-                    run(&|| pow(black_box(1.8446744e19), black_box(0.015625))).0,
-                    run(&|| pow(black_box(1.8446744e19), black_box(0.015625))).1,
+                    run(&|| pow(black_box(1.8446744e19), black_box(0.015625))),
                 ),
                 (
                     "pow(2,-149)",
-                    run(&|| pow(black_box(2.0), black_box(-149.0))).0,
-                    run(&|| pow(black_box(2.0), black_box(-149.0))).1,
+                    run(&|| pow(black_box(2.0), black_box(-149.0))),
                 ),
-                (
-                    "tgamma(5)",
-                    run(&|| tgamma(black_box(5.0))).0,
-                    run(&|| tgamma(black_box(5.0))).1,
-                ),
-                (
-                    "sqrt(4)",
-                    run(&|| sqrt(black_box(4.0))).0,
-                    run(&|| sqrt(black_box(4.0))).1,
-                ),
-                (
-                    "cbrt(27)",
-                    run(&|| cbrt(black_box(27.0))).0,
-                    run(&|| cbrt(black_box(27.0))).1,
-                ),
-                (
-                    "hypot(3,4)",
-                    run(&|| hypot(black_box(3.0), black_box(4.0))).0,
-                    run(&|| hypot(black_box(3.0), black_box(4.0))).1,
-                ),
-                (
-                    "cos(0)",
-                    run(&|| cos(black_box(0.0))).0,
-                    run(&|| cos(black_box(0.0))).1,
-                ),
+                ("tgamma(5)", run(&|| tgamma(black_box(5.0)))),
+                ("sqrt(4)", run(&|| sqrt(black_box(4.0)))),
+                ("cbrt(27)", run(&|| cbrt(black_box(27.0)))),
+                ("hypot(3,4)", run(&|| hypot(black_box(3.0), black_box(4.0)))),
+                ("cos(0)", run(&|| cos(black_box(0.0)))),
             ] {
                 assert_eq!(fl, 0, "{name} mode {mode:#x} raised {fl:#x} (= {v:e})");
                 exact.push((name, v));

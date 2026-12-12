@@ -1626,10 +1626,8 @@ proptest! {
         let actual = fastmaths::lgamma(x);
         let (actual_r, actual_sign) = fastmaths::lgamma_r(x);
         assert_eq!(actual.to_bits(), actual_r.to_bits(), "lgamma_r({x}) val");
-        let (_, mp_sign) = Float::with_val(MPFR_PREC, x).ln_abs_gamma();
-        let want_sign = if mp_sign == core::cmp::Ordering::Less { -1 } else { 1 };
+        let (expected, want_sign) = mpfr_lgamma_r(x);
         assert_eq!(actual_sign, want_sign, "lgamma_r({x}) sign");
-        let expected = lgamma_reference(x);
         assert_ulp_eq(actual, expected, PROPTEST_ULP_TOL, &format!("lgamma({x})"));
     }
 

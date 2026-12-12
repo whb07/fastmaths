@@ -38,7 +38,7 @@ pub(crate) fn erfc(x: ExtFloat) -> ExtFloat {
     if x.sign {
         return ExtFloat::TWO.sub(erfc(x.abs()));
     }
-    if x.to_f64_approx() <= 6.5 {
+    if x.to_f64_approx() <= 4.5 {
         ExtFloat::ONE.sub(erf_series(x))
     } else {
         erfc_cf(x)
@@ -63,14 +63,14 @@ fn erf_series(x: ExtFloat) -> ExtFloat {
     coeff.mul(sum)
 }
 
-/// Continued fraction for `erfc(x)` (`x > 6.5`):
+/// Continued fraction for `erfc(x)` (`x > 4.5`):
 /// `erfc(x) = exp(-x^2) / sqrt(pi) * 1 / (x + (1/2) / (x + 1 / (x + (3/2) / ...)))`.
 fn erfc_cf(x: ExtFloat) -> ExtFloat {
     // Evaluated from the tail as a ratio p / q, `f -> x + a / f` becoming
-    // `(p, q) -> (x p + a q, p)`: one division in all. Depth 180 converges
-    // to beyond 190 bits for x > 6.5; from 16 on, 40 levels do (the tail
+    // `(p, q) -> (x p + a q, p)`: one division in all. Depth 200 converges
+    // well past 192 bits for x > 4.5; from 16 on, 40 levels do (the tail
     // after M levels is below M! / (2 x^2)^M < 2^-200).
-    let depth = if x.to_f64_approx() < 16.0 { 180 } else { 40 };
+    let depth = if x.to_f64_approx() < 16.0 { 200 } else { 40 };
     let (mut p, mut q) = (x, ExtFloat::ONE);
     for k in (1..=depth).rev() {
         // a_k = k / 2
@@ -88,33 +88,25 @@ fn good<const N: usize>(v: &Mp<N>, err: i32, prec: u32) -> bool {
     !v.is_zero() && v.exp - err >= prec as i32 + 12
 }
 
-/// Evaluate `$f::<3>` and fall back to `$f::<8>` when its error bound is too large.
-macro_rules! ziv {
-    ($prec:expr, $f:ident ( $($arg:expr),* )) => {{
-        let (v, err) = $f::<3>($($arg),*);
+/// Ziv evaluation for the Bessel functions of argument `$x`: start at 3 limbs
+/// (or 4 limbs when `$prec > 64` and `33 <= |x| < 48`, where the power series
+/// cancels too many of 192 bits), falling back to 8 limbs (512 bits) when the
+/// error bound is too large.
+macro_rules! ziv_bessel {
+    (@try $n:literal, $prec:expr, $f:ident ( $($arg:expr),* )) => {{
+        let (v, err) = $f::<$n>($($arg),*);
         if good(&v, err, $prec) {
             v.to_ext()
         } else {
             $f::<8>($($arg),*).0.to_ext()
         }
     }};
-}
-
-/// [`ziv`] for the Bessel functions of argument `$x`. For more than 64 bits
-/// and `33 <= |x| < 48` the power series cancels too many of 192 bits, so
-/// the first attempt there uses 256.
-macro_rules! ziv_bessel {
     ($prec:expr, $x:expr, $f:ident ( $($arg:expr),* )) => {{
         let ax = $x.abs().to_f64_approx();
         if $prec > 64 && (33.0..48.0).contains(&ax) {
-            let (v, err) = $f::<4>($($arg),*);
-            if good(&v, err, $prec) {
-                v.to_ext()
-            } else {
-                $f::<8>($($arg),*).0.to_ext()
-            }
+            ziv_bessel!(@try 4, $prec, $f($($arg),*))
         } else {
-            ziv!($prec, $f($($arg),*))
+            ziv_bessel!(@try 3, $prec, $f($($arg),*))
         }
     }};
 }
@@ -200,8 +192,8 @@ fn lgamma_pos<const N: usize>(x: Mp<N>) -> (Mp<N>, i32) {
 /// `x` that is not a nonpositive integer.
 fn lgamma_r_mp<const N: usize>(x: ExtFloat) -> ((Mp<N>, i32), i32) {
     let xm = Mp::<N>::from_ext(x);
-    let euler = Mp::<N>::from_limbs(&EULER_GAMMA_MP);
     if x.exp < -100 {
+        let euler = Mp::<N>::from_limbs(&EULER_GAMMA_MP);
         let s = if x.sign { -1 } else { 1 };
         let v = mp_ln(xm.abs()).neg().sub(euler.mul(xm));
         return ((v, v.exp - bits::<N>() + 8), s);
@@ -210,8 +202,7 @@ fn lgamma_r_mp<const N: usize>(x: ExtFloat) -> ((Mp<N>, i32), i32) {
         return (lgamma_pos(xm), 1);
     }
     let fl = x.floor();
-    let fl_i = fl.trunc_to_i64();
-    let signgam = if (fl_i & 1) != 0 { -1 } else { 1 };
+    let signgam = if fl.trunc_is_odd() { -1 } else { 1 };
     let one = Mp::<N>::one();
     // frac = x - floor(x) in (0, 1) and 1 - frac, the smaller of which goes
     // to the sine. Both are exact for x <= -1. For -1 < x < 0, 1 + x can
@@ -239,30 +230,30 @@ fn lgamma_r_mp<const N: usize>(x: ExtFloat) -> ((Mp<N>, i32), i32) {
     ((v, err), signgam)
 }
 
-#[inline]
-fn lgamma_v<const N: usize>(x: ExtFloat) -> (Mp<N>, i32) {
-    lgamma_r_mp::<N>(x).0
-}
-
 /// `ln|Gamma(x)|` and the sign of `Gamma(x)` (`prec`: target precision in bits).
 pub(crate) fn lgamma_r(x: ExtFloat, prec: u32) -> (ExtFloat, i32) {
     let ((v, err), s) = lgamma_r_mp::<3>(x);
     if good(&v, err, prec) {
         return (v.to_ext(), s);
     }
-    (lgamma_v::<8>(x).0.to_ext(), s)
+    (lgamma_r_mp::<8>(x).0.0.to_ext(), s)
 }
 
 /// `Gamma(x)` (192-bit; `exp(lgamma)` is well conditioned in relative terms).
 pub(crate) fn tgamma(x: ExtFloat) -> ExtFloat {
     if x.exp < -100 {
-        let euler = Mp::<3>::from_limbs(&EULER_GAMMA_MP).to_ext();
-        return x.recip().sub(euler);
+        let inv = x.recip();
+        if x.exp <= -180 {
+            // 1/x - gamma: gamma is far below ULP of |1/x| (and below 192-bit
+            // rounding once x.exp <= -192), so nudge downward (negative) to
+            // preserve directed rounding at exact +-2^-k.
+            return inv.nudge(true);
+        }
+        const EULER_GAMMA: ExtFloat = EULER_GAMMA_MP.to_ext_rounded();
+        return inv.sub(EULER_GAMMA);
     }
     let ((lg, _), s) = lgamma_r_mp::<3>(x);
-    let mut r = exp(lg.to_ext());
-    r.sign = s < 0;
-    r
+    exp(lg.to_ext()).with_sign(s < 0)
 }
 
 // ---- Bessel functions ----
@@ -295,64 +286,49 @@ fn y_series<const N: usize>(nu: u64, x: Mp<N>) -> (Mp<N>, i32) {
     let hx = x.ldexp(-1);
     let q = hx.mul(hx).neg();
     let lhg = mp_ln(hx).add(Mp::from_limbs(&EULER_GAMMA_MP));
-    let mut k = 1u64;
-    let (v, mx) = if nu == 0 {
-        let mut term = one;
-        let mut j_sum = one;
-        let mut h_sum = Mp::<N>::ZERO;
-        let mut harm = Mp::<N>::ZERO;
-        let mut mx = 0i32;
-        loop {
-            harm = harm.add(one.div_u64(k));
-            term = term.mul(q).div_u64(k * k);
-            j_sum = j_sum.add(term);
-            let h_term = term.mul(harm);
-            h_sum = h_sum.add(h_term);
-            if !term.is_zero() {
-                mx = mx.max(term.exp + lhg.exp.max(0)).max(h_term.exp);
-            }
-            let scale = j_sum.exp.max(h_sum.exp);
-            if h_term.is_zero() || (scale - h_term.exp > bits::<N>() + 4 && k > 10) || k > 2000 {
-                break;
-            }
-            k += 1;
-        }
-        let a = lhg.mul(j_sum);
-        (
-            two_over_pi::<N>().mul(a.sub(h_sum)),
-            mx.max(a.exp).max(h_sum.exp),
-        )
+    let (mut term, mut h_sum, mut harm, mut mx) = if nu == 0 {
+        (one, Mp::<N>::ZERO, Mp::<N>::ZERO, 0i32)
     } else {
-        let mut term = hx;
-        let mut j_sum = hx;
-        let mut harm_kp1 = one;
-        let mut h_sum = hx;
-        let mut mx = hx.exp;
-        loop {
-            let harm_k = harm_kp1;
-            harm_kp1 = harm_kp1.add(one.div_u64(k + 1));
-            term = term.mul(q).div_u64(k * (k + 1));
-            j_sum = j_sum.add(term);
-            let h_term = term.mul(harm_k.add(harm_kp1));
-            h_sum = h_sum.add(h_term);
-            if !term.is_zero() {
-                mx = mx.max(term.exp + lhg.exp.max(0)).max(h_term.exp);
-            }
-            let scale = j_sum.exp.max(h_sum.exp);
-            if h_term.is_zero() || (scale - h_term.exp > bits::<N>() + 4 && k > 10) || k > 2000 {
-                break;
-            }
-            k += 1;
+        (hx, hx, one, hx.exp)
+    };
+    let mut j_sum = term;
+    let mut k = 1u64;
+    loop {
+        let h_coeff = if nu == 0 {
+            harm = harm.add(one.div_u64(k));
+            harm
+        } else {
+            let harm_k = harm;
+            harm = harm.add(one.div_u64(k + 1));
+            harm_k.add(harm)
+        };
+        term = term.mul(q).div_u64(k * (k + nu));
+        j_sum = j_sum.add(term);
+        let h_term = term.mul(h_coeff);
+        h_sum = h_sum.add(h_term);
+        if !term.is_zero() {
+            mx = mx.max(term.exp + lhg.exp.max(0)).max(h_term.exp);
         }
-        let a = lhg.mul(j_sum);
+        let scale = j_sum.exp.max(h_sum.exp);
+        if h_term.is_zero() || (scale - h_term.exp > bits::<N>() + 4 && k > 10) || k > 2000 {
+            break;
+        }
+        k += 1;
+    }
+    let a = lhg.mul(j_sum);
+    let (total, mx) = if nu == 0 {
+        (a.sub(h_sum), mx.max(a.exp).max(h_sum.exp))
+    } else {
         let inv = x.recip();
-        let total = a.sub(inv).sub(h_sum.ldexp(-1));
         (
-            two_over_pi::<N>().mul(total),
+            a.sub(inv).sub(h_sum.ldexp(-1)),
             mx.max(a.exp).max(inv.exp).max(h_sum.exp),
         )
     };
-    (v, mx - bits::<N>() + 8 + clog2(k))
+    (
+        two_over_pi::<N>().mul(total),
+        mx - bits::<N>() + 8 + clog2(k),
+    )
 }
 
 /// Hankel asymptotic expansion of `J_nu` / `Y_nu` for large `x` (exact
@@ -371,7 +347,10 @@ fn bessel_asymp<const N: usize>(nu: u32, is_y: bool, x: Mp<N>) -> (Mp<N>, i32) {
     };
     let amp = Mp::<N>::from_limbs(&SQRT_2_OVER_PI_MP).div(x.sqrt());
     let mut trunc = i32::MIN / 2;
-    let phase = if x.exp > bits::<N>() + 8 {
+    // First asymptotic term Q_1 = (4 nu^2 - 1) / (8 x) has exponent ~ 2*log2(nu) - 1 - x.exp.
+    // Only skip the series when |Q_1| is well below the N-limb working precision.
+    let nu_bits = 2 * clog2((nu as u64).max(1));
+    let phase = if x.exp > bits::<N>() + 8 + nu_bits {
         if is_y { sin_t } else { cos_t }
     } else {
         let nu_m = Mp::<N>::from_u64(nu as u64);
@@ -539,13 +518,15 @@ fn jn_mp<const N: usize>(n: i32, x: ExtFloat) -> (Mp<N>, i32) {
     if nf <= xf {
         let (mut a, ea) = j0_mp::<N>(x.abs());
         let (mut b, eb) = j1_mp::<N>(x.abs());
-        let seed = a.exp.max(b.exp);
+        let seed = max_nonzero_exp(&a, &b);
         let mut mx = seed;
         for i in 1..n_abs {
             let next = b.mul(inv_2x.mul_u64(i as u64)).sub(a);
             a = b;
             b = next;
-            mx = mx.max(b.exp);
+            if !b.is_zero() {
+                mx = mx.max(b.exp);
+            }
         }
         return finish(b, recurrence_err::<N>(ea.max(eb), seed, mx, ln));
     }
@@ -623,13 +604,15 @@ fn yn_mp<const N: usize>(n: i32, x: ExtFloat) -> (Mp<N>, i32) {
     let inv_2x = xm.recip().ldexp(1);
     let (mut a, ea) = y0_mp::<N>(x);
     let (mut b, eb) = y1_mp::<N>(x);
-    let seed = a.exp.max(b.exp);
+    let seed = max_nonzero_exp(&a, &b);
     let mut mx = seed;
     for i in 1..n_abs {
         let next = b.mul(inv_2x.mul_u64(i as u64)).sub(a);
         a = b;
         b = next;
-        mx = mx.max(b.exp);
+        if !b.is_zero() {
+            mx = mx.max(b.exp);
+        }
         if b.exp > 17000 {
             let mut ovf = Mp::<N>::one().ldexp(17000);
             ovf.sign = b.sign;
@@ -637,6 +620,16 @@ fn yn_mp<const N: usize>(n: i32, x: ExtFloat) -> (Mp<N>, i32) {
         }
     }
     finish(b, recurrence_err::<N>(ea.max(eb), seed, mx, ln))
+}
+
+#[inline]
+fn max_nonzero_exp<const N: usize>(a: &Mp<N>, b: &Mp<N>) -> i32 {
+    match (a.is_zero(), b.is_zero()) {
+        (true, true) => 0,
+        (true, false) => b.exp,
+        (false, true) => a.exp,
+        (false, false) => a.exp.max(b.exp),
+    }
 }
 
 /// Error exponent of a forward recurrence from two seeds with absolute error

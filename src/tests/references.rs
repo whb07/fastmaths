@@ -182,10 +182,20 @@ pub(super) fn mpfr_scalbln_f64(x: f64, n: i64) -> f64 {
 }
 
 #[cfg(feature = "mpfr")]
-pub(super) fn mpfr_lgamma(x: f64) -> Reference {
+pub(super) fn mpfr_lgamma_r(x: f64) -> (Reference, i32) {
     let mut value = Float::with_val(MPFR_PREC, x);
-    let (_, direction) = value.ln_abs_gamma_round(Round::Nearest);
-    Reference::new(value, direction)
+    let (sign, direction) = value.ln_abs_gamma_round(Round::Nearest);
+    let signgam = if sign == core::cmp::Ordering::Less {
+        -1
+    } else {
+        1
+    };
+    (Reference::new(value, direction), signgam)
+}
+
+#[cfg(feature = "mpfr")]
+pub(super) fn mpfr_lgamma(x: f64) -> Reference {
+    mpfr_lgamma_r(x).0
 }
 
 #[cfg(feature = "mpfr")]

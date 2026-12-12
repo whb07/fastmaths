@@ -214,7 +214,7 @@ mod mpfr_tests {
             fn(f32) -> f32,
             fn(&mut Float, Round) -> Ordering,
         );
-        let unary: [UnaryFn; 28] = [
+        let unary: [UnaryFn; 29] = [
             ("exp", exp, Float::exp_round),
             ("exp2", exp2, Float::exp2_round),
             ("exp10", exp10, Float::exp10_round),
@@ -243,6 +243,7 @@ mod mpfr_tests {
             ("j0", j0, Float::j0_round),
             ("j1", j1, Float::j1_round),
             ("y0", y0, Float::y0_round),
+            ("y1", y1, Float::y1_round),
         ];
 
         for (name, f, op) in unary {
@@ -264,29 +265,16 @@ mod mpfr_tests {
                 }
             }
         }
-        // y1 and lgamma_r
+        // lgamma_r
         for &x in &xs {
             for sx in [x, -x] {
-                let got_y1 = y1(sx);
-                let exact_y1 = mpfr_f32_ref(sx, Float::y1_round);
-                assert!(
-                    ulp_err_f32(got_y1, &exact_y1) < 1.0,
-                    "y1({sx:e}): got {got_y1:e}"
-                );
                 let (got_lg, got_s) = lgamma_r(sx);
-                let mut f = Float::with_val(PREC, sx);
-                let (ord, dir) = f.ln_abs_gamma_round(Round::Nearest);
-                let exact_lg = if dir != Ordering::Equal {
-                    f.set_prec(f.prec() + 2);
-                    if dir == Ordering::Less {
-                        f.next_up();
-                    } else {
-                        f.next_down();
-                    }
-                    f
-                } else {
-                    f
-                };
+                let mut ord = Ordering::Equal;
+                let exact_lg = mpfr_f32_ref(sx, |f, r| {
+                    let (o, dir) = f.ln_abs_gamma_round(r);
+                    ord = o;
+                    dir
+                });
                 assert!(
                     ulp_err_f32(got_lg, &exact_lg) < 1.0,
                     "lgamma_r({sx:e}): got {got_lg:e}"
@@ -796,4 +784,143 @@ fn pow_square_and_square_root_shortcuts() {
     let (r, flags) = with_ieee_flags(|| pow(bb(f32::from_bits(0x7fa0_0001)), bb(2.0)));
     assert_eq!(r.to_bits(), 0x7fe0_0001);
     assert_eq!(flags, INVALID);
+}
+
+/// Regression tests for review findings: `remquo` quotient range matching
+/// glibc `remquof`, bit-level `scalbn`/`scalbln`, no spurious `UNDERFLOW` in
+/// inlined `lgamma` near `f32::MAX` (including under `soft-fma`), runtime
+/// SSE4.1 `rint`/`nearbyint` across rounding modes, and `nextafter` flags.
+#[test]
+fn f32_review_regressions() {
+    // remquo must not mask q_low to 3 bits after rounding up (15/2 -> q=8, not 0).
+    assert_eq!(remquo(15.0, 2.0), (-1.0, 8));
+    assert_eq!(remquo(-15.0, 2.0), (1.0, -8));
+    assert_eq!(remquo(15.0, -2.0), (-1.0, -8));
+    assert_eq!(remquo(-15.0, -2.0), (1.0, 8));
+    for num in -64..=64 {
+        for den in 1..=8 {
+            for s in [-1.0f32, 1.0f32] {
+                let x = num as f32;
+                let y = s * den as f32;
+                let (r32, q32) = remquo(x, y);
+                let (r64, q64) = crate::remquo(x as f64, y as f64);
+                assert_eq!(r32.to_bits(), (r64 as f32).to_bits(), "remquo({x}, {y})");
+                assert_eq!(q32, q64, "remquo({x}, {y}) quotient");
+            }
+        }
+    }
+
+    // scalbn / scalbln edge cases.
+    assert_eq!(scalbn(f32::INFINITY, 100), f32::INFINITY);
+    assert_eq!(scalbn(f32::NEG_INFINITY, -100), f32::NEG_INFINITY);
+    assert_eq!(scalbn(f32::MIN_POSITIVE, -1), f32::from_bits(0x0040_0000));
+    assert_eq!(scalbn(f32::from_bits(1), 25), f32::from_bits(0x0180_0000));
+    assert_eq!(scalbn(f32::MAX, -250), f32::from_bits(0x027f_ffff));
+    assert_eq!(scalbn(f32::from_bits(1), 250), f32::from_bits(0x7200_0000));
+    assert_eq!(scalbln(1.0, i64::MAX), f32::INFINITY);
+    assert_eq!(scalbln(-1.0, i64::MAX), f32::NEG_INFINITY);
+    assert_eq!(scalbln(1.0, i64::MIN).to_bits(), 0.0f32.to_bits());
+    assert_eq!(scalbln(-1.0, i64::MIN).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(scalbn(0.0, 1000).to_bits(), 0.0f32.to_bits());
+    assert_eq!(scalbn(-0.0, -1000).to_bits(), (-0.0f32).to_bits());
+    assert!(scalbn(f32::NAN, 0).is_nan());
+    assert!(scalbn(f32::NAN, 10).is_nan());
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use crate::math::test_fenv::{INEXACT, INVALID, OVERFLOW, UNDERFLOW, with_ieee_flags};
+        use crate::test_rounding::{
+            FE_DOWNWARD, FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, with_rounding_mode,
+        };
+        use core::hint::black_box as bb;
+
+        // Inlined lgamma near f32::MAX must raise OVERFLOW|INEXACT and NEVER UNDERFLOW.
+        for x in [
+            f32::MAX,
+            f32::from_bits(0x7f7f_fffe),
+            f32::from_bits(0x7e80_0000),
+            f32::from_bits(0x7c80_0000),
+        ] {
+            for mode in [FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO] {
+                with_rounding_mode(mode, || {
+                    let (r, flags) = with_ieee_flags(|| lgamma(bb(x)));
+                    assert!(
+                        r == f32::INFINITY || r == f32::MAX,
+                        "lgamma({x:e}) mode {mode:#x}: got {r:e}"
+                    );
+                    assert_eq!(
+                        flags,
+                        OVERFLOW | INEXACT,
+                        "lgamma({x:e}) mode {mode:#x}: flags {flags:#x}"
+                    );
+                });
+            }
+        }
+        // At 2^120 (kernel cutoff, still finite) lgamma raises only INEXACT.
+        let (r, flags) = with_ieee_flags(|| lgamma(bb(f32::from_bits(0x7b80_0000))));
+        assert!(r.is_finite() && r > 1e38);
+        assert_eq!(flags, INEXACT);
+
+        // Inlined exact calls raise no spurious flags.
+        for (name, (r, flags)) in [
+            ("acos(1)", with_ieee_flags(|| acos(bb(1.0)))),
+            ("asin(0)", with_ieee_flags(|| asin(bb(0.0)))),
+            ("tgamma(1)", with_ieee_flags(|| tgamma(bb(1.0)))),
+            ("lgamma(1)", with_ieee_flags(|| lgamma(bb(1.0)))),
+            ("lgamma(2)", with_ieee_flags(|| lgamma(bb(2.0)))),
+            ("cbrt(8)", with_ieee_flags(|| cbrt(bb(8.0)))),
+            ("floor(inf)", with_ieee_flags(|| floor(bb(f32::INFINITY)))),
+            (
+                "ceil(-inf)",
+                with_ieee_flags(|| ceil(bb(f32::NEG_INFINITY))),
+            ),
+        ] {
+            assert!(!r.is_nan(), "{name} returned NaN");
+            assert_eq!(flags, 0, "{name}: flags {flags:#x}");
+        }
+
+        // sNaN through scalbn raises INVALID even when n == 0.
+        let snan = f32::from_bits(0x7fa0_0001);
+        let (r, flags) = with_ieee_flags(|| scalbn(bb(snan), bb(0)));
+        assert_eq!(r.to_bits(), 0x7fe0_0001);
+        assert_eq!(flags, INVALID);
+
+        // Runtime SSE4.1 rint/nearbyint must observe live rounding-mode changes
+        // even when called back-to-back on the same inlined value.
+        let v = bb(1.25f32);
+        let r_near = with_rounding_mode(FE_TONEAREST, || rint(v));
+        let r_up = with_rounding_mode(FE_UPWARD, || rint(v));
+        let r_down = with_rounding_mode(FE_DOWNWARD, || rint(v));
+        let r_zero = with_rounding_mode(FE_TOWARDZERO, || rint(bb(-1.25f32)));
+        assert_eq!(r_near, 1.0);
+        assert_eq!(r_up, 2.0);
+        assert_eq!(r_down, 1.0);
+        assert_eq!(r_zero, -1.0);
+        let (n_up, n_flags) = with_rounding_mode(FE_UPWARD, || with_ieee_flags(|| nearbyint(v)));
+        assert_eq!(n_up, 2.0);
+        assert_eq!(n_flags, 0);
+
+        // scalbn directed rounding on underflow and overflow.
+        let (u_up, u_flags) = with_rounding_mode(FE_UPWARD, || {
+            with_ieee_flags(|| scalbn(bb(1.0f32), bb(-200)))
+        });
+        assert_eq!(u_up.to_bits(), 1);
+        assert_eq!(u_flags, UNDERFLOW | INEXACT);
+        let (o_zero, o_flags) = with_rounding_mode(FE_TOWARDZERO, || {
+            with_ieee_flags(|| scalbn(bb(1.0f32), bb(200)))
+        });
+        assert_eq!(o_zero, f32::MAX);
+        assert_eq!(o_flags, OVERFLOW | INEXACT);
+
+        // nextafter into subnormal / zero raises UNDERFLOW | INEXACT.
+        let (na1, f1) = with_ieee_flags(|| nextafter(bb(f32::MIN_POSITIVE), bb(0.0)));
+        assert_eq!(na1.to_bits(), 0x007f_ffff);
+        assert_eq!(f1, UNDERFLOW | INEXACT);
+        let (na2, f2) = with_ieee_flags(|| nextafter(bb(f32::from_bits(1)), bb(0.0)));
+        assert_eq!(na2.to_bits(), 0);
+        assert_eq!(f2, UNDERFLOW | INEXACT);
+    }
 }

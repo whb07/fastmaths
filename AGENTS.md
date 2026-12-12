@@ -14,8 +14,10 @@ This crate aims to implement **fast, correct** replacements for glibc `libm` rou
 - `Cargo.toml` / `Cargo.lock`: Rust crate metadata (edition **2024**) and dependency lockfile.
 - `src/lib.rs`: Crate entry point (re-exports `src/math`) and the main test suite (references, MPFR, rounding modes, flags, glibc comparisons, proptests).
 - `src/math/`: The `f64` routines, one module per function family (table-driven/bit-level, `no_std`), with inline `#[cfg(test)]` modules.
+- `src/math/f32/`: The `f32` family (`fastmaths::f32`): fast binary64 kernels (`kernels.rs`, generated data in `kernel_data.rs`), the wrappers that narrow them, and the MPFR-generated hard cases (`hard_cases.rs`).
+- `src/math/ext/`, `src/math/f80/`, `src/math/f128/`: Opt-in software extended precision (features `f80`, `f128`): the shared 192-bit engine and the two formats.
 - `src/worst_cases.rs`: Hard-to-round inputs (CORE-MATH lists) used by the tests.
-- `tests/`: Integration tests (`mpfr_exp.rs`).
+- `tests/`: Integration tests (`mpfr_exp.rs`, `range_flags.rs`) and the opt-in exhaustive `f32` check (`exhaustive_f32.rs`).
 - `benches/`: `vs_glibc.rs` (per-call throughput/latency against glibc), per-function Criterion benches (`bench_*.rs`), shared helpers in `benches/common/`.
 - `proptest-regressions/`: Saved proptest failure seeds (committed; replayed on every run).
 - `target/`: Build artifacts (ignored by Git).
@@ -37,6 +39,8 @@ Plain `cargo` builds are generic x86-64 (FMA detected at run time), which is wha
 - FMA assumed: `RUSTFLAGS="-C target-cpu=native" cargo test --release --features mpfr` (or `x86-64-v3`)
 - no FMA: `cargo test --release --features mpfr,soft-fma`
 - wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime --dir=." cargo test --target wasm32-wasip1`
+
+Add `,f80,f128` to the features to build and test the extended-precision modules (their tests only compile with the features; CI runs them).
 
 CI (`.github/workflows/ci.yml`) runs these plus aarch64. Compare speed with glibc using `taskset -c 2 cargo bench --bench vs_glibc`, the generic build that downstream crates get (add `RUSTFLAGS="-C target-cpu=x86-64-v3"` or `native` only to measure a build that assumes FMA; throughput and latency per call, through function pointers; inlined calls in a benchmark loop distort results, and glibc must be loaded with dlopen because the Rust toolchain bundles its own `cbrt`, which a plain `extern "C"` declaration links instead).
 

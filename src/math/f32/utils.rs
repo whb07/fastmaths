@@ -29,6 +29,14 @@ pub(super) fn quiet(x: f32) -> f32 {
     x + x
 }
 
+/// `x`, quieted if it is a NaN: the exit of an exact function for an
+/// argument it returns as is. (Not `x + 0.0`, which LLVM folds to `x`
+/// without the quieting.)
+#[inline(always)]
+pub(super) fn quiet_if_nan(x: f32) -> f32 {
+    if x.is_nan() { quiet(x) } else { x }
+}
+
 /// [`quiet`] for two operands at least one of which is a NaN (`x + y`).
 #[cold]
 #[inline(never)]
@@ -137,8 +145,7 @@ pub(super) fn narrow(y: f64) -> f32 {
     keep(y as f32)
 }
 
-/// The binary64 value `r` (nonnegative, or of the sign of `x` already) with
-/// the sign bit of `x` set in.
+/// The binary64 value `r` with the sign of `x`.
 #[inline(always)]
 pub(super) fn with_sign_of(r: f64, x: f32) -> f64 {
     // A sign-bit copy in the floating-point domain: going through the
@@ -247,33 +254,22 @@ pub(super) struct HardCases {
 }
 
 /// Narrow `r ≈ f(x)` (error below [`F64_BAND`] binary64 ulps), correctly
-/// rounded in every mode.
-#[inline(always)]
-pub(super) fn narrow_cr(r: f64, x: f32, table: &'static HardCases) -> f32 {
-    if maybe_near_boundary(r, F64_BAND) {
-        return narrow_hard(r, x, table);
-    }
-    r as f32
-}
-
-/// Possible band hit: narrow the tabulated round-to-odd value when `x` is a
-/// hard case, otherwise `r` (whose error is then smaller than its distance
-/// from every boundary). A tail call, so callers need no stack frame for it.
+/// rounded in every mode. Out of line and in tail position for the `*_slow`
+/// fallbacks.
 #[cold]
 #[inline(never)]
-pub(super) fn narrow_hard(r: f64, x: f32, table: &'static HardCases) -> f32 {
-    if !near_boundary(r, F64_BAND) {
-        return r as f32;
-    }
-    match lookup(x, table) {
-        Some(t) => narrow(t),
-        None => narrow(r),
-    }
+pub(super) fn narrow_cr(r: f64, x: f32, table: &'static HardCases) -> f32 {
+    let v = if near_boundary(r, F64_BAND) {
+        lookup(x, table).unwrap_or(r)
+    } else {
+        r
+    };
+    narrow(v)
 }
 
 /// The tabulated round-to-odd value of `f(x)`, if `x` is a hard case.
 #[inline]
-pub(super) fn lookup(x: f32, table: &'static HardCases) -> Option<f64> {
+fn lookup(x: f32, table: &'static HardCases) -> Option<f64> {
     let bits = x.to_bits();
     let key = match table.symmetry {
         Symmetry::None => bits,

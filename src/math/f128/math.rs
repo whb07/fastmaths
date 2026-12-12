@@ -2,7 +2,6 @@
 //! encoding-specific pieces here, everything else from the shared implementation
 //! in `ext::libm`.
 
-use super::super::ext::ExtFloat;
 use super::super::ext::libm::{Format, ext_libm_api, format_forwarding};
 use super::super::utils::raise_underflow;
 use super::{EXP_MASK, F128, FRAC_MASK, SIGN_BIT};

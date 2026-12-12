@@ -1,7 +1,7 @@
 //! 80-bit x87 extended precision (`F80` / `LongDouble`) matching the System V
-//! `x86_64` C `long double` ABI (Linux and macOS) with pure-Rust `no_std`
-//! software arithmetic (no x87 inline assembly; works on `x86_64`, `aarch64`,
-//! and `wasm32`).
+//! `x86_64` C `long double` in-memory representation (Linux and macOS) with
+//! pure-Rust `no_std` software arithmetic (no x87 inline assembly; works on
+//! `x86_64`, `aarch64`, and `wasm32`).
 //!
 //! Explicitly handles all x87 non-canonical encodings (pseudo-denormals,
 //! unnormals, pseudo-infinities, pseudo-NaNs), honors the active IEEE 754
@@ -35,22 +35,24 @@ pub use math::{
     scalbn, signbit, sin, sincos, sinh, sqrt, tan, tanh, tgamma, trunc, y0, y1, yn,
 };
 
-use super::arch::{Rounding, rounding_mode};
-use super::ext::{ExtFloat, div_sig, round_ext_to_ieee};
+use super::arch::rounding_mode;
+use super::ext::{ExtFloat, ext_float_ops, ext_to_f32, ext_to_f64, round_ext_to_ieee};
 use super::utils::{
     div_by_zero as raise_div_by_zero_f64, overflow as raise_overflow_f64, raise_inexact,
     raise_invalid, raise_underflow,
 };
 use core::cmp::Ordering;
 use core::fmt;
-use core::ops::{Add, Div, Mul, Neg, Sub};
+use core::ops::Neg;
 
 /// Alias matching the C `long double` type name on `x86_64`.
 pub type LongDouble = F80;
 
 /// 80-bit x87 extended precision floating-point value (`#[repr(C, align(16))]`).
 ///
-/// Layout matches the System V `x86_64` `long double` ABI:
+/// In-memory layout matches System V `x86_64` `long double` (size 16, align 16;
+/// note that passing by value across `extern "C"` does not use the x87 `st(0)`
+/// register calling convention):
 /// - bytes `0..8`: 64-bit significand with explicit integer bit at bit 63
 /// - bytes `8..10`: sign (bit 15) + 15-bit biased exponent (bias `16383`)
 /// - bytes `10..16`: compiler-managed ABI tail padding (not read or written)
@@ -168,6 +170,12 @@ impl F80 {
         (self.sign_exp >> 15) != 0
     }
 
+    /// Sign bit (`true` if positive, including `+0.0` and `+NaN`).
+    #[inline(always)]
+    pub const fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
     /// Biased 15-bit exponent (`0..=0x7fff`).
     #[inline(always)]
     pub const fn biased_exp(self) -> u16 {
@@ -184,9 +192,11 @@ impl F80 {
         if exp == 0 {
             if self.mantissa == 0 {
                 Kind80::Zero
+            } else if int_bit {
+                // Pseudo-denormal: finite value in [2^-16382, 2^-16381); glibc
+                // `__fpclassifyl` classifies it as `FP_NORMAL`.
+                Kind80::Normal
             } else {
-                // Both true subnormals (int_bit == 0) and pseudo-denormals (int_bit == 1)
-                // are valid finite inputs with exponent -16382.
                 Kind80::Subnormal
             }
         } else if exp == 0x7fff {
@@ -237,6 +247,18 @@ impl F80 {
             self.kind(),
             Kind80::Zero | Kind80::Normal | Kind80::Subnormal
         )
+    }
+
+    /// Whether `self` is a normal finite value (neither zero, subnormal, infinite, nor NaN).
+    #[inline(always)]
+    pub const fn is_normal(self) -> bool {
+        matches!(self.kind(), Kind80::Normal)
+    }
+
+    /// Whether `self` is a nonzero subnormal value.
+    #[inline(always)]
+    pub const fn is_subnormal(self) -> bool {
+        matches!(self.kind(), Kind80::Subnormal)
     }
 
     /// Whether `self` is `±0.0`.
@@ -343,7 +365,7 @@ impl F80 {
 
     /// Exact conversion from `i64`.
     #[inline]
-    pub fn from_i64(v: i64) -> Self {
+    pub const fn from_i64(v: i64) -> Self {
         if v == 0 {
             return Self::ZERO;
         }
@@ -356,7 +378,7 @@ impl F80 {
 
     /// Exact conversion from `u64`.
     #[inline]
-    pub fn from_u64(v: u64) -> Self {
+    pub const fn from_u64(v: u64) -> Self {
         if v == 0 {
             return Self::ZERO;
         }
@@ -377,14 +399,10 @@ impl F80 {
                     f64::INFINITY
                 };
             }
-            Kind80::QuietNan => {
-                let payload = (self.mantissa >> 11) & ((1u64 << 51) - 1);
-                return f64::from_bits(
-                    (if neg { 1u64 << 63 } else { 0 }) | 0x7ff8_0000_0000_0000 | payload,
-                );
-            }
-            Kind80::SignalingNan => {
-                raise_invalid();
+            k @ (Kind80::QuietNan | Kind80::SignalingNan) => {
+                if k == Kind80::SignalingNan {
+                    raise_invalid();
+                }
                 let payload = (self.mantissa >> 11) & ((1u64 << 51) - 1);
                 return f64::from_bits(
                     (if neg { 1u64 << 63 } else { 0 }) | 0x7ff8_0000_0000_0000 | payload,
@@ -396,20 +414,7 @@ impl F80 {
             }
             Kind80::Normal | Kind80::Subnormal => {}
         }
-        let ext = self.to_ext();
-        let (sig, biased, ovf, unf, inexact) =
-            round_ext_to_ieee(ext, 53, -1022, 1023, rounding_mode());
-        if ovf {
-            return raise_overflow_f64(neg);
-        }
-        if unf {
-            raise_underflow();
-        } else if inexact {
-            raise_inexact();
-        }
-        let sbit = if neg { 1u64 << 63 } else { 0 };
-        let mant = (sig as u64) & ((1u64 << 52) - 1);
-        f64::from_bits(sbit | ((biased as u64) << 52) | mant)
+        ext_to_f64(self.to_ext())
     }
 
     /// Round `self` to `f32` honoring the active IEEE 754 rounding mode and flags.
@@ -424,12 +429,10 @@ impl F80 {
                     f32::INFINITY
                 };
             }
-            Kind80::QuietNan => {
-                let payload = ((self.mantissa >> 40) as u32) & ((1u32 << 22) - 1);
-                return f32::from_bits((if neg { 1u32 << 31 } else { 0 }) | 0x7fc0_0000 | payload);
-            }
-            Kind80::SignalingNan => {
-                raise_invalid();
+            k @ (Kind80::QuietNan | Kind80::SignalingNan) => {
+                if k == Kind80::SignalingNan {
+                    raise_invalid();
+                }
                 let payload = ((self.mantissa >> 40) as u32) & ((1u32 << 22) - 1);
                 return f32::from_bits((if neg { 1u32 << 31 } else { 0 }) | 0x7fc0_0000 | payload);
             }
@@ -439,29 +442,7 @@ impl F80 {
             }
             Kind80::Normal | Kind80::Subnormal => {}
         }
-        let ext = self.to_ext();
-        let (sig, biased, ovf, unf, inexact) =
-            round_ext_to_ieee(ext, 24, -126, 127, rounding_mode());
-        if ovf {
-            let _ = raise_overflow_f64(neg);
-            let mode = rounding_mode();
-            let finite = mode.rounds_inward(neg);
-            return if finite {
-                if neg { -f32::MAX } else { f32::MAX }
-            } else if neg {
-                f32::NEG_INFINITY
-            } else {
-                f32::INFINITY
-            };
-        }
-        if unf {
-            raise_underflow();
-        } else if inexact {
-            raise_inexact();
-        }
-        let sbit = if neg { 1u32 << 31 } else { 0 };
-        let mant = (sig as u32) & 0x007f_ffff;
-        f32::from_bits(sbit | ((biased as u32) << 23) | mant)
+        ext_to_f32(self.to_ext())
     }
 
     /// Convert finite `F80` (normal, subnormal, or pseudo-denormal) to exact `ExtFloat`.
@@ -499,15 +480,20 @@ impl F80 {
         let mode = rounding_mode();
         let sign_bit = if v.sign { 0x8000u16 } else { 0 };
         if v.is_zero() {
-            return Self::from_bits(0, sign_bit);
+            return if force_inexact {
+                Self::underflow(v.sign)
+            } else {
+                Self::from_bits(0, sign_bit)
+            };
         }
-        let (sig, biased, ovf, unf, inexact) = round_ext_to_ieee(v, 64, -16382, 16383, mode);
+        let (sig, biased, ovf, unf, inexact) =
+            round_ext_to_ieee(v, 64, -16382, 16383, mode, force_inexact);
         if ovf {
             return Self::overflow(v.sign);
         }
         if unf {
             raise_underflow();
-        } else if inexact || force_inexact {
+        } else if inexact {
             raise_inexact();
         }
         Self::from_bits(sig as u64, sign_bit | (biased as u16))
@@ -561,117 +547,7 @@ impl Neg for F80 {
     }
 }
 
-impl Add for F80 {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        if self.is_infinite() || rhs.is_infinite() {
-            if self.is_infinite()
-                && rhs.is_infinite()
-                && self.is_sign_negative() != rhs.is_sign_negative()
-            {
-                return Self::domain_nan();
-            }
-            return if self.is_infinite() { self } else { rhs };
-        }
-        if self.is_zero() && rhs.is_zero() {
-            let neg = if self.is_sign_negative() == rhs.is_sign_negative() {
-                self.is_sign_negative()
-            } else {
-                rounding_mode() == Rounding::Down
-            };
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        let a = self.to_ext();
-        let b = rhs.to_ext();
-        let s = a.add_exact_sticky(b);
-        if s.is_zero() {
-            return if rounding_mode() == Rounding::Down {
-                Self::NEG_ZERO
-            } else {
-                Self::ZERO
-            };
-        }
-        Self::from_ext_rounded(s, false)
-    }
-}
-
-impl Sub for F80 {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        self + (-rhs)
-    }
-}
-
-impl Mul for F80 {
-    type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
-        if self.is_infinite() || rhs.is_infinite() {
-            if self.is_zero() || rhs.is_zero() {
-                return Self::domain_nan();
-            }
-            return if neg {
-                Self::NEG_INFINITY
-            } else {
-                Self::INFINITY
-            };
-        }
-        if self.is_zero() || rhs.is_zero() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        // 64x64 = 128-bit product fits EXACTLY inside 192-bit ExtFloat!
-        Self::from_ext_rounded(self.to_ext().mul(rhs.to_ext()), false)
-    }
-}
-
-impl Div for F80 {
-    type Output = Self;
-    fn div(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
-        if self.is_infinite() {
-            if rhs.is_infinite() {
-                return Self::domain_nan();
-            }
-            return if neg {
-                Self::NEG_INFINITY
-            } else {
-                Self::INFINITY
-            };
-        }
-        if rhs.is_infinite() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        if rhs.is_zero() {
-            if self.is_zero() {
-                return Self::domain_nan();
-            }
-            return Self::div_by_zero(neg);
-        }
-        if self.is_zero() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        let a = self.to_ext();
-        let b = rhs.to_ext();
-        let (q, adj, inexact) = div_sig(a.hi, b.hi);
-        let ext = ExtFloat {
-            sign: neg,
-            exp: a.exp - b.exp + adj,
-            hi: q,
-            lo: u64::from(inexact),
-        };
-        F80::from_ext_rounded(ext, false)
-    }
-}
+ext_float_ops!(F80);
 
 impl PartialEq for F80 {
     #[inline]

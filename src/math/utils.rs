@@ -169,6 +169,14 @@ pub(super) fn quiet_nan(x: f64) -> f64 {
     x + x
 }
 
+/// `x`, quieted if it is a NaN: the exit of an exact function for an
+/// argument it returns as is. (Not `x + 0.0`, which LLVM folds to `x`
+/// without the quieting.)
+#[inline(always)]
+pub(super) fn quiet_if_nan(x: f64) -> f64 {
+    if x.is_nan() { quiet_nan(x) } else { x }
+}
+
 /// [`quiet_nan`] for two operands at least one of which is a NaN (`x + y`).
 #[cold]
 #[inline(never)]
@@ -357,6 +365,10 @@ pub(crate) fn fma_t<const HW: bool>(a: f64, b: f64, c: f64) -> f64 {
 /// `hi + lo` rounded in the active rounding mode, if every value within `err`
 /// of it rounds to the same `f64` (Ziv's rounding test); `None` otherwise or if
 /// `err` is not finite.
+///
+/// Precondition: `err` must be strictly larger than `ulp(lo)` (true when
+/// `(hi, lo)` is normalized and `err >> 2^-105 |hi|`), so `lo +- err` cannot
+/// be absorbed into `lo` in any rounding mode.
 #[inline(always)]
 pub(crate) fn round_if_determined(hi: f64, lo: f64, err: f64) -> Option<f64> {
     let up = hi + (lo + err);

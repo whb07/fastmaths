@@ -3,6 +3,34 @@
 use super::utils::domain_nan2;
 use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 
+/// Decompose a finite nonzero `f32` magnitude into `(biased_exp, significand)`
+/// with `significand` normalized to `[2^23, 2^24)`.
+#[inline(always)]
+fn unpack(a: u32) -> (i32, u32) {
+    if (a >> 23) == 0 {
+        let s = a.leading_zeros() as i32 - 8;
+        (1 - s, a << s)
+    } else {
+        ((a >> 23) as i32, (a & MANT_MASK) | (1u32 << 23))
+    }
+}
+
+/// Normalize and pack a nonzero remainder significand `m` (`< 2^24`) at biased
+/// exponent `e` with sign bit `sign`.
+#[inline(always)]
+fn pack(sign: u32, mut e: i32, mut m: u32) -> f32 {
+    let s = m.leading_zeros() as i32 - 8;
+    if s > 0 {
+        m <<= s;
+        e -= s;
+    }
+    if e > 0 {
+        f32::from_bits(sign | ((e as u32) << 23) | (m & MANT_MASK))
+    } else {
+        f32::from_bits(sign | (m >> (1 - e)))
+    }
+}
+
 /// Floating-point remainder of `x / y` truncated toward zero (exact, no `INEXACT`).
 #[inline]
 pub fn fmod(x: f32, y: f32) -> f32 {
@@ -22,18 +50,8 @@ pub fn fmod(x: f32, y: f32) -> f32 {
         return x;
     }
 
-    let (mut ex, mut mx) = if (ax >> 23) == 0 {
-        let s = ax.leading_zeros() as i32 - 8;
-        (1 - s, ax << s)
-    } else {
-        ((ax >> 23) as i32, (ax & MANT_MASK) | (1u32 << 23))
-    };
-    let (ey, my) = if (ay >> 23) == 0 {
-        let s = ay.leading_zeros() as i32 - 8;
-        (1 - s, ay << s)
-    } else {
-        ((ay >> 23) as i32, (ay & MANT_MASK) | (1u32 << 23))
-    };
+    let (ex, mx) = unpack(ax);
+    let (ey, my) = unpack(ay);
 
     // Bitwise binary long division on 24-bit significands (fits in u64 with headroom).
     let mut rem = mx as u64;
@@ -52,20 +70,7 @@ pub fn fmod(x: f32, y: f32) -> f32 {
     if rem == 0 {
         return f32::from_bits(sx);
     }
-    mx = rem as u32;
-    ex = ey;
-    // Normalize mx to have bit 23 set.
-    let s = mx.leading_zeros() as i32 - 8;
-    if s > 0 {
-        mx <<= s;
-        ex -= s;
-    }
-    if ex > 0 {
-        f32::from_bits(sx | ((ex as u32) << 23) | (mx & MANT_MASK))
-    } else {
-        let shift = 1 - ex;
-        f32::from_bits(sx | (mx >> shift))
-    }
+    pack(sx, ey, rem as u32)
 }
 
 /// IEEE 754 remainder and low 3 quotient bits (with sign of `x / y`), matching glibc `remquof`.
@@ -81,25 +86,12 @@ pub fn remquo(x: f32, y: f32) -> (f32, i32) {
     if ax >= EXP_MASK || ay > EXP_MASK || ay == 0 {
         return (domain_nan2(x, y), 0);
     }
-    if ax == 0 {
-        return (x, 0);
-    }
-    if ay == EXP_MASK {
+    if ax == 0 || ay == EXP_MASK {
         return (x, 0);
     }
 
-    let (ex, mx) = if (ax >> 23) == 0 {
-        let s = ax.leading_zeros() as i32 - 8;
-        (1 - s, ax << s)
-    } else {
-        ((ax >> 23) as i32, (ax & MANT_MASK) | (1u32 << 23))
-    };
-    let (ey, my) = if (ay >> 23) == 0 {
-        let s = ay.leading_zeros() as i32 - 8;
-        (1 - s, ay << s)
-    } else {
-        ((ay >> 23) as i32, (ay & MANT_MASK) | (1u32 << 23))
-    };
+    let (ex, mx) = unpack(ax);
+    let (ey, my) = unpack(ay);
 
     let div = my as u64;
     let mut rem = mx as u64;
@@ -108,9 +100,10 @@ pub fn remquo(x: f32, y: f32) -> (f32, i32) {
     if ex >= ey {
         let mut rem_bits = ex - ey;
         if rem_bits == 0 {
-            let q0 = rem / div;
-            rem %= div;
-            q_low = (q0 as u32) & 7;
+            if rem >= div {
+                rem -= div;
+                q_low = 1;
+            }
         } else {
             while rem_bits > 0 {
                 let step = rem_bits.min(39);
@@ -131,29 +124,20 @@ pub fn remquo(x: f32, y: f32) -> (f32, i32) {
     let mut out_sign = sx;
     let mut final_e = ey;
     if ex < ey {
-        // |x| < |y|; compare |x| with |y|/2.
-        let shift = ey - ex;
-        let cmp = if shift == 1 {
-            // 2 * mx * 2^(ex - 1) vs my * 2^(ey - 1) => mx vs my
-            mx.cmp(&my)
-        } else {
-            core::cmp::Ordering::Less
-        };
-        if cmp == core::cmp::Ordering::Greater {
-            // |x| > |y|/2 -> subtract |y| (q = 1, sign flips).
+        // |x| < |y|; |x| > |y|/2 iff ey - ex == 1 and mx > my (if ==, q=0 is even).
+        if ey - ex == 1 && mx > my {
             rem = (div << 1) - (mx as u64);
             final_e = ex;
             q_low = 1;
             out_sign ^= SIGN_BIT;
         } else {
-            // |x| <= |y|/2 (and if ==, q=0 is even so stay at x).
             return (x, 0);
         }
     } else {
         let two_rem = rem << 1;
         if two_rem > div || (two_rem == div && (q_low & 1) != 0) {
             rem = div - rem;
-            q_low = q_low.wrapping_add(1) & 7;
+            q_low = q_low.wrapping_add(1);
             out_sign ^= SIGN_BIT;
         }
     }
@@ -168,19 +152,7 @@ pub fn remquo(x: f32, y: f32) -> (f32, i32) {
         return (f32::from_bits(out_sign), q_signed);
     }
 
-    let mut m = rem as u32;
-    let mut e = final_e;
-    let s = m.leading_zeros() as i32 - 8;
-    if s > 0 {
-        m <<= s;
-        e -= s;
-    }
-    let r = if e > 0 {
-        f32::from_bits(out_sign | ((e as u32) << 23) | (m & MANT_MASK))
-    } else {
-        f32::from_bits(out_sign | (m >> (1 - e)))
-    };
-    (r, q_signed)
+    (pack(out_sign, final_e, rem as u32), q_signed)
 }
 
 /// IEEE 754 remainder of `x / y` rounded to nearest even integer quotient (exact, no `INEXACT`).

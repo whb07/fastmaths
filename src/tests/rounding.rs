@@ -259,7 +259,14 @@ fn trig_directed_rounding_regressions() {
         0x7526_ac5b_262c_a1ff,
         0x7536_ac5b_262c_a1ff,
     ];
-    let modes = [FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO];
+    #[cfg(feature = "mpfr")]
+    let mpfr_round = |mode: i32| {
+        MPFR_MODES
+            .iter()
+            .find(|&&(m, _)| m == mode)
+            .expect("known rounding mode")
+            .1
+    };
     let mut bad = Vec::new();
     for xb in inputs {
         for x in [f64::from_bits(xb), -f64::from_bits(xb)] {
@@ -267,7 +274,7 @@ fn trig_directed_rounding_regressions() {
                 let near = f(black_box(x));
                 #[cfg(feature = "mpfr")]
                 let want = mpfr_trig(name, x);
-                for mode in modes {
+                for mode in DIRECTED_MODES {
                     let got = with_rounding_mode(mode, || f(black_box(x)));
                     if ulp_steps_between(got, near) > 1 {
                         bad.push(format!(
@@ -276,12 +283,7 @@ fn trig_directed_rounding_regressions() {
                     }
                     #[cfg(feature = "mpfr")]
                     {
-                        let round = match mode {
-                            FE_DOWNWARD => rug::float::Round::Down,
-                            FE_UPWARD => rug::float::Round::Up,
-                            _ => rug::float::Round::Zero,
-                        };
-                        let expected = want.rounded(round);
+                        let expected = want.rounded(mpfr_round(mode));
                         if got.to_bits() != expected.to_bits() {
                             let err = want.error(got);
                             bad.push(format!(
@@ -315,13 +317,13 @@ fn trig_directed_rounding_regressions() {
         }
         #[cfg(feature = "mpfr")]
         {
-            let round = match mode {
-                FE_DOWNWARD => rug::float::Round::Down,
-                _ => rug::float::Round::Up,
-            };
             let mut v = Float::with_val(MPFR_PREC, x);
             v.sin_mut();
-            assert_eq!(v.to_f64_round(round).to_bits(), wb, "sin({xb:#x}) stored");
+            assert_eq!(
+                v.to_f64_round(mpfr_round(mode)).to_bits(),
+                wb,
+                "sin({xb:#x}) stored"
+            );
         }
     }
     unsafe {
@@ -338,298 +340,222 @@ fn directed_rounding_all_functions_against_mpfr() {
     use core::hint::black_box;
     // (lo, hi, log-uniform, both signs)
     type Dist = (f64, f64, bool, bool);
-    type Unary = (
-        &'static str,
-        fn(f64) -> f64,
-        fn(f64) -> Reference,
-        Dist,
-        f64,
-    );
+    type Unary = (&'static str, fn(f64) -> f64, fn(f64) -> Reference, Dist);
     const N: usize = 1500;
     let unary: [Unary; 41] = [
-        // name, f, MPFR reference, inputs, bound (// glibc's max error in
-        // these modes, where above 1). Unmarked bounds of 1.0 hold.
+        // name, f, MPFR reference, inputs (all checked within 1.0 ULP, or
+        // bit-exact for CR_DIRECTED; comments note glibc's max directed error).
         (
             "exp",
             fastmaths::exp,
             mpfr_exp,
             (-745.0, 709.7, false, false),
-            1.0,
         ), // glibc 1.18
         (
             "exp2",
             fastmaths::exp2,
             mpfr_exp2,
             (-1074.0, 1023.9, false, false),
-            1.0,
         ), // glibc 1.21
         (
             "exp10",
             fastmaths::exp10,
             mpfr_exp10,
             (-323.0, 308.2, false, false),
-            1.0,
         ), // glibc 1.13
         (
             "expm1",
             fastmaths::expm1,
             mpfr_expm1,
             (1e-20, 709.0, true, true),
-            1.0,
         ),
         (
             "expm1",
             fastmaths::expm1,
             mpfr_expm1,
             (-50.0, 2.0, false, false),
-            1.0,
         ),
-        (
-            "ln",
-            fastmaths::ln,
-            mpfr_ln,
-            (1e-307, 1e308, true, false),
-            1.0,
-        ), // glibc 1.00
+        ("ln", fastmaths::ln, mpfr_ln, (1e-307, 1e308, true, false)), // glibc 1.00
         (
             "log2",
             fastmaths::log2,
             mpfr_log2,
             (1e-307, 1e308, true, false),
-            1.0,
         ),
         (
             "log10",
             fastmaths::log10,
             mpfr_log10,
             (1e-307, 1e308, true, false),
-            1.0,
         ),
         (
             "log1p",
             fastmaths::log1p,
             mpfr_log1p,
             (1e-20, 1e300, true, false),
-            1.0,
         ), // glibc 1.16
         (
             "log1p",
             fastmaths::log1p,
             mpfr_log1p,
             (-0.999, 0.0, false, false),
-            1.0,
         ), // glibc 1.16
-        ("ln", fastmaths::ln, mpfr_ln, (0.3, 3.0, false, false), 1.0), // near 1
-        (
-            "log2",
-            fastmaths::log2,
-            mpfr_log2,
-            (0.3, 3.0, false, false),
-            1.0,
-        ), // near 1
+        ("ln", fastmaths::ln, mpfr_ln, (0.3, 3.0, false, false)), // near 1
+        ("log2", fastmaths::log2, mpfr_log2, (0.3, 3.0, false, false)), // near 1
         (
             "log10",
             fastmaths::log10,
             mpfr_log10,
             (0.3, 3.0, false, false),
-            1.0,
         ), // near 1
         (
             "log1p",
             fastmaths::log1p,
             mpfr_log1p,
             (-0.07, 0.07, false, false),
-            1.0,
         ), // near 1
-        (
-            "sin",
-            fastmaths::sin,
-            mpfr_sin,
-            (1e-10, 1e6, true, true),
-            1.0,
-        ),
-        (
-            "cos",
-            fastmaths::cos,
-            mpfr_cos,
-            (1e-10, 1e6, true, true),
-            1.0,
-        ),
-        (
-            "tan",
-            fastmaths::tan,
-            mpfr_tan,
-            (1e-10, 1e6, true, true),
-            1.0,
-        ),
+        ("sin", fastmaths::sin, mpfr_sin, (1e-10, 1e6, true, true)),
+        ("cos", fastmaths::cos, mpfr_cos, (1e-10, 1e6, true, true)),
+        ("tan", fastmaths::tan, mpfr_tan, (1e-10, 1e6, true, true)),
         // The whole range (huge arguments need the long reduction).
         (
             "sin",
             fastmaths::sin,
             mpfr_sin,
             (1e-10, 1.7e308, true, true),
-            1.0,
         ),
         (
             "cos",
             fastmaths::cos,
             mpfr_cos,
             (1e-10, 1.7e308, true, true),
-            1.0,
         ),
         (
             "tan",
             fastmaths::tan,
             mpfr_tan,
             (1e-10, 1.7e308, true, true),
-            1.0,
         ),
         (
             "sincos.sin",
             |x| fastmaths::sincos(x).0,
             mpfr_sin,
             (1e-10, 1.7e308, true, true),
-            1.0,
         ),
         (
             "sincos.cos",
             |x| fastmaths::sincos(x).1,
             mpfr_cos,
             (1e-10, 1.7e308, true, true),
-            1.0,
         ),
         (
             "asin",
             fastmaths::asin,
             mpfr_asin,
             (-1.0, 1.0, false, false),
-            1.0,
         ),
         (
             "acos",
             fastmaths::acos,
             mpfr_acos,
             (-1.0, 1.0, false, false),
-            1.0,
         ),
         (
             "atan",
             fastmaths::atan,
             mpfr_atan,
             (1e-20, 1e20, true, true),
-            1.0,
         ),
         (
             "sinh",
             fastmaths::sinh,
             mpfr_sinh,
             (1e-10, 709.0, true, true),
-            1.0,
         ), // glibc 2.70
         (
             "cosh",
             fastmaths::cosh,
             mpfr_cosh,
             (1e-10, 709.0, true, true),
-            1.0,
         ), // glibc 2.11
         (
             "tanh",
             fastmaths::tanh,
             mpfr_tanh,
             (1e-20, 20.0, true, true),
-            1.0,
         ),
         (
             "asinh",
             fastmaths::asinh,
             mpfr_asinh,
             (1e-20, 1e300, true, true),
-            1.0,
         ),
         (
             "acosh",
             fastmaths::acosh,
             mpfr_acosh,
             (1.0, 1e300, true, false),
-            1.0,
         ),
         (
             "atanh",
             fastmaths::atanh,
             mpfr_atanh,
             (-1.0, 1.0, false, false),
-            1.0,
         ), // glibc 2.75
-        (
-            "erf",
-            fastmaths::erf,
-            mpfr_erf,
-            (1e-20, 6.0, true, true),
-            1.0,
-        ),
+        ("erf", fastmaths::erf, mpfr_erf, (1e-20, 6.0, true, true)),
         (
             "erfc",
             fastmaths::erfc,
             mpfr_erfc,
             (-6.0, 27.0, false, false),
-            1.0,
         ),
         (
             "cbrt",
             fastmaths::cbrt,
             mpfr_cbrt,
             (1e-300, 1e300, true, true),
-            1.0,
         ),
         (
             "sqrt",
             fastmaths::sqrt,
             mpfr_sqrt,
             (1e-300, 1e300, true, false),
-            1.0,
         ),
         (
             "lgamma",
             fastmaths::lgamma,
             mpfr_lgamma,
             (-50.0, 100.0, false, false),
-            1.0,
         ),
         (
             "tgamma",
             fastmaths::tgamma,
             mpfr_tgamma,
             (-184.0, 171.62, false, false),
-            1.0,
         ), // glibc 4.53
         (
             "atan2",
             |x| fastmaths::atan2(x, 0.75),
             |x| mpfr_atan2(x, 0.75),
             (1e-20, 1e20, true, true),
-            1.0,
         ),
         (
             "hypot",
             |x| fastmaths::hypot(x, 3.5),
             |x| mpfr_hypot(x, 3.5),
             (1e-20, 1e20, true, true),
-            1.0,
         ), // glibc 1.00
         (
             "pow",
             |y| fastmaths::pow(2.75, y),
             |y| mpfr_pow(2.75, y),
             (-600.0, 600.0, false, false),
-            1.0,
         ), // glibc 1.21
         (
             "pow",
             |x| fastmaths::pow(x, -3.3),
             |x| mpfr_pow(x, -3.3),
             (1e-80, 1e80, true, false),
-            1.0,
         ), // glibc 1.21
     ];
     let mut state = 0x5eed_d1ec_7ed0_0001u64;
@@ -646,7 +572,7 @@ fn directed_rounding_all_functions_against_mpfr() {
             v
         }
     };
-    for (name, f, mp, dist, bound) in unary {
+    for (name, f, mp, dist) in unary {
         for _ in 0..N {
             let x = draw(dist);
             let want = mp(x);
@@ -663,7 +589,7 @@ fn directed_rounding_all_functions_against_mpfr() {
                 }
                 // (A NaN result counts as an infinite error.)
                 assert!(
-                    want.within(got, bound),
+                    want.within(got, 1.0),
                     "{name}({x:e}) mode {mode:#x}: {:.17} ULP",
                     want.error(got)
                 );
@@ -2505,10 +2431,8 @@ fn trig_tiny_normal_raises_no_flags_to_nearest() {
         assert_eq!((t.to_bits(), ft), (x.to_bits(), 0), "tan({x:e})");
         assert_eq!((ss.to_bits(), fsc), (x.to_bits(), 0), "sincos({x:e}).0");
         assert_eq!(sc, 1.0, "sincos({x:e}).1");
-        if x.abs() < 1e-8 {
-            let (c, fc) = with_ieee_flags(|| fastmaths::cos(black_box(x)));
-            assert_eq!((c, fc), (1.0, 0), "cos({x:e})");
-        }
+        let (c, fc) = with_ieee_flags(|| fastmaths::cos(black_box(x)));
+        assert_eq!((c, fc), (1.0, 0), "cos({x:e})");
     }
 }
 
@@ -2674,55 +2598,54 @@ fn directed_rounding_and_flags_bessel_and_lgamma_r() {
         ("y0", fastmaths::y0, mpfr_y0, false),
         ("y1", fastmaths::y1, mpfr_y1, false),
     ];
-    for &(mode, round) in &MPFR_MODES {
-        for (name, f, mp, both_signs) in funcs {
-            for &x in &xs {
-                for &sx in &[x, -x][..if both_signs { 2 } else { 1 }] {
+    for (name, f, mp, both_signs) in funcs {
+        for &x in &xs {
+            for &sx in &[x, -x][..if both_signs { 2 } else { 1 }] {
+                let want = mp(sx);
+                for &(mode, round) in &MPFR_MODES {
                     let got = with_rounding_mode(mode, || f(black_box(sx)));
-                    let want = mp(sx).rounded(round);
                     assert_eq!(
                         got.to_bits(),
-                        want.to_bits(),
+                        want.rounded(round).to_bits(),
                         "{name}({sx:e}) mode {mode:#x}"
                     );
                 }
             }
         }
-        for n in [-5, -1, 0, 1, 2, 7] {
-            for &x in &[0.3, 1.5, 5.5, 12.0] {
-                for sx in [x, -x] {
+    }
+    for n in [-5, -1, 0, 1, 2, 7] {
+        for &x in &[0.3, 1.5, 5.5, 12.0] {
+            for sx in [x, -x] {
+                let want = mpfr_jn(n, sx);
+                for &(mode, round) in &MPFR_MODES {
                     let got = with_rounding_mode(mode, || fastmaths::jn(n, black_box(sx)));
-                    let want = mpfr_jn(n, sx).rounded(round);
                     assert_eq!(
                         got.to_bits(),
-                        want.to_bits(),
+                        want.rounded(round).to_bits(),
                         "jn({n}, {sx:e}) mode {mode:#x}"
                     );
                 }
+            }
+            let want = mpfr_yn(n, x);
+            for &(mode, round) in &MPFR_MODES {
                 let got = with_rounding_mode(mode, || fastmaths::yn(n, black_box(x)));
-                let want = mpfr_yn(n, x).rounded(round);
                 assert_eq!(
                     got.to_bits(),
-                    want.to_bits(),
+                    want.rounded(round).to_bits(),
                     "yn({n}, {x:e}) mode {mode:#x}"
                 );
             }
         }
-        // lgamma_r directed rounding + signgam
-        for &x in &[-5.5, -2.5, -1.5, -0.5, 0.5, 1.5, 3.5, 12.25] {
+    }
+    // lgamma_r directed rounding + signgam
+    for &x in &[-5.5, -2.5, -1.5, -0.5, 0.5, 1.5, 3.5, 12.25] {
+        let (exp_ref, exp_s) = mpfr_lgamma_r(x);
+        for &(mode, round) in &MPFR_MODES {
             let (got_v, got_s) = with_rounding_mode(mode, || fastmaths::lgamma_r(black_box(x)));
-            let mut f = Float::with_val(MPFR_PREC, x);
-            let (sign_ord, dir) = f.ln_abs_gamma_round(round);
-            let exp_v = Reference::new(f, dir).rounded(round);
-            let exp_s = if sign_ord == core::cmp::Ordering::Less {
-                -1
-            } else {
-                1
-            };
             assert_eq!(got_s, exp_s, "lgamma_r({x:e}) sign mode {mode:#x}");
             assert_eq!(
                 got_v.to_bits(),
-                exp_v.to_bits(),
+                exp_ref.rounded(round).to_bits(),
                 "lgamma_r({x:e}) value mode {mode:#x}"
             );
         }
@@ -2771,12 +2694,7 @@ fn directed_rounding_and_flags_bessel_and_lgamma_r() {
         1e300,
         f64::MAX,
     ] {
-        for (name, f) in [
-            ("j0", fastmaths::j0 as fn(f64) -> f64),
-            ("j1", fastmaths::j1),
-            ("y0", fastmaths::y0),
-            ("y1", fastmaths::y1),
-        ] {
+        for (name, f, _, _) in funcs {
             let (_, fl) = with_ieee_flags(|| f(black_box(x)));
             assert_eq!(fl, INEXACT, "{name}({x:e})");
         }

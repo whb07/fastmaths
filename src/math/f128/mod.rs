@@ -1,6 +1,6 @@
 //! IEEE 754 `binary128` (`F128` / quadruple precision) matching the
-//! `aarch64-unknown-linux-gnu` C `long double` ABI (1 sign + 15 exp + 112
-//! fraction = 113-bit significand, 16-byte aligned).
+//! `aarch64-unknown-linux-gnu` C `long double` in-memory representation (1 sign
+//! + 15 exp + 112 fraction = 113-bit significand, 16-byte aligned).
 //!
 //! Pure-Rust `no_std` software implementation powered by `ExtFloat` (192-bit
 //! internal arithmetic), honoring `arch::rounding_mode()` and raising IEEE 754
@@ -34,16 +34,15 @@ pub use math::{
     scalbn, signbit, sin, sincos, sinh, sqrt, tan, tanh, tgamma, trunc, y0, y1, yn,
 };
 
-use super::arch::{Rounding, rounding_mode};
-use super::ext::mul_128x128;
-use super::ext::{ExtFloat, div_sig, round_ext_to_ieee};
+use super::arch::rounding_mode;
+use super::ext::{ExtFloat, ext_float_ops, ext_to_f32, ext_to_f64, round_ext_to_ieee};
 use super::utils::{
     div_by_zero as raise_div_by_zero_f64, overflow as raise_overflow_f64, raise_inexact,
     raise_invalid, raise_underflow,
 };
 use core::cmp::Ordering;
 use core::fmt;
-use core::ops::{Add, Div, Mul, Neg, Sub};
+use core::ops::Neg;
 
 const SIGN_BIT: u128 = 1u128 << 127;
 const EXP_MASK: u128 = 0x7fff_u128 << 112;
@@ -52,6 +51,10 @@ const IMPLICIT_BIT: u128 = 1u128 << 112;
 const QNAN_BIT: u128 = 1u128 << 111;
 
 /// IEEE 754 `binary128` quadruple-precision floating-point value (`#[repr(C, align(16))]`).
+///
+/// In-memory layout matches `aarch64-unknown-linux-gnu` `long double` (size 16,
+/// align 16; passing by value across `extern "C"` may differ from hardware `q0`
+/// register calling conventions).
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 #[must_use]
@@ -59,7 +62,7 @@ pub struct F128(u128);
 
 impl F128 {
     /// Exponent bias (`16383`).
-    pub const BIAS: u32 = 16383;
+    pub const BIAS: u16 = 16383;
     /// Significand precision in bits including implicit leading bit (`113`).
     pub const MANT_DIG: u32 = 113;
     /// Minimum normal unbiased exponent (`-16382`).
@@ -128,10 +131,16 @@ impl F128 {
         (self.0 >> 127) != 0
     }
 
+    /// Sign bit (`true` if positive, including `+0.0` and `+NaN`).
+    #[inline(always)]
+    pub const fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
     /// Biased 15-bit exponent (`0..=0x7fff`).
     #[inline(always)]
-    pub const fn biased_exp(self) -> u32 {
-        ((self.0 >> 112) & 0x7fff) as u32
+    pub const fn biased_exp(self) -> u16 {
+        ((self.0 >> 112) & 0x7fff) as u16
     }
 
     /// Whether `self` is NaN.
@@ -156,6 +165,19 @@ impl F128 {
     #[inline(always)]
     pub const fn is_finite(self) -> bool {
         (self.0 & EXP_MASK) != EXP_MASK
+    }
+
+    /// Whether `self` is a normal finite value (neither zero, subnormal, infinite, nor NaN).
+    #[inline(always)]
+    pub const fn is_normal(self) -> bool {
+        let e = self.biased_exp();
+        e != 0 && e != 0x7fff
+    }
+
+    /// Whether `self` is a nonzero subnormal value.
+    #[inline(always)]
+    pub const fn is_subnormal(self) -> bool {
+        self.biased_exp() == 0 && (self.0 & FRAC_MASK) != 0
     }
 
     /// Whether `self` is `±0.0`.
@@ -233,7 +255,7 @@ impl F128 {
 
     /// Exact conversion from `i64`.
     #[inline]
-    pub fn from_i64(v: i64) -> Self {
+    pub const fn from_i64(v: i64) -> Self {
         if v == 0 {
             return Self::ZERO;
         }
@@ -247,7 +269,7 @@ impl F128 {
 
     /// Exact conversion from `u64`.
     #[inline]
-    pub fn from_u64(v: u64) -> Self {
+    pub const fn from_u64(v: u64) -> Self {
         if v == 0 {
             return Self::ZERO;
         }
@@ -279,18 +301,30 @@ impl F128 {
                 (if neg { 1u64 << 63 } else { 0 }) | 0x7ff8_0000_0000_0000 | payload,
             );
         }
-        let (sig, biased, ovf, unf, inexact) =
-            round_ext_to_ieee(self.to_ext(), 53, -1022, 1023, rounding_mode());
-        if ovf {
-            return raise_overflow_f64(neg);
+        ext_to_f64(self.to_ext())
+    }
+
+    /// Round `self` to `f32` honoring the active rounding mode and IEEE flags.
+    pub fn to_f32(self) -> f32 {
+        let neg = self.is_sign_negative();
+        if self.is_zero() {
+            return if neg { -0.0 } else { 0.0 };
         }
-        if unf {
-            raise_underflow();
-        } else if inexact {
-            raise_inexact();
+        if self.is_infinite() {
+            return if neg {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            };
         }
-        let sbit = if neg { 1u64 << 63 } else { 0 };
-        f64::from_bits(sbit | ((biased as u64) << 52) | ((sig as u64) & ((1u64 << 52) - 1)))
+        if self.is_nan() {
+            if self.is_snan() {
+                raise_invalid();
+            }
+            let payload = ((self.0 >> 89) as u32) & ((1u32 << 22) - 1);
+            return f32::from_bits((if neg { 1u32 << 31 } else { 0 }) | 0x7fc0_0000 | payload);
+        }
+        ext_to_f32(self.to_ext())
     }
 
     /// Convert finite `F128` to exact 192-bit `ExtFloat` (zero loss: 113 <= 128 bits!).
@@ -330,15 +364,20 @@ impl F128 {
         let mode = rounding_mode();
         let sign_bit = if v.sign { SIGN_BIT } else { 0 };
         if v.is_zero() {
-            return Self(sign_bit);
+            return if force_inexact {
+                Self::underflow(v.sign)
+            } else {
+                Self(sign_bit)
+            };
         }
-        let (sig, biased, ovf, unf, inexact) = round_ext_to_ieee(v, 113, -16382, 16383, mode);
+        let (sig, biased, ovf, unf, inexact) =
+            round_ext_to_ieee(v, 113, -16382, 16383, mode, force_inexact);
         if ovf {
             return Self::overflow(v.sign);
         }
         if unf {
             raise_underflow();
-        } else if inexact || force_inexact {
+        } else if inexact {
             raise_inexact();
         }
         Self(sign_bit | ((biased as u128) << 112) | (sig & FRAC_MASK))
@@ -392,141 +431,7 @@ impl Neg for F128 {
     }
 }
 
-impl Add for F128 {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        if self.is_infinite() || rhs.is_infinite() {
-            if self.is_infinite()
-                && rhs.is_infinite()
-                && self.is_sign_negative() != rhs.is_sign_negative()
-            {
-                return Self::domain_nan();
-            }
-            return if self.is_infinite() { self } else { rhs };
-        }
-        if self.is_zero() && rhs.is_zero() {
-            let neg = if self.is_sign_negative() == rhs.is_sign_negative() {
-                self.is_sign_negative()
-            } else {
-                rounding_mode() == Rounding::Down
-            };
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        let s = self.to_ext().add_exact_sticky(rhs.to_ext());
-        if s.is_zero() {
-            return if rounding_mode() == Rounding::Down {
-                Self::NEG_ZERO
-            } else {
-                Self::ZERO
-            };
-        }
-        Self::from_ext_rounded(s, false)
-    }
-}
-
-impl Sub for F128 {
-    type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        self + (-rhs)
-    }
-}
-
-impl Mul for F128 {
-    type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
-        if self.is_infinite() || rhs.is_infinite() {
-            if self.is_zero() || rhs.is_zero() {
-                return Self::domain_nan();
-            }
-            return if neg {
-                Self::NEG_INFINITY
-            } else {
-                Self::INFINITY
-            };
-        }
-        if self.is_zero() || rhs.is_zero() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        // Exact 113x113 -> 226-bit product via two 64-bit limbs, preserving exact sticky!
-        let a = self.to_ext();
-        let b = rhs.to_ext();
-        let ma = a.hi >> 15; // 113-bit integer, bit 112 set
-        let mb = b.hi >> 15;
-        let (p_hi, p_lo) = mul_128x128(ma, mb); // 226 bits in [2^224, 2^226)
-        // Normalize so bit 225 (p_hi bit 97) or bit 224 (p_hi bit 96) lands at bit 191 of ExtFloat.
-        let mut exp = a.exp + b.exp;
-        let bit225 = (p_hi >> 97) != 0;
-        if bit225 {
-            exp += 1;
-        }
-        // Top 113 bits + guard + sticky packed into ExtFloat (bit 191 down to bit 79 = 113 bits):
-        // Shift (p_hi, p_lo) left so MSB is at bit 255 (p_hi bit 127):
-        let lsh = if bit225 { 30 } else { 31 };
-        let n_hi = (p_hi << lsh) | (p_lo >> (128 - lsh));
-        let n_lo = p_lo << lsh;
-        // Pack top 192 bits into (hi = n_hi, lo = (n_lo >> 64) as u64 | sticky_from_low_64).
-        let lo_top = (n_lo >> 64) as u64;
-        let lo_sticky = if (n_lo as u64) != 0 { 1u64 } else { 0 };
-        let prod_ext = ExtFloat {
-            sign: neg,
-            exp,
-            hi: n_hi,
-            lo: lo_top | lo_sticky,
-        };
-        Self::from_ext_rounded(prod_ext, false)
-    }
-}
-
-impl Div for F128 {
-    type Output = Self;
-    fn div(self, rhs: Self) -> Self {
-        if self.is_nan() || rhs.is_nan() {
-            return Self::nan2(self, rhs);
-        }
-        let neg = self.is_sign_negative() ^ rhs.is_sign_negative();
-        if self.is_infinite() {
-            if rhs.is_infinite() {
-                return Self::domain_nan();
-            }
-            return if neg {
-                Self::NEG_INFINITY
-            } else {
-                Self::INFINITY
-            };
-        }
-        if rhs.is_infinite() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        if rhs.is_zero() {
-            if self.is_zero() {
-                return Self::domain_nan();
-            }
-            return Self::div_by_zero(neg);
-        }
-        if self.is_zero() {
-            return if neg { Self::NEG_ZERO } else { Self::ZERO };
-        }
-        // Exact quotient (Newton reciprocal + exact 256-bit remainder check).
-        let a = self.to_ext();
-        let b = rhs.to_ext();
-        let (q, adj, inexact) = div_sig(a.hi, b.hi);
-        let q_ext = ExtFloat {
-            sign: neg,
-            exp: a.exp - b.exp + adj,
-            hi: q,
-            lo: u64::from(inexact),
-        };
-        Self::from_ext_rounded(q_ext, false)
-    }
-}
+ext_float_ops!(F128);
 
 impl PartialEq for F128 {
     #[inline]

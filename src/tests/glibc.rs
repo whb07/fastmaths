@@ -1407,3 +1407,135 @@ fn remquo_matches_glibc() {
         }
     }
 }
+
+/// `f32::remquo`, `f32::lgamma_r`, `f32::scalbn`, `f32::rint`, `f32::nearbyint`,
+/// and `f32::nextafter` match glibc's `*f` routines in value, extra outputs, and flags.
+/// Opt-in: needs the glibc libm (`FASTMATHS_GLIBC_DIST`).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn f32_parity_matches_glibc() {
+    use crate::math::test_fenv::with_ieee_flags;
+    use core::hint::black_box;
+    let Some(lib) = glibc_for_test("FASTMATHS_GLIBC_DIST") else {
+        return;
+    };
+    unsafe {
+        let remquof: unsafe extern "C" fn(f32, f32, *mut i32) -> f32 =
+            *lib.get(b"remquof").unwrap();
+        let lgammaf_r: unsafe extern "C" fn(f32, *mut i32) -> f32 = *lib.get(b"lgammaf_r").unwrap();
+        let scalbnf: unsafe extern "C" fn(f32, i32) -> f32 = *lib.get(b"scalbnf").unwrap();
+        let rintf: unsafe extern "C" fn(f32) -> f32 = *lib.get(b"rintf").unwrap();
+        let nearbyintf: unsafe extern "C" fn(f32) -> f32 = *lib.get(b"nearbyintf").unwrap();
+        let nextafterf: unsafe extern "C" fn(f32, f32) -> f32 = *lib.get(b"nextafterf").unwrap();
+
+        let mut pairs = vec![
+            (15.0f32, 2.0f32),
+            (-15.0, 2.0),
+            (15.0, -2.0),
+            (-15.0, -2.0),
+            (31.0, 2.0),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (f32::MAX, f32::from_bits(1)),
+            (f32::from_bits(1), f32::MAX),
+            (f32::INFINITY, 1.0),
+            (1.0, f32::INFINITY),
+            (f32::NAN, 1.0),
+        ];
+        let mut state = 0x3266_7265_6d71_0001u64;
+        for _ in 0..5000 {
+            let r = rand_u64(&mut state);
+            let x = f32::from_bits(r as u32);
+            let y = f32::from_bits((r >> 32) as u32);
+            pairs.push((x, y));
+            pairs.push(((r & 0x1ff) as f32 * 0.25, ((r >> 16) % 32 + 1) as f32));
+        }
+        let assert_f32_flags = |label: &str, (r, of): (f32, u32), (g, gf): (f32, u32)| {
+            if g.is_nan() {
+                assert!(r.is_nan(), "{label}: got {r:e}");
+            } else {
+                assert_eq!(r.to_bits(), g.to_bits(), "{label}");
+            }
+            assert_eq!(of, gf, "{label} flags");
+        };
+
+        for (x, y) in pairs {
+            let ((r, q), of) =
+                with_ieee_flags(|| fastmaths::f32::remquo(black_box(x), black_box(y)));
+            let mut gq = 0;
+            let (g, gf) = with_ieee_flags(|| remquof(black_box(x), black_box(y), &mut gq));
+            let label = format!("remquof({x:e}, {y:e})");
+            assert_f32_flags(&label, (r, of), (g, gf));
+            if !g.is_nan() {
+                assert_eq!(q, gq, "{label} quotient");
+            }
+
+            assert_f32_flags(
+                &format!("nextafterf({x:e}, {y:e})"),
+                with_ieee_flags(|| fastmaths::f32::nextafter(black_box(x), black_box(y))),
+                with_ieee_flags(|| nextafterf(black_box(x), black_box(y))),
+            );
+        }
+
+        let f32_vals = [
+            0.0f32,
+            -0.0,
+            1.0,
+            2.0,
+            -1.0,
+            -2.0,
+            -0.5,
+            -1.5,
+            -2.5,
+            0.25,
+            12.5,
+            100.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001),
+        ];
+        for &x in &f32_vals {
+            let (r, s) = fastmaths::f32::lgamma_r(black_box(x));
+            let mut gs = 0;
+            let g = lgammaf_r(black_box(x), &mut gs);
+            if g.is_nan() {
+                assert!(r.is_nan(), "lgammaf_r({x:e})");
+            } else if g.is_infinite() {
+                assert_eq!(r.to_bits(), g.to_bits(), "lgammaf_r({x:e})");
+            } else {
+                assert!(
+                    (r.to_bits() as i64 - g.to_bits() as i64).abs() <= 1,
+                    "lgammaf_r({x:e}): got {r:e}, glibc {g:e}"
+                );
+            }
+            if !g.is_nan() && !(x < 0.0 && x.is_finite() && x == x.trunc()) {
+                assert_eq!(s, gs, "lgammaf_r({x:e}) sign");
+            }
+
+            for n in [-300, -150, -126, -25, -1, 0, 1, 25, 127, 300] {
+                assert_f32_flags(
+                    &format!("scalbnf({x:e}, {n})"),
+                    with_ieee_flags(|| fastmaths::f32::scalbn(black_box(x), black_box(n))),
+                    with_ieee_flags(|| scalbnf(black_box(x), black_box(n))),
+                );
+            }
+
+            for (name, f, gf) in [
+                ("rintf", fastmaths::f32::rint as fn(f32) -> f32, rintf),
+                ("nearbyintf", fastmaths::f32::nearbyint, nearbyintf),
+            ] {
+                assert_f32_flags(
+                    &format!("{name}({x:e})"),
+                    with_ieee_flags(|| f(black_box(x))),
+                    with_ieee_flags(|| gf(black_box(x))),
+                );
+            }
+        }
+    }
+}

@@ -30,6 +30,51 @@ macro_rules! dispatch_fma {
     }};
 }
 
+/// Defines out-of-line `{soft, fma, hw}` wrappers preserving
+/// `#[target_feature(enable = "fma")]` on x86 so `::<true>` callees do not
+/// mix VEX FMA inline assembly with legacy SSE2 in generic builds.
+macro_rules! fma_out_of_line {
+    ($($(#[$attr:meta])* fn $dispatch:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $body:ident;)*) => {
+        $(
+            #[inline(always)]
+            fn $dispatch<const HW: bool>($($arg: $ty),*) -> $ret {
+                $(#[$attr])*
+                #[inline(never)]
+                fn soft($($arg: $ty),*) -> $ret {
+                    $body::<false>($($arg),*)
+                }
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    all(target_arch = "x86", target_feature = "sse2")
+                ))]
+                $(#[$attr])*
+                #[inline(never)]
+                #[target_feature(enable = "fma")]
+                unsafe fn fma($($arg: $ty),*) -> $ret {
+                    $body::<true>($($arg),*)
+                }
+                #[cfg(target_arch = "aarch64")]
+                $(#[$attr])*
+                #[inline(never)]
+                fn hw($($arg: $ty),*) -> $ret {
+                    $body::<true>($($arg),*)
+                }
+                if HW {
+                    #[cfg(any(
+                        target_arch = "x86_64",
+                        all(target_arch = "x86", target_feature = "sse2")
+                    ))]
+                    // SAFETY: HW is true only when FMA is available.
+                    return unsafe { fma($($arg),*) };
+                    #[cfg(target_arch = "aarch64")]
+                    return hw($($arg),*);
+                }
+                soft($($arg),*)
+            }
+        )*
+    };
+}
+
 mod acos;
 mod acosh;
 mod arc_precision;

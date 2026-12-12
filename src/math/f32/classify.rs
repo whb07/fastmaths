@@ -1,7 +1,6 @@
 //! `f32` classification, sign/magnitude manipulation, `fdim`, `fmax`, `fmin`, and `nextafter`.
 
-use super::utils::quiet2;
-use super::utils::{keep, opaque, overflow, underflow};
+use super::utils::{keep, opaque, overflow, quiet2, raise_underflow};
 use super::{EXP_MASK, MANT_MASK, SIGN_BIT};
 
 /// Floating-point classification constant: NaN.
@@ -73,11 +72,9 @@ pub fn fdim(x: f32, y: f32) -> f32 {
     if x <= y {
         return 0.0;
     }
-    let d = opaque(x) - y;
-    if d.is_infinite() && x.is_finite() && y.is_finite() {
-        return overflow(false);
-    }
-    keep(d)
+    // An overflowing difference is already the overflow result, with its
+    // flags.
+    keep(opaque(x) - y)
 }
 
 /// The result of `fmax` / `fmin` when an operand is a NaN: the other
@@ -97,7 +94,7 @@ fn max_min_nan(x: f32, y: f32) -> f32 {
 /// Maximum of `x` and `y` (IEEE 754-2008 `maxNum`, `+0.0 > -0.0`, NaN returns other operand).
 #[inline]
 pub fn fmax(x: f32, y: f32) -> f32 {
-    if x.to_bits() & !SIGN_BIT > EXP_MASK || y.to_bits() & !SIGN_BIT > EXP_MASK {
+    if isnan(x) || isnan(y) {
         return max_min_nan(x, y);
     }
     // Selects, not branches: the order of two operands is unpredictable.
@@ -111,7 +108,7 @@ pub fn fmax(x: f32, y: f32) -> f32 {
 /// Minimum of `x` and `y` (IEEE 754-2008 `minNum`, `-0.0 < +0.0`, NaN returns other operand).
 #[inline]
 pub fn fmin(x: f32, y: f32) -> f32 {
-    if x.to_bits() & !SIGN_BIT > EXP_MASK || y.to_bits() & !SIGN_BIT > EXP_MASK {
+    if isnan(x) || isnan(y) {
         return max_min_nan(x, y);
     }
     // Equal values: the OR gives -0.0 if either is.
@@ -133,9 +130,8 @@ pub fn nextafter(x: f32, y: f32) -> f32 {
     let ax = ux & !SIGN_BIT;
     if ax == 0 {
         // Stepping away from ±0 toward nonzero y yields ±min_subnormal and raises UNDERFLOW|INEXACT.
-        let r = f32::from_bits((y.to_bits() & SIGN_BIT) | 1);
-        keep(opaque(r) * r);
-        return r;
+        raise_underflow();
+        return f32::from_bits((y.to_bits() & SIGN_BIT) | 1);
     }
     let step_up = (x > 0.0 && y > x) || (x < 0.0 && y < x);
     let next_u = if step_up { ux + 1 } else { ux - 1 };
@@ -145,10 +141,9 @@ pub fn nextafter(x: f32, y: f32) -> f32 {
         let _ = overflow((ux >> 31) != 0);
         return f32::from_bits(next_u);
     }
-    let r = f32::from_bits(next_u);
     if next_ax < 0x0080_0000 {
         // Result is subnormal or zero: raise UNDERFLOW|INEXACT.
-        let _ = underflow(false);
+        raise_underflow();
     }
-    r
+    f32::from_bits(next_u)
 }
