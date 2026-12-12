@@ -1228,6 +1228,23 @@ pub(super) const ATAN_C3: f64 = f64::from_bits(0xbfd5555555555555);
 pub(super) const ATAN_C5: f64 = f64::from_bits(0x3fc999999999999a);
 pub(super) const ATAN_C7: f64 = f64::from_bits(0xbfc2492492492492);
 
+pub(super) const SINF_S0: f64 = f64::from_bits(0xbfc5555555505da4);
+pub(super) const SINF_S1: f64 = f64::from_bits(0x3f811100fe1f0515);
+pub(super) const COSF_C0: f64 = f64::from_bits(0xbfdfffffffee9d18);
+pub(super) const COSF_C1: f64 = f64::from_bits(0x3fa5553934319d74);
+pub(super) const ASIN_P: [f64; 10] = [
+    f64::from_bits(0x3fc5555555554f05),
+    f64::from_bits(0x3fb33333335a9cd6),
+    f64::from_bits(0x3fa6db6d8e71341b),
+    f64::from_bits(0x3f9f1c81c59ea536),
+    f64::from_bits(0x3f96e72146fda29e),
+    f64::from_bits(0x3f91dc2ef640046f),
+    f64::from_bits(0x3f8b02442413f6ba),
+    f64::from_bits(0x3f900d47e7966d94),
+    f64::from_bits(0xbf6815314c864b09),
+    f64::from_bits(0x3f9c93a92d53b4f1),
+];
+
 /// `erf(c + t) = sum_k ERF_TAB[i][k] t^k` for `c = i/16`, `|t| <= 1/32`.
 #[rustfmt::skip]
 pub(super) static ERF_TAB: [[u64; 10]; 65] = [

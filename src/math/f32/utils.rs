@@ -141,7 +141,9 @@ pub(super) fn narrow(y: f64) -> f32 {
 /// the sign bit of `x` set in.
 #[inline(always)]
 pub(super) fn with_sign_of(r: f64, x: f32) -> f64 {
-    f64::from_bits(r.to_bits() | (u64::from(x.to_bits() & super::SIGN_BIT) << 32))
+    // A sign-bit copy in the floating-point domain: going through the
+    // integer registers would put two transfers on the result's path.
+    r.copysign(f64::from(x))
 }
 
 /// Defines the function `$name` as `$imp::<HW>`, where `HW` says

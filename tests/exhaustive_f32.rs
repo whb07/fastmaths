@@ -19,7 +19,8 @@
 //!   the same value (and raise the same flags, checked on every 61st input);
 //!   otherwise, or on any difference, the exact value is computed with MPFR
 //!   and the `f32` result must be its correct rounding, with INEXACT exactly
-//!   when it is inexact and UNDERFLOW for inexact subnormal results. Inputs
+//!   when it is inexact, UNDERFLOW for inexact subnormal results, and no
+//!   flag the exact result does not call for. Inputs
 //!   on the analytic special-case paths (tiny arguments, saturated tails),
 //!   whose `r` is next to a boundary by construction (`1 + x`), are
 //!   MPFR-checked on a 1/4099 sample and otherwise compared with `r` first.
@@ -78,6 +79,15 @@ mod exhaustive {
     const UNDERFLOW: u32 = 1 << 3;
     #[cfg(target_arch = "aarch64")]
     const INEXACT: u32 = 1 << 4;
+    #[cfg(target_arch = "x86_64")]
+    const OVERFLOW: u32 = 1 << 3;
+    #[cfg(target_arch = "aarch64")]
+    const OVERFLOW: u32 = 1 << 2;
+    #[cfg(target_arch = "x86_64")]
+    const DIVBYZERO: u32 = 1 << 2;
+    #[cfg(target_arch = "aarch64")]
+    const DIVBYZERO: u32 = 1 << 1;
+    const INVALID: u32 = 1 << 0;
 
     #[cfg(target_arch = "x86_64")]
     fn read_status() -> u32 {
@@ -596,12 +606,45 @@ mod exhaustive {
                                 ) && (x.to_bits() & 0x7fff_ffff) < 0x3980_0000
                                     && mode == FE_TONEAREST;
                                 let subnormal = want != 0.0 && want.abs() < f32::MIN_POSITIVE;
+                                // Nothing spurious: UNDERFLOW only for an
+                                // inexact result below the least normal
+                                // (before rounding, which covers both
+                                // tininess rules), OVERFLOW only on
+                                // overflow, DIVBYZERO only at a pole and
+                                // INVALID only with a NaN result.
+                                let tiny = !v.is_zero() && *v.as_abs() < f32::MIN_POSITIVE;
+                                let mut allowed = 0;
+                                if !representable {
+                                    allowed |= INEXACT;
+                                    if tiny {
+                                        allowed |= UNDERFLOW;
+                                    }
+                                }
+                                if overflows {
+                                    allowed |= OVERFLOW | INEXACT;
+                                }
+                                if v.is_infinite() {
+                                    allowed |= DIVBYZERO;
+                                }
+                                if want.is_nan() {
+                                    allowed |= INVALID;
+                                }
+                                // One half of sincos also carries the flags
+                                // of the other: INEXACT for a nonzero x,
+                                // UNDERFLOW where the sine is tiny.
+                                if func.name.starts_with("sincos") && x != 0.0 {
+                                    allowed |= INEXACT;
+                                    if x.abs() <= f32::MIN_POSITIVE {
+                                        allowed |= UNDERFLOW;
+                                    }
+                                }
                                 (got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()))
                                     && (want.is_nan()
                                         || overflows
                                         || glibc_tiny
                                         || ((fl & INEXACT != 0) == !representable))
                                     && (!subnormal || representable || fl & UNDERFLOW != 0)
+                                    && fl & !allowed == 0
                             };
                             // Inputs outside the table domain take analytic
                             // special-case paths (e.g. 1 + x for tiny x, next

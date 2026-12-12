@@ -16,9 +16,7 @@
 //! final `f32` is correctly rounded.
 
 use super::kernel_data::*;
-use crate::math::trig_data::{
-    COS_C4, COS_C6, INV_STEP, SIN_C3, SIN_C5, SIN_C7, SINCOS64, STEP_HI, STEP_LO, STEP_MID,
-};
+use crate::math::trig_data::{INV_STEP, SINCOS64, STEP_HI, STEP_LO, STEP_MID};
 use crate::math::utils::mla;
 
 /// [`exp2_64`]: degree-4 Taylor series of `2^(r/64)`, `|r| < 1`: truncation
@@ -28,12 +26,13 @@ pub(super) const EXP_BAND: u64 = 1 << 15;
 /// `|r| < 2^-8 (1 + 2^-19)`: truncation below 2^-42.5 relative.
 pub(super) const LOG_BAND: u64 = 1 << 13;
 
-/// [`sin`], [`cos`], [`sincos`]: reduction and evaluation errors total a few
-/// binary64 ulps (the table values and the series are good to 2^-54 and
-/// 2^-58 relative).
-pub(super) const TRIG_BAND: u64 = 1 << 6;
+/// [`sin`], [`cos`], [`sincos`]: the short series are good to 2^-52.7
+/// (`sin r`) and 2^-44.5 (`cos r`) absolute, the latter against a result of
+/// at least `sin(pi/128)` with a table sine of twice that: below 2^-43.5
+/// relative (2^9.5 binary64 ulps).
+pub(super) const TRIG_BAND: u64 = 1 << 12;
 /// [`tan`]: the quotient of two such values.
-pub(super) const TAN_BAND: u64 = 1 << 7;
+pub(super) const TAN_BAND: u64 = 1 << 13;
 
 /// [`expm1`]: the table value's rounding (2^-53 of `e^x`) against a result
 /// as small as `e^x / 185`, and the rounding of `64 x / ln 2` (2^-46.5).
@@ -52,8 +51,8 @@ pub(super) const ATAN2_BAND: u64 = 1 << 7;
 /// (or to 2^-52 relative when the result is smaller).
 pub(super) const LOG1P_BAND: u64 = 1 << 10;
 
-/// [`asin`], [`acos`]: [`atan`] of a quotient with a square root.
-pub(super) const ASIN_BAND: u64 = 1 << 8;
+/// [`asin`], [`acos`]: a degree-9 polynomial good to 2^-45.9 relative.
+pub(super) const ASIN_BAND: u64 = 1 << 10;
 /// The Bessel table expansions in binary64 (`bessel::j_table_f64`,
 /// `bessel::y_table_f64`).
 pub(super) const BESSEL_BAND: u64 = 1 << 10;
@@ -120,11 +119,13 @@ pub(super) fn exp2_64<const HW: bool>(z: f64) -> f64 {
     let t = EXP2_64[(k & 63) as usize];
     // Scale 2^(i/64) by 2^(k >> 6) through its exponent field (always normal).
     let s = f64::from_bits(t.wrapping_add(((k >> 6) as u64) << 52));
-    // Horner's rule: one operation fewer than pairing the terms, on a path
-    // whose speed is set by the number of operations, not their depth.
-    let p = mla::<HW>(r, EXP_C4, EXP_C3);
-    let p = mla::<HW>(r, p, EXP_C2);
-    let p = mla::<HW>(r, p, EXP_C1);
+    // The terms in pairs: one multiplication more than Horner's rule, for a
+    // dependency chain two operations shorter.
+    let p = mla::<HW>(
+        r * r,
+        mla::<HW>(r, EXP_C4, EXP_C3),
+        mla::<HW>(r, EXP_C2, EXP_C1),
+    );
     s * mla::<HW>(r, p, 1.0)
 }
 
@@ -195,16 +196,31 @@ pub(super) fn ln<const HW: bool>(ix: u32) -> f64 {
 }
 
 /// Approximate `log2(x)` for a positive finite nonzero `f32` bit pattern
-/// (exact for a power of two); with `ACCURATE`, the degree-6 series
-/// (relative error below 2^-46), for `pow`.
+/// (exact for a power of two).
 #[inline(always)]
-pub(super) fn log2<const HW: bool, const ACCURATE: bool>(ix: u32) -> f64 {
-    let (e, i, r, r2, q) = log_reduce::<HW, ACCURATE>(ix);
+pub(super) fn log2<const HW: bool>(ix: u32) -> f64 {
+    let (e, i, r, r2, q) = log_reduce::<HW, false>(ix);
     mla::<HW>(
         mla::<HW>(r2, q, r),
         INV_LN2,
         e + f64::from_bits(LOG_LOG2C[i]),
     )
+}
+
+/// Approximate `64 log2(x)` for a positive finite nonzero `f32` bit pattern
+/// (exact for a power of two), for `pow`: the degree-6 series (relative
+/// error below 2^-46), arranged as `(r + r^2 (c2 + c3 r)) + r^4 (c4 + c5 r +
+/// c6 r^2)` to keep the dependency chain short.
+#[inline(always)]
+pub(super) fn log2_times_64<const HW: bool>(ix: u32) -> f64 {
+    const INV_LN2_64: f64 = INV_LN2 * 64.0;
+    let (eb, mant) = split_exponent(ix);
+    let (i, r) = reduce_mantissa::<HW>(mant);
+    let r2 = r * r;
+    let low = mla::<HW>(r2, mla::<HW>(r, LOG_C3, LOG_C2), r);
+    let high = mla::<HW>(r2, LOG_C6, mla::<HW>(r, LOG_C5, LOG_C4));
+    let base = ((eb as i32 - 150) as f64 + f64::from_bits(LOG_LOG2C[i])) * 64.0;
+    mla::<HW>(mla::<HW>(r2 * r2, high, low), INV_LN2_64, base)
 }
 
 /// Approximate `log10(x)` for a positive finite nonzero `f32` bit pattern.
@@ -218,91 +234,104 @@ pub(super) fn log10<const HW: bool>(ix: u32) -> f64 {
     )
 }
 
-/// `|x| = k pi/64 + r` for `2^-12 <= |x| < 2^16` (an `f32` value): returns
-/// `(k, r)` with `|r| <= pi/128` up to rounding. `k` is the nearest integer
-/// in every rounding mode (with the mode-dependent rounding of the usual
-/// shift trick, `r` could reach `pi/64` in the directed modes and cancel
-/// against the table value). `k STEP_HI` and `k STEP_MID` are exact products
-/// (32-bit constants, `k < 2^21`) and `|x| - k STEP_HI` is an exact
-/// difference (a multiple of 2^-36 below 2^-5), so `r` is within about an
-/// ulp of its value, relative to `r` itself next to a multiple of `pi`.
+/// `|x| = k pi/64 + r + tail` for `2^-12 <= |x| < 2^16` (an `f32` value):
+/// returns `(k, r, tail)` with `|r| <= pi/128` up to rounding and
+/// `|tail| < 2^-48`. `k` is the nearest integer in every rounding mode (with
+/// the mode-dependent rounding of the usual shift trick, `r` could reach
+/// `pi/64` in the directed modes and cancel against the table value).
+/// `k STEP_HI` and `k STEP_MID` are exact products (32-bit constants,
+/// `k < 2^21`) and `|x| - k STEP_HI` is an exact difference (a multiple of
+/// 2^-36 below 2^-5), so `r` is rounded once, relative to itself also next
+/// to a multiple of `pi`; `tail = -k STEP_LO` is left to the caller, off the
+/// path from `x` to `r`.
 #[inline(always)]
-fn trig_reduce<const HW: bool>(ax: f64) -> (u64, f64) {
+fn trig_reduce<const HW: bool>(ax: f64) -> (u64, f64, f64) {
     let (kf, k) = round_fixed::<HW>(ax * INV_STEP);
-    let nk = -kf;
-    let r = mla::<HW>(
-        nk,
-        STEP_LO,
-        mla::<HW>(nk, STEP_MID, mla::<HW>(nk, STEP_HI, ax)),
-    );
-    (k as u64, r)
-}
-
-/// `sin(r) = r + r^3 ps` and `cos(r) = 1 + r^2 pc`: returns `(r^2, ps, pc)`.
-#[inline(always)]
-fn trig_series<const HW: bool>(r: f64) -> (f64, f64, f64) {
-    let r2 = r * r;
-    let r4 = r2 * r2;
-    let ps = mla::<HW>(r4, SIN_C7, mla::<HW>(r2, SIN_C5, SIN_C3));
-    let pc = mla::<HW>(r4, COS_C6, mla::<HW>(r2, COS_C4, -0.5));
-    (r2, ps, pc)
-}
-
-/// `sin(a + r) = (s + c r) + r^2 (c r ps + s pc)` for the table entry
-/// `(s, c) = (sin a, cos a)`.
-#[inline(always)]
-fn sin_sum<const HW: bool>(s: f64, c: f64, r: f64, r2: f64, ps: f64, pc: f64) -> f64 {
-    let cr = c * r;
-    mla::<HW>(r2, mla::<HW>(cr, ps, s * pc), s + cr)
+    let r = mla::<HW>(kf, -STEP_HI, ax) + kf * -STEP_MID;
+    (k as u64, r, kf * -STEP_LO)
 }
 
 const SIGN64: u64 = 1 << 63;
 
-/// `sin(k pi/64 + r)`, negated for an odd half period (`k & 64`) and by
-/// `sign` (bit 63).
+/// `[sin, cos](i pi/64)` for `i = 0..128`, a full period: the binary64
+/// values of [`SINCOS64`], negated in the second half, so the kernels need
+/// no sign fix-up after the evaluation.
+#[repr(C, align(64))]
+struct SinCos128([[f64; 2]; 128]);
+
+static SINCOS128: SinCos128 = {
+    let mut table = [[0.0f64; 2]; 128];
+    let mut i = 0;
+    while i < 64 {
+        let [s, _, c, _] = SINCOS64.0[i];
+        table[i] = [s, c];
+        table[i + 64] = [-s, -c];
+        i += 1;
+    }
+    SinCos128(table)
+};
+
+/// `(cos(r + tail), sin(r + tail))` for the reduced argument of
+/// [`trig_reduce`]: `1 + r^2 (c0 + c1 r^2)` and `(r + tail) + r^3 (s0 + s1 r^2)`
+/// (`tail` only matters in the leading term). Neither needs the table, whose
+/// index takes longer to produce than `r`.
 #[inline(always)]
-fn sin_at<const HW: bool>(k: u64, r: f64, (r2, ps, pc): (f64, f64, f64), sign: u64) -> f64 {
-    let [s, _, c, _] = SINCOS64.0[(k & 63) as usize];
-    let v = sin_sum::<HW>(s, c, r, r2, ps, pc);
-    f64::from_bits(v.to_bits() ^ ((k & 64) << 57) ^ sign)
+fn cos_sin_reduced<const HW: bool>(r: f64, tail: f64) -> (f64, f64) {
+    let r2 = r * r;
+    let cos = mla::<HW>(r2, mla::<HW>(r2, COSF_C1, COSF_C0), 1.0);
+    let sin = mla::<HW>(r * r2, mla::<HW>(r2, SINF_S1, SINF_S0), r + tail);
+    (cos, sin)
+}
+
+/// `sin(k pi/64 + r) = s cos(r) + c sin(r)` for the table entry
+/// `(s, c) = (sin, cos)(k pi/64)`. Where `s = 0` this is `sin(r)` itself, with
+/// its full relative accuracy; elsewhere the result is at least
+/// `sin(pi/128)`, half of the least nonzero `|s|`.
+#[inline(always)]
+fn sin_at<const HW: bool>(k: u64, (cos_r, sin_r): (f64, f64)) -> f64 {
+    let [s, c] = SINCOS128.0[(k & 127) as usize];
+    mla::<HW>(s, cos_r, c * sin_r)
+}
+
+/// 64 steps (`pi`) for a negative `x`: `sin(-a) = sin(a + pi)`.
+#[inline(always)]
+fn half_turn_if_negative(x: f64) -> u64 {
+    (x.to_bits() >> 63) << 6
 }
 
 /// Approximate `sin(x)` for `2^-12 <= |x| < 2^16`.
 #[inline(always)]
 pub(super) fn sin<const HW: bool>(x: f64) -> f64 {
-    let (k, r) = trig_reduce::<HW>(x.abs());
-    sin_at::<HW>(k, r, trig_series::<HW>(r), x.to_bits() & SIGN64)
+    let (k, r, tail) = trig_reduce::<HW>(x.abs());
+    sin_at::<HW>(k + half_turn_if_negative(x), cos_sin_reduced::<HW>(r, tail))
 }
 
 /// Approximate `cos(x) = sin(|x| + pi/2)` for `2^-12 <= |x| < 2^16`.
 #[inline(always)]
 pub(super) fn cos<const HW: bool>(x: f64) -> f64 {
-    let (k, r) = trig_reduce::<HW>(x.abs());
-    sin_at::<HW>(k + 32, r, trig_series::<HW>(r), 0)
+    let (k, r, tail) = trig_reduce::<HW>(x.abs());
+    sin_at::<HW>(k + 32, cos_sin_reduced::<HW>(r, tail))
 }
 
 /// Approximate `(sin(x), cos(x))` for `2^-12 <= |x| < 2^16`, each identical
 /// to [`sin`] and [`cos`].
 #[inline(always)]
 pub(super) fn sincos<const HW: bool>(x: f64) -> (f64, f64) {
-    let (k, r) = trig_reduce::<HW>(x.abs());
-    let series = trig_series::<HW>(r);
+    let (k, r, tail) = trig_reduce::<HW>(x.abs());
+    let parts = cos_sin_reduced::<HW>(r, tail);
     (
-        sin_at::<HW>(k, r, series, x.to_bits() & SIGN64),
-        sin_at::<HW>(k + 32, r, series, 0),
+        sin_at::<HW>(k + half_turn_if_negative(x), parts),
+        sin_at::<HW>(k + 32, parts),
     )
 }
 
-/// Approximate `tan(x)` for `2^-12 <= |x| < 2^16` (the half-period signs of
-/// the sine and the cosine cancel).
+/// Approximate `tan(x)` for `2^-12 <= |x| < 2^16`: the sine as in [`sin`]
+/// over the cosine as in [`cos`].
 #[inline(always)]
 pub(super) fn tan<const HW: bool>(x: f64) -> f64 {
-    let (k, r) = trig_reduce::<HW>(x.abs());
-    let (r2, ps, pc) = trig_series::<HW>(r);
-    let [s, _, c, _] = SINCOS64.0[(k & 63) as usize];
-    // cos(a + r) = sin(a + pi/2 + r), with table entry (c, -s).
-    let v = sin_sum::<HW>(s, c, r, r2, ps, pc) / sin_sum::<HW>(c, -s, r, r2, ps, pc);
-    f64::from_bits(v.to_bits() ^ (x.to_bits() & SIGN64))
+    let (k, r, tail) = trig_reduce::<HW>(x.abs());
+    let parts = cos_sin_reduced::<HW>(r, tail);
+    sin_at::<HW>(k + half_turn_if_negative(x), parts) / sin_at::<HW>(k + 32, parts)
 }
 
 /// `2^(z / 64) = s (1 + q)` for `|z| < 2^14`: returns `(s, q)` with `q` good
@@ -432,8 +461,7 @@ fn atan_pos<const HW: bool>(a: f64) -> f64 {
 /// Approximate `atan(x)` for `|x| >= 2^-12`.
 #[inline(always)]
 pub(super) fn atan<const HW: bool>(x: f64) -> f64 {
-    let v = atan_pos::<HW>(x.abs());
-    f64::from_bits(v.to_bits() | (x.to_bits() & SIGN64))
+    atan_pos::<HW>(x.abs()).copysign(x)
 }
 
 /// Approximate `atan2(y, x)` for finite nonzero `f32` values `y` and `x`.
@@ -441,7 +469,7 @@ pub(super) fn atan<const HW: bool>(x: f64) -> f64 {
 pub(super) fn atan2<const HW: bool>(y: f64, x: f64) -> f64 {
     let v = atan_pos::<HW>(y.abs() / x.abs());
     let v = if x < 0.0 { PI - v } else { v };
-    f64::from_bits(v.to_bits() | (y.to_bits() & SIGN64))
+    v.copysign(y)
 }
 
 /// Approximate `ln(1 + t)` for a binary64 `t > -1` with `1 + t >= 2^-30`
@@ -514,20 +542,54 @@ pub(super) fn erf<const HW: bool>(a: f64) -> f64 {
     mla::<HW>(t, mla::<HW>(t4 * t4, d(9), low), d(0))
 }
 
-/// Approximate `asin(a)` for `2^-12 <= a < 1`: `atan(a / sqrt(1 - a^2))`
-/// (`a^2` is exact, and so is `1 - a^2` where it is small).
+/// `asin(s)` for `s = a` when `a < 1/2`, else `s = sqrt((1 - a) / 2)`, with
+/// `0 < a < 1` an `f32` value: `s + s z P(z)`, `z = s^2 <= 1/4`. Both forms
+/// of `z` are exact, and `sqrt(z)` returns `a` itself in the first, so one
+/// evaluation serves both ranges without a branch.
 #[inline(always)]
-pub(super) fn asin<const HW: bool>(a: f64) -> f64 {
-    atan_pos::<HW>(a / crate::math::sqrt(1.0 - a * a))
+fn asin_reduced<const HW: bool>(a: f64) -> f64 {
+    let z = if a < 0.5 { a * a } else { (1.0 - a) * 0.5 };
+    let s = crate::math::sqrt(z);
+    let p = |k: usize| mla::<HW>(z, ASIN_P[k + 1], ASIN_P[k]);
+    let z2 = z * z;
+    let z4 = z2 * z2;
+    let low = mla::<HW>(z4, mla::<HW>(z2, p(6), p(4)), mla::<HW>(z2, p(2), p(0)));
+    let poly = mla::<HW>(z4 * z4, p(8), low);
+    mla::<HW>(s * z, poly, s)
 }
 
-/// Approximate `acos(x)` for `0 < |x| < 1`: `atan(sqrt(1 - x^2) / |x|)`,
-/// subtracted from `pi` for a negative `x`.
+/// `[base, m]` with `asin(x) = base + m asin_reduced(|x|)`, indexed by
+/// `2 (x < 0) + (|x| >= 1/2)`.
+static ASIN_FORM: [[f64; 2]; 4] = [
+    [0.0, 1.0],
+    [FRAC_PI_2, -2.0],
+    [0.0, -1.0],
+    [-FRAC_PI_2, 2.0],
+];
+
+/// The same for `acos(x) = base + m asin_reduced(|x|)`.
+static ACOS_FORM: [[f64; 2]; 4] = [[FRAC_PI_2, -1.0], [0.0, 2.0], [FRAC_PI_2, 1.0], [PI, -2.0]];
+
+/// Index into [`ASIN_FORM`] / [`ACOS_FORM`] for a binary64 `x`.
+#[inline(always)]
+fn asin_form(x: f64) -> usize {
+    let bits = x.to_bits();
+    let large = (bits & !SIGN64) >= 0x3fe0_0000_0000_0000;
+    ((bits >> 62) & 2) as usize | usize::from(large)
+}
+
+/// Approximate `asin(x)` for an `f32` value `2^-12 <= |x| < 1`.
+#[inline(always)]
+pub(super) fn asin<const HW: bool>(x: f64) -> f64 {
+    let [base, m] = ASIN_FORM[asin_form(x)];
+    mla::<HW>(m, asin_reduced::<HW>(x.abs()), base)
+}
+
+/// Approximate `acos(x)` for an `f32` value `2^-18 <= |x| < 1`.
 #[inline(always)]
 pub(super) fn acos<const HW: bool>(x: f64) -> f64 {
-    let a = x.abs();
-    let v = atan_pos::<HW>(crate::math::sqrt(1.0 - a * a) / a);
-    if x < 0.0 { PI - v } else { v }
+    let [base, m] = ACOS_FORM[asin_form(x)];
+    mla::<HW>(m, asin_reduced::<HW>(x.abs()), base)
 }
 
 /// Approximate `erfc(x)` for an `f32` value `2 <= x < 10.1875`:

@@ -286,8 +286,9 @@ pub fn hypot(x: f32, y: f32) -> f32 {
     if ay == 0 {
         return f32::from_bits(ax);
     }
-    let a = f32::from_bits(ax) as f64;
-    let b = f32::from_bits(ay) as f64;
+    // The squares need no absolute values.
+    let a = x as f64;
+    let b = y as f64;
     // a^2 and b^2 are 100% exact in f64 (48 <= 53 bits, exp in [-298, 255]).
     let a2 = a * a;
     let b2 = b * b;

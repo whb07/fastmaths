@@ -333,7 +333,7 @@ fn log2_impl<const HW: bool>(x: f32) -> f32 {
         return 0.0; // +0 in every mode
     }
     // Powers of two give exact integers without INEXACT.
-    finish_kernel::<LOG_BAND>(kernels::log2::<HW, false>(u), x, log2_slow)
+    finish_kernel::<LOG_BAND>(kernels::log2::<HW>(u), x, log2_slow)
 }
 
 #[cold]
@@ -593,8 +593,7 @@ fn asin_impl<const HW: bool>(x: f32) -> f32 {
         return round_tiny(x, x);
     }
     if ax < 0x3f80_0000 {
-        let r = kernels::asin::<HW>(f32::from_bits(ax) as f64);
-        let r = with_sign_of(r, x);
+        let r = kernels::asin::<HW>(x as f64);
         if !maybe_near_boundary(r, ASIN_BAND) {
             return r as f32;
         }
@@ -626,7 +625,9 @@ fn acos_impl<const HW: bool>(x: f32) -> f32 {
     if u == 0x3f80_0000 {
         return 0.0;
     }
-    if ax.wrapping_sub(1) < 0x3f80_0000 - 1 {
+    // 2^-18 <= |x| < 1. Below, acos(x) = pi/2 - x to 2^-56 and the kernel's
+    // powers of x^2 would underflow: those go through the binary64 routine.
+    if ax.wrapping_sub(0x3680_0000) < 0x3f80_0000 - 0x3680_0000 {
         let r = kernels::acos::<HW>(x as f64);
         if !maybe_near_boundary(r, ASIN_BAND) {
             return r as f32;
@@ -938,25 +939,34 @@ fn pow_impl<const HW: bool>(x: f32, y: f32) -> f32 {
     let ux = x.to_bits();
     let uy = y.to_bits();
     // Fast path: x positive normal or subnormal (not 1), y finite with more
-    // than five fractional bits (so x^y is never exact) and |y log2 x| < 126.
+    // than five fractional bits (so x^y is never exact unless x is a power of
+    // two, which the kernel handles exactly) and |y log2 x| < 126. It makes
+    // no calls: everything else is a tail call to `pow_rest`.
     if ux.wrapping_sub(1) < EXP_MASK - 1 && ux != 0x3f80_0000 && pow_y_not_dyadic(uy) {
-        let w = y as f64 * kernels::log2::<HW, true>(ux);
-        if w.abs() < 126.0 {
-            let r = kernels::exp2_64::<HW>(w * 64.0);
-            if !near_boundary(r, POW_BAND) {
+        let w = y as f64 * kernels::log2_times_64::<HW>(ux);
+        if w.abs() < 126.0 * 64.0 {
+            let r = kernels::exp2_64::<HW>(w);
+            if !maybe_near_boundary(r, POW_BAND) {
                 return r as f32;
             }
         }
     }
-    // The commonest exponents the kernel leaves out (their results can be
-    // exact): x^2 is exact in binary64, so narrowing it is the one correct
-    // rounding, with its flags, for every x; and x^(1/2) of a nonnegative
-    // finite x is the correctly rounded square root.
+    pow_rest(x, y)
+}
+
+/// [`pow`] off the kernel's path: the commonest exponents it leaves out
+/// (their results can be exact), then the general routine.
+#[inline(never)]
+fn pow_rest(x: f32, y: f32) -> f32 {
+    let uy = y.to_bits();
+    // x^2 is exact in binary64, so narrowing it is the one correct rounding,
+    // with its flags, for every x; and x^(1/2) of a nonnegative finite x is
+    // the correctly rounded square root.
     if uy == 0x4000_0000 {
         let xd = x as f64;
         return narrow(xd * xd);
     }
-    if uy == 0x3f00_0000 && ux < EXP_MASK {
+    if uy == 0x3f00_0000 && x.to_bits() < EXP_MASK {
         return super::sqrt(x);
     }
     pow_general(x, y)
@@ -966,20 +976,17 @@ fn pow_impl<const HW: bool>(x: f32, y: f32) -> f32 {
 /// amplified by `|y log2 x| ln 2 < 88` (2^-39.5 relative, 2^13.5 ulps).
 const POW_BAND: u64 = 1 << 18;
 
-/// Whether `y` is finite, nonzero, and not a multiple of 2^-5 (so `x^y` is
-/// irrational for every positive `x` other than 1, or for `|y| >= 2^24`
-/// handled by the general path).
+/// Whether `y` is finite, nonzero, below 2^18 in magnitude and not a
+/// multiple of 2^-5 (so `x^y` is irrational for every positive `x` that is
+/// not a power of two).
 #[inline(always)]
 fn pow_y_not_dyadic(uy: u32) -> bool {
-    let e = ((uy >> 23) & 0xff) as i32;
-    // y = m 2^(e - 150) with 24-bit m: a multiple of 2^-5 iff the low
-    // (145 - e) significand bits are zero.
-    if !(1..=144).contains(&e) {
-        return false;
-    }
-    let frac_bits = (145 - e).min(24) as u32;
-    let m = (uy & 0x007f_ffff) | 0x0080_0000;
-    m & ((1u32 << frac_bits) - 1) != 0 || frac_bits == 24
+    let e = (uy >> 23) & 0xff;
+    // y = m 2^(e - 150) with a 24-bit m: a multiple of 2^-5 iff the low
+    // (145 - e) bits of m are zero, which for e >= 122 are the bits left in
+    // the word after a shift by e - 113 (the sign, the exponent and the
+    // significand bits worth 2^-5 or more go out at the top).
+    e.wrapping_sub(1) < 144 && (e < 122 || uy.wrapping_shl(e - 113) != 0)
 }
 
 #[cold]

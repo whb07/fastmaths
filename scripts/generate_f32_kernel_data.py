@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Generate src/math/f32/kernel_data.rs: constant tables for the fast f32
-kernels (exp/exp2/exp10/expm1, log/log2/log10, cbrt, atan, erf, erfc, tgamma),
-using only the
-Python standard library (decimal at 80 digits; float() rounds correctly).
+kernels (exp/exp2/exp10/expm1, log/log2/log10, cbrt, atan, sin/cos, asin, erf,
+erfc, tgamma), using only the Python standard library (decimal at 80 digits; float() rounds correctly).
 
 Usage: python3 scripts/generate_f32_kernel_data.py > src/math/f32/kernel_data.rs
 """
@@ -128,6 +127,74 @@ for n in (3, 5, 7):
     sign = -1 if n % 4 == 3 else 1
     print(f"pub(super) const ATAN_C{n}: f64 = f64::from_bits(0x{bits(D(sign) / n):016x});")
 
+
+
+def chebyshev_fit(f, a, b, degree):
+    """Monomial coefficients of the interpolant of f at degree + 1 Chebyshev
+    nodes of [a, b] (near-minimax), in Decimal throughout."""
+
+    def cos(x):
+        total, term, k, x2 = D(1), D(1), 0, x * x
+        while abs(term) > D(10) ** -78:
+            k += 2
+            term = -term * x2 / (k * (k - 1))
+            total += term
+        return total
+
+    n = degree + 1
+    xs = [(a + b) / 2 + (b - a) / 2 * cos(PI * (2 * j + 1) / (2 * n)) for j in range(n)]
+    dd = [f(x) for x in xs]
+    for level in range(1, n):
+        for j in range(n - 1, level - 1, -1):
+            dd[j] = (dd[j] - dd[j - 1]) / (xs[j] - xs[j - level])
+    coeffs = [D(0)] * n
+    for j in range(n - 1, -1, -1):
+        new = [D(0)] * n
+        for k in range(n - 1, -1, -1):
+            new[k] = (coeffs[k - 1] if k else D(0)) - xs[j] * coeffs[k]
+        new[0] += dd[j]
+        coeffs = new
+    return coeffs
+
+
+def power_series(terms):
+    """The function u -> sum_k terms[k] u^k."""
+
+    def f(u):
+        total = D(0)
+        for c in reversed(terms):
+            total = total * u + c
+        return total
+
+    return f
+
+
+# sin and cos on |r| <= pi/128 (the f32 kernels): sin(r) = r + r^3 (s3 + s5 r^2)
+# and cos(r) = 1 + r^2 (c2 + c4 r^2), fitted in u = r^2; errors below 2^-52.7
+# and 2^-44.5 absolute.
+TRIG_U = (PI / 128 * D("1.001")) ** 2
+sin_terms, cos_terms, ts, tc = [], [], D(1), D(1)
+for n in range(1, 30):
+    ts = -ts / ((2 * n) * (2 * n + 1))
+    tc = -tc / ((2 * n - 1) * (2 * n))
+    sin_terms.append(ts)
+    cos_terms.append(tc)
+print()
+for name, terms in (("SINF_S", sin_terms), ("COSF_C", cos_terms)):
+    fit = chebyshev_fit(power_series(terms), D(0), TRIG_U, 1)
+    for k, c in enumerate(fit):
+        print(f"pub(super) const {name}{k}: f64 = f64::from_bits(0x{bits(c):016x});")
+
+# asin(sqrt(z)) / sqrt(z) = 1 + z P(z) on 0 <= z <= 1/4, P of degree 9
+# (error below 2^-43.9 absolute, 2^-45.9 relative to the arcsine).
+asin_terms, t = [], D(1)
+for k in range(1, 400):
+    t = t * (2 * k - 1) / (2 * k)
+    asin_terms.append(t / (2 * k + 1))
+print("pub(super) const ASIN_P: [f64; 10] = [")
+for c in chebyshev_fit(power_series(asin_terms), D(0), D("0.25"), 9):
+    print(f"    f64::from_bits(0x{bits(c):016x}),")
+print("];")
 
 def erf(x):
     """erf of a Decimal in [0, 4] by its Maclaurin series (20 guard digits)."""
