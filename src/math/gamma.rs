@@ -1316,7 +1316,7 @@ fn tgamma_slow<const HW: bool>(x: f64) -> f64 {
 }
 
 /// The gamma function.
-#[inline]
+#[inline(never)]
 pub fn tgamma(x: f64) -> f64 {
     dispatch_fma!(tgamma_impl, tgamma_fma, x)
 }

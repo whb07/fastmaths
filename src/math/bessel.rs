@@ -992,7 +992,7 @@ unsafe fn j0_fma(x: f64) -> f64 {
 }
 
 /// Bessel function of the first kind of order 0.
-#[inline]
+#[inline(never)]
 pub fn j0(x: f64) -> f64 {
     dispatch_fma!(j0_impl, j0_fma, x)
 }
@@ -1048,7 +1048,7 @@ unsafe fn y0_fma(x: f64) -> f64 {
 }
 
 /// Bessel function of the second kind of order 0.
-#[inline]
+#[inline(never)]
 pub fn y0(x: f64) -> f64 {
     dispatch_fma!(y0_impl, y0_fma, x)
 }
@@ -1121,7 +1121,7 @@ unsafe fn j1_fma(x: f64) -> f64 {
 }
 
 /// Bessel function of the first kind of order 1.
-#[inline]
+#[inline(never)]
 pub fn j1(x: f64) -> f64 {
     dispatch_fma!(j1_impl, j1_fma, x)
 }
@@ -1176,7 +1176,7 @@ unsafe fn y1_fma(x: f64) -> f64 {
 }
 
 /// Bessel function of the second kind of order 1.
-#[inline]
+#[inline(never)]
 pub fn y1(x: f64) -> f64 {
     dispatch_fma!(y1_impl, y1_fma, x)
 }
@@ -1740,7 +1740,7 @@ unsafe fn jn_fma(n: i32, x: f64) -> f64 {
 }
 
 /// Bessel function of the first kind of integer order `n`.
-#[inline]
+#[inline(never)]
 pub fn jn(n: i32, x: f64) -> f64 {
     dispatch_fma!(jn_impl, jn_fma, n, x)
 }
@@ -1848,7 +1848,7 @@ unsafe fn yn_fma(n: i32, x: f64) -> f64 {
 }
 
 /// Bessel function of the second kind of integer order `n`.
-#[inline]
+#[inline(never)]
 pub fn yn(n: i32, x: f64) -> f64 {
     dispatch_fma!(yn_impl, yn_fma, n, x)
 }

@@ -39,7 +39,7 @@ fn td_renorm(a: f64, b: f64, c: f64) -> Td {
     (h, m, l)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn td_add(a: Td, b: Td) -> Td {
     let (s0, e0, e0b) = td_two_sum(a.0, b.0);
     let (s1, e1, e1b) = td_two_sum(a.1, b.1);
@@ -73,7 +73,7 @@ pub(super) fn td_prod_f64<const HW: bool>(a: f64, b: f64) -> Td {
     (p, exact_mul_err::<HW>(a, b, p), 0.0)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn td_mul<const HW: bool>(a: Td, b: Td) -> Td {
     let p0 = a.0 * b.0;
     let e0 = exact_mul_err::<HW>(a.0, b.0, p0);
@@ -87,7 +87,7 @@ pub(super) fn td_mul<const HW: bool>(a: Td, b: Td) -> Td {
     td_renorm(p0, m1, lo)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn td_mul_f64<const HW: bool>(a: Td, b: f64) -> Td {
     let p0 = a.0 * b;
     let e0 = exact_mul_err::<HW>(a.0, b, p0);
@@ -97,7 +97,7 @@ pub(super) fn td_mul_f64<const HW: bool>(a: Td, b: f64) -> Td {
     td_renorm(p0, m, c + cb + e1 + a.2 * b)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn td_div_f64<const HW: bool>(a: Td, b: f64) -> Td {
     let q0 = super::utils::scalar_div(a.0, b);
     let r1 = td_sub(a, td_prod_f64::<HW>(q0, b));
@@ -107,7 +107,7 @@ pub(super) fn td_div_f64<const HW: bool>(a: Td, b: f64) -> Td {
     td_renorm(q0, q1, q2)
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn td_div<const HW: bool>(a: Td, b: Td) -> Td {
     let q0 = super::utils::scalar_div(a.0, b.0);
     let r1 = td_sub(a, td_mul_f64::<HW>(b, q0));
@@ -120,7 +120,7 @@ pub(super) fn td_div<const HW: bool>(a: Td, b: Td) -> Td {
 /// `(sin, cos)` of `x + k_shift * pi / 64` in triple-double (about 2^-150
 /// relative) for finite `|x| >= 2^-10`. Always invoked from cold out-of-line
 /// `#[target_feature(enable = "fma")]` callers when `HW = true`.
-#[inline]
+#[inline(never)]
 pub(super) fn sincos_shifted_td<const HW: bool>(x: f64, k_shift: usize) -> (Td, Td) {
     let (k, f_td) = reduce_ph_frac_td(x);
     let k_s = k.wrapping_add(k_shift) & 127;
@@ -132,7 +132,7 @@ pub(super) fn sincos_shifted_td<const HW: bool>(x: f64, k_shift: usize) -> (Td, 
 }
 
 /// `(sin, cos)` of any finite `x` with `|x| >= 2^-30` in triple-double.
-#[inline]
+#[inline(never)]
 pub(super) fn sincos_td_any<const HW: bool>(x: f64) -> (Td, Td) {
     if x.abs() < f64::from_bits(0x3f50_0000_0000_0000) {
         // |x| < 2^-10: no reduction needed.
@@ -143,7 +143,7 @@ pub(super) fn sincos_td_any<const HW: bool>(x: f64) -> (Td, Td) {
 }
 
 /// `(sin, cos)` of `r + q * pi/2` for `|r| <= 0.81` from the Taylor series.
-#[inline(always)]
+#[inline(never)]
 fn sincos_td_quadrant<const HW: bool>(r: Td, q: usize) -> (Td, Td) {
     // 18 terms leave the first omitted term (k = 19) below 2^-160 at |r| = 0.81;
     // stop earlier once terms fall below 2^-160 relative (also avoiding underflow
